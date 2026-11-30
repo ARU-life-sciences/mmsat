@@ -45,7 +45,7 @@ pub mod seq;
 pub mod wrap;
 
 pub use array::{Array, MonomerCopy};
-pub use engine::{Params, Report, Timings, find_arrays};
+pub use engine::{Engine, Params, Report, SeqInfo, Timings, find_arrays};
 pub use family::Family;
 pub use hor::Hor;
 pub use seq::Sequence;

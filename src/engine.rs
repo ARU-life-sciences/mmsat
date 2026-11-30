@@ -69,8 +69,17 @@ pub struct Timings {
     pub rough: usize,
 }
 
+/// Name and length of a sequence the engine has seen (its codes may be gone).
+#[derive(Clone, Debug, Default)]
+pub struct SeqInfo {
+    pub name: String,
+    pub len: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Report {
+    /// every sequence pushed, in order; `Array::seq` indexes this
+    pub seqs: Vec<SeqInfo>,
     /// sorted by sequence, then start
     pub arrays: Vec<Array>,
     /// largest first
@@ -78,12 +87,26 @@ pub struct Report {
     pub timings: Timings,
 }
 
-/// Finds the tandem arrays in `seqs`, on rayon's current thread pool.
-pub fn find_arrays(seqs: &[Sequence], p: &Params) -> Report {
+impl Timings {
+    fn add(&mut self, o: &Timings) {
+        self.scan_s += o.scan_s;
+        self.arrays_s += o.arrays_s;
+        self.hor_s += o.hor_s;
+        self.regions += o.regions;
+        self.region_bp += o.region_bp;
+        self.rough += o.rough;
+    }
+}
+
+/// Arrays of one batch of sequences: everything that needs the sequence
+/// itself (scan, arrays, overlaps, HORs, GC). `offset` is the index of the
+/// batch's first sequence among all sequences.
+fn batch(seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Array>, Timings) {
     let mut t = Timings::default();
     let t0 = Instant::now();
     let hits = scan::window_hits(seqs, p.k, p.max_period, p.scan_window, p.chunk);
     let regions = scan::candidate_regions(seqs, &hits, p.scan_window, p.min_hit_frac);
+    drop(hits);
     t.regions = regions.len();
     t.region_bp = regions.iter().map(|r| r.end - r.start).sum();
     t.scan_s = t0.elapsed().as_secs_f64();
@@ -95,23 +118,60 @@ pub fn find_arrays(seqs: &[Sequence], p: &Params) -> Report {
         .collect();
     jobs.sort_by_key(|j| std::cmp::Reverse(j.cost()));
     t.rough = jobs.len();
-    if std::env::var_os("SATIN_DEBUG").is_some() {
-        eprintln!("stage\trough_jobs\t{:.2}", t1.elapsed().as_secs_f64());
-    }
     let arrays: Vec<Array> =
         jobs.par_iter().with_max_len(1).flat_map_iter(|j| array::run_job(&seqs[j.seq].codes, j, p)).collect();
-    if std::env::var_os("SATIN_DEBUG").is_some() {
-        eprintln!("stage\tbuild\t{:.2}", t1.elapsed().as_secs_f64());
-    }
     let mut arrays = array::resolve_overlaps(arrays, seqs.len(), p);
     t.arrays_s = t1.elapsed().as_secs_f64();
 
     let t2 = Instant::now();
-    arrays.par_iter_mut().for_each(|a| a.hor = hor::analyse(&seqs[a.seq].codes, &a.copies, p.hor_k));
+    arrays.par_iter_mut().for_each(|a| {
+        let s = &seqs[a.seq].codes;
+        a.hor = hor::analyse(s, &a.copies, p.hor_k);
+        a.gc = crate::seq::gc(&s[a.start..a.end]);
+        a.seq += offset;
+    });
     t.hor_s = t2.elapsed().as_secs_f64();
+    (arrays, t)
+}
 
-    let t3 = Instant::now();
-    let families = family::cluster(&mut arrays, p.family_identity);
-    t.families_s = t3.elapsed().as_secs_f64();
-    Report { arrays, families, timings: t }
+/// Streams sequences through the engine in batches, so only one batch of
+/// sequence is held at a time: push batches, then [`Engine::finish`].
+pub struct Engine {
+    p: Params,
+    seqs: Vec<SeqInfo>,
+    arrays: Vec<Array>,
+    timings: Timings,
+}
+
+impl Engine {
+    pub fn new(p: Params) -> Self {
+        Self { p, seqs: Vec::new(), arrays: Vec::new(), timings: Timings::default() }
+    }
+
+    /// Finds the arrays of a batch of sequences (on rayon's current pool).
+    pub fn push(&mut self, batch_seqs: &[Sequence]) {
+        let offset = self.seqs.len();
+        self.seqs.extend(batch_seqs.iter().map(|s| SeqInfo { name: s.name.clone(), len: s.len() }));
+        let (arrays, t) = batch(batch_seqs, offset, &self.p);
+        self.arrays.extend(arrays);
+        self.timings.add(&t);
+    }
+
+    /// Groups all arrays into families.
+    pub fn finish(self) -> Report {
+        let mut arrays = self.arrays;
+        arrays.sort_by_key(|a| (a.seq, a.start));
+        let mut t = self.timings;
+        let t3 = Instant::now();
+        let families = family::cluster(&mut arrays, self.p.family_identity);
+        t.families_s = t3.elapsed().as_secs_f64();
+        Report { seqs: self.seqs, arrays, families, timings: t }
+    }
+}
+
+/// Finds the tandem arrays in `seqs` in one go, on rayon's current pool.
+pub fn find_arrays(seqs: &[Sequence], p: &Params) -> Report {
+    let mut e = Engine::new(p.clone());
+    e.push(seqs);
+    e.finish()
 }

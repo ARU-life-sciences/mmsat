@@ -1,14 +1,15 @@
 //! TSV output.
 
 use crate::engine::Report;
-use crate::seq::{Sequence, decode, gc};
+use crate::seq::decode;
 use std::io::{self, Write};
 
 pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand\tperiod\tcons_len\tcopies\tidentity\tidentity_median\thor_mult\thor_unit_bp\thor_fraction\thor_identity\tgc\tconsensus";
 
 /// One row per array (BED-like: 0-based half-open). `consensus` is the
 /// monomer in its family's strand and phase.
-pub fn write_arrays<W: Write>(w: &mut W, r: &Report, seqs: &[Sequence]) -> io::Result<()> {
+pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
+    let seqs = &r.seqs;
     writeln!(w, "{ARRAYS_HEADER}")?;
     for (i, a) in r.arrays.iter().enumerate() {
         let (hm, hu, hf, hi) = match &a.hor {
@@ -34,7 +35,7 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report, seqs: &[Sequence]) -> io::R
             hu,
             hf,
             hi,
-            gc(&seqs[a.seq].codes[a.start..a.end]),
+            a.gc,
             decode(&a.consensus_family),
         )?;
     }
@@ -45,7 +46,8 @@ pub const FAMILIES_HEADER: &str =
     "#family\tcons_len\tarrays\ttotal_bp\tseqs\tlargest_bp\tlargest_seq\tidentity\thor_arrays\tconsensus";
 
 /// One row per family, largest first.
-pub fn write_families<W: Write>(w: &mut W, r: &Report, seqs: &[Sequence]) -> io::Result<()> {
+pub fn write_families<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
+    let seqs = &r.seqs;
     writeln!(w, "{FAMILIES_HEADER}")?;
     for (i, f) in r.families.iter().enumerate() {
         let largest = f.members.iter().max_by_key(|&&m| r.arrays[m].len()).map(|&m| &r.arrays[m]);
@@ -78,7 +80,8 @@ pub fn write_families<W: Write>(w: &mut W, r: &Report, seqs: &[Sequence]) -> io:
 pub const MONOMERS_HEADER: &str = "#seq\tstart\tend\tarray\tidentity";
 
 /// One row per monomer copy.
-pub fn write_monomers<W: Write>(w: &mut W, r: &Report, seqs: &[Sequence]) -> io::Result<()> {
+pub fn write_monomers<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
+    let seqs = &r.seqs;
     writeln!(w, "{MONOMERS_HEADER}")?;
     for (i, a) in r.arrays.iter().enumerate() {
         let m = a.consensus.len();

@@ -31,6 +31,14 @@ impl Sequence {
     pub fn from_ascii(name: impl Into<String>, seq: &[u8]) -> Self {
         Self { name: name.into(), codes: encode(seq) }
     }
+
+    /// From line-wrapped sequence text (line breaks skipped), without an
+    /// intermediate unwrapped copy.
+    pub fn from_lines(name: impl Into<String>, seq: &[u8], len_hint: usize) -> Self {
+        let mut codes = Vec::with_capacity(len_hint);
+        codes.extend(seq.iter().filter(|&&c| c != b'\n' && c != b'\r').map(|&c| ENC[c as usize]));
+        Self { name: name.into(), codes }
+    }
     pub fn len(&self) -> usize {
         self.codes.len()
     }

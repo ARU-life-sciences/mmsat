@@ -64,6 +64,8 @@ pub struct Array {
     /// same orientation as the family consensus
     pub strand: bool,
     pub hor: Option<Hor>,
+    /// GC fraction of the array (over A, C, G, T)
+    pub gc: f64,
 }
 
 impl Array {
@@ -423,6 +425,7 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
             family: usize::MAX,
             strand: true,
             hor: None,
+            gc: 0.0,
         });
     }
     out
