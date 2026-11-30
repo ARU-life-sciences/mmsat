@@ -1,0 +1,509 @@
+//! Pass 2: from a candidate region to tandem arrays.
+//!
+//! 1. Distances to the previous k-mer occurrence for every position.
+//! 2. Windows whose distances cluster at one period; runs of windows with
+//!    compatible periods (equal or a multiple, for HOR vs monomer) are rough
+//!    arrays.
+//! 3. Per rough array: period estimate, de Bruijn seed, polished monomer
+//!    consensus.
+//! 4. Wraparound decomposition of the padded rough array into monomer
+//!    copies, each scored `(1 − θ)·length − edits`; maximal scoring runs of
+//!    copies are the arrays (so flanks, and insertions such as TEs inside an
+//!    array, fall outside them).
+
+use crate::consensus;
+use crate::engine::Params;
+use crate::hor::Hor;
+use crate::kmer::with_scanner;
+use crate::period::{self, PeriodEst};
+use crate::segment::max_segments;
+use crate::wrap;
+use std::collections::BTreeMap;
+
+/// One monomer copy, in sequence coordinates, with its edit cost to the
+/// array consensus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonomerCopy {
+    pub start: u32,
+    pub end: u32,
+    pub cost: u32,
+}
+
+impl MonomerCopy {
+    pub fn len(&self) -> u32 {
+        self.end - self.start
+    }
+    pub fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+    /// 1 − edits / max(copy length, consensus length).
+    pub fn identity(&self, cons_len: usize) -> f64 {
+        let l = (self.len() as usize).max(cons_len).max(1);
+        (1.0 - self.cost as f64 / l as f64).max(0.0)
+    }
+}
+
+/// A tandem array.
+#[derive(Clone, Debug)]
+pub struct Array {
+    pub seq: usize,
+    /// 0-based, half-open
+    pub start: usize,
+    pub end: usize,
+    /// monomer consensus as codes, in the array's own orientation and phase
+    pub consensus: Vec<u8>,
+    /// the consensus turned to its family's strand and roughly its phase
+    pub consensus_family: Vec<u8>,
+    /// the de Bruijn HOR-unit consensus, when the distances pointed to one
+    pub hor_unit: Option<Vec<u8>>,
+    pub period_est: PeriodEst,
+    pub copies: Vec<MonomerCopy>,
+    pub score: f64,
+    /// index into the report's families
+    pub family: usize,
+    /// same orientation as the family consensus
+    pub strand: bool,
+    pub hor: Option<Hor>,
+}
+
+impl Array {
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+    pub fn is_empty(&self) -> bool {
+        self.end == self.start
+    }
+    fn interior(&self) -> &[MonomerCopy] {
+        if self.copies.len() > 2 { &self.copies[1..self.copies.len() - 1] } else { &self.copies }
+    }
+    /// Median length of the interior copies.
+    pub fn period(&self) -> u32 {
+        let mut v: Vec<u32> = self.interior().iter().map(|c| c.len()).collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(0)
+    }
+    /// Length-weighted mean identity of the copies to the consensus.
+    pub fn identity(&self) -> f64 {
+        let m = self.consensus.len();
+        let (mut w, mut s) = (0f64, 0f64);
+        for c in &self.copies {
+            w += c.len() as f64;
+            s += c.len() as f64 * c.identity(m);
+        }
+        if w > 0.0 { s / w } else { 0.0 }
+    }
+    pub fn identity_median(&self) -> f64 {
+        let m = self.consensus.len();
+        let mut v: Vec<f64> = self.interior().iter().map(|c| c.identity(m)).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    }
+}
+
+fn copy_score(c: &MonomerCopy, p: &Params) -> f64 {
+    (1.0 - p.min_identity) * c.len() as f64 - c.cost as f64
+}
+
+/// Densest 2% cluster of sorted distances: (its median, its size).
+fn mode(v: &[u32]) -> (u32, u32) {
+    let (mut bl, mut br) = (0usize, 0usize);
+    let mut r = 0usize;
+    for l in 0..v.len() {
+        r = r.max(l);
+        let lim = v[l] + v[l] / 50;
+        while r < v.len() && v[r] <= lim {
+            r += 1;
+        }
+        if r - l > br - bl {
+            bl = l;
+            br = r;
+        }
+    }
+    if br == bl { (0, 0) } else { (v[(bl + br) / 2], (br - bl) as u32) }
+}
+
+/// HOR-scale periods: windows of one complex HOR array report many
+/// different multiples of the monomer, so any two at least this long may
+/// share a run (peeling re-estimates the period of anything left over).
+const HOR_SCALE: u32 = 300;
+
+/// Periods equal within 4%, one a multiple (≤64×) of the other, or both
+/// HOR-scale.
+pub(crate) fn compatible(a: u32, b: u32) -> bool {
+    let (lo, hi) = if a <= b { (a as f64, b as f64) } else { (b as f64, a as f64) };
+    if lo <= 0.0 {
+        return false;
+    }
+    if a.min(b) >= HOR_SCALE {
+        return true;
+    }
+    let r = (hi / lo).round();
+    if !(1.0..=64.0).contains(&r) {
+        return false;
+    }
+    (hi - r * lo).abs() <= 0.04 * hi + 1.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Win {
+    /// distances cluster at this period
+    Periodic(u32),
+    /// most k-mers recur nearby but at no single distance (a complex HOR,
+    /// a degraded array, or a dense dispersed repeat)
+    Repetitive,
+    Quiet,
+}
+
+/// Rough arrays (region-relative half-open ranges) from per-position
+/// distances: runs of periodic windows with compatible periods. Repetitive
+/// windows carry a run across without starting one; more than three quiet
+/// windows, or an incompatible period, end it. Consensus, decomposition and
+/// peeling later decide what in a run is array.
+fn rough_arrays(ds: &[u32], p: &Params) -> Vec<(usize, usize)> {
+    let (w, n) = (p.win2, ds.len());
+    let mut wins: Vec<Win> = Vec::with_capacity(n.div_ceil(w));
+    let mut buf: Vec<u32> = Vec::with_capacity(w);
+    for a in (0..n).step_by(w) {
+        let b = (a + w).min(n);
+        let wl = (b - a) as f64;
+        buf.clear();
+        buf.extend(ds[a..b].iter().copied().filter(|&d| d > 0));
+        let hits = buf.len() as f64;
+        if hits < 0.2 * wl {
+            wins.push(Win::Quiet);
+            continue;
+        }
+        buf.sort_unstable();
+        let (per, cnt) = mode(&buf);
+        wins.push(if cnt as f64 >= 0.1 * wl {
+            Win::Periodic(per)
+        } else if hits >= 0.5 * wl {
+            Win::Repetitive
+        } else {
+            Win::Quiet
+        });
+    }
+    let mut out = Vec::new();
+    // (first window, last periodic window, reference period, quiet windows since)
+    let mut run: Option<(usize, usize, u32, usize)> = None;
+    for (i, wv) in wins.iter().enumerate() {
+        run = match (*wv, run) {
+            (Win::Periodic(pw), Some((a, _, rp, quiet))) if quiet <= 3 && compatible(rp, pw) => Some((a, i, rp, 0)),
+            (Win::Periodic(pw), Some((a, b, _, _))) => {
+                out.push((a, b));
+                Some((i, i, pw, 0))
+            }
+            (Win::Periodic(pw), None) => Some((i, i, pw, 0)),
+            (Win::Repetitive, r) => r,
+            (Win::Quiet, Some((a, b, rp, quiet))) => {
+                if quiet + 1 > 3 {
+                    out.push((a, b));
+                    None
+                } else {
+                    Some((a, b, rp, quiet + 1))
+                }
+            }
+            (Win::Quiet, None) => None,
+        };
+    }
+    if let Some((a, b, _, _)) = run {
+        out.push((a, b));
+    }
+    out.into_iter()
+        .map(|(a, b)| (a * w, ((b + 1) * w).min(n)))
+        .filter(|(a, b)| b - a >= (p.min_len / 2).max(1))
+        .collect()
+}
+
+/// Rough copy count of a long-period candidate: positions (in the rough
+/// array padded by a period on the left, where the first copy sits) whose
+/// k-mer recurs one to three periods back, in periods, plus the first copy.
+/// A dispersed pair (two LTRs, a duplicated TE) scores about 2, however its
+/// window runs were cut.
+fn tandem_copies(ds: &[u32], ra: usize, rb: usize, top: u32, pad: usize) -> f64 {
+    let a = ra.saturating_sub(top as usize + pad);
+    let b = (rb + pad).min(ds.len());
+    let t = period::tol(top as usize) as i64 + 2;
+    let covered = ds[a..b]
+        .iter()
+        .filter(|&&d| d > 0 && (1..=3i64).any(|j| (d as i64 - j * top as i64).abs() <= j * t))
+        .count();
+    covered as f64 / top as f64 + 1.0
+}
+
+/// A rough array waiting for consensus and decomposition.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoughJob {
+    pub seq: usize,
+    pub start: usize,
+    pub end: usize,
+    pub est: PeriodEst,
+}
+
+impl RoughJob {
+    /// Expected decomposition work, for scheduling the largest first.
+    pub fn cost(&self) -> u64 {
+        (self.end - self.start) as u64 * self.est.fund.max(1) as u64
+    }
+}
+
+/// Rough arrays in `s[start..end)` (sequence `seq`) that could hold an
+/// array of `min_copies`.
+pub(crate) fn rough_jobs(s: &[u8], seq: usize, start: usize, end: usize, p: &Params) -> Vec<RoughJob> {
+    let mut ds = vec![0u32; end - start];
+    let ctx = start.saturating_sub(p.max_period as usize);
+    with_scanner(p.k, |sc| sc.scan(s, ctx, start, end, p.max_period, |i, d| ds[i - start] = d));
+    let mut out = Vec::new();
+    let debug = std::env::var_os("SATIN_DEBUG").is_some();
+    for (ra, rb) in rough_arrays(&ds, p) {
+        let Some(est) = period::estimate(&ds[ra..rb], p.max_period) else {
+            if debug {
+                eprintln!("cand\t{seq}\t{}\t{}\tno-period", start + ra, rb - ra);
+            }
+            continue;
+        };
+        if est.top >= 1_000 {
+            let tc = tandem_copies(&ds, ra, rb, est.top, p.win2);
+            if debug {
+                eprintln!("cand\t{seq}\t{}\t{}\t{:?}\ttc={tc:.1}", start + ra, rb - ra, est);
+            }
+            if tc < p.min_copies as f64 - 0.5 {
+                continue;
+            }
+        }
+        out.push(RoughJob { seq, start: start + ra, end: start + rb, est });
+    }
+    out
+}
+
+/// [`build`] for a job, with a timing line on stderr when `SATIN_DEBUG` is set.
+pub(crate) fn run_job(s: &[u8], j: &RoughJob, p: &Params) -> Vec<Array> {
+    let t = std::time::Instant::now();
+    let got = build(s, j.seq, j.start, j.end, j.est, p);
+    if std::env::var_os("SATIN_DEBUG").is_some() {
+        eprintln!(
+            "rough\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}",
+            j.seq,
+            j.start,
+            j.end - j.start,
+            j.est.top,
+            j.est.fund,
+            got.len(),
+            got.iter().map(|a| a.len()).sum::<usize>(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    got
+}
+
+/// Rounds of peeling: stretches of a rough array left uncovered get their
+/// own consensus this many times at most.
+const MAX_PEEL: usize = 3;
+
+/// Consensus, decomposition and segmentation of one rough array
+/// `s[ra..rb)`.
+pub(crate) fn build(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Params) -> Vec<Array> {
+    build_at(s, seq, ra, rb, est, p, 0)
+}
+
+/// [`build`], then peel: a long stretch of the rough array that no array
+/// covers (monomers of another subfamily, too unlike this consensus) is
+/// built again with a consensus of its own.
+fn build_at(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Params, depth: usize) -> Vec<Array> {
+    let mut out = build_one(s, seq, ra, rb, est, p);
+    if depth >= MAX_PEEL {
+        return out;
+    }
+    let min_gap = p.min_len.max(5 * est.fund as usize).max(3_000);
+    let mut cov: Vec<(usize, usize)> = out.iter().map(|a| (a.start, a.end)).collect();
+    cov.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut cur = ra;
+    for &(x, y) in &cov {
+        if x > cur && x.min(rb) - cur >= min_gap {
+            gaps.push((cur, x.min(rb)));
+        }
+        cur = cur.max(y);
+    }
+    if rb > cur && rb - cur >= min_gap {
+        gaps.push((cur, rb));
+    }
+    // the whole rough array failed: one more try would see the same sequence
+    if cov.is_empty() {
+        return out;
+    }
+    for (ga, gb) in gaps {
+        // the gap's own period: it may be another satellite altogether
+        let mut ds = vec![0u32; gb - ga];
+        let ctx = ga.saturating_sub(p.max_period as usize);
+        with_scanner(p.k, |sc| sc.scan(s, ctx, ga, gb, p.max_period, |i, d| ds[i - ga] = d));
+        let Some(gest) = period::estimate(&ds, p.max_period) else { continue };
+        if gest.top >= 1_000 && tandem_copies(&ds, 0, gb - ga, gest.top, p.win2) < p.min_copies as f64 - 0.5 {
+            continue;
+        }
+        out.extend(build_at(s, seq, ga, gb, gest, p, depth + 1));
+    }
+    out
+}
+
+fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Params) -> Vec<Array> {
+    let (top, fund) = (est.top as usize, est.fund as usize);
+    let rl = rb - ra;
+    let mid = ra + rl / 2;
+    let sl = (30 * top).clamp(5_000, 300_000).min(rl);
+    let sa = mid - sl / 2;
+    let near = |x: usize, y: usize| (x as f64 - y as f64).abs() <= 0.1 * y as f64 + 1.0;
+    let mut hor_unit = None;
+    // A cycle at the fundamental is the monomer. A cycle at the top period
+    // of a multiple is a HOR unit (or a mixed run fooled the histogram):
+    // polish it whole and let `sub_period` find its monomer from sequence.
+    let seed: Vec<u8> = match consensus::debruijn_cycle(&s[sa..sa + sl], p.cons_k, top) {
+        Some(c) if near(c.len(), fund) => c,
+        Some(c) if est.mult >= 2 && near(c.len(), top) => {
+            hor_unit = Some(c.clone());
+            c
+        }
+        _ => s[mid..(mid + top).min(s.len())].to_vec(),
+    };
+    if seed.is_empty() {
+        return Vec::new();
+    }
+    // polish on up to four stretches spread along the rough array
+    // enough copies for one polishing round, at most 40 periods per stretch
+    let m0 = seed.len();
+    let seg_len = ((consensus::copies_for(m0) / 4 + 3) * m0).min(40 * m0).max(2_000).min(rl);
+    let nseg = if rl >= 4 * seg_len { 4 } else { 1 };
+    let segs: Vec<&[u8]> = if nseg == 1 {
+        let a = mid.saturating_sub(seg_len / 2).max(ra);
+        vec![&s[a..(a + seg_len).min(rb)]]
+    } else {
+        (0..nseg)
+            .map(|i| {
+                let a = ra + i * (rl - seg_len) / (nseg - 1);
+                &s[a..a + seg_len]
+            })
+            .collect()
+    };
+    let mut cons = consensus::refine(seed, &segs, consensus::copies_for(m0), 4);
+    if let Some(q) = consensus::sub_period(&cons, p.min_identity + 0.05) {
+        // a dimer or HOR-unit consensus: polish its monomer instead
+        if hor_unit.is_none() {
+            hor_unit = Some(cons.clone());
+        }
+        let seed = cons[..q].to_vec();
+        cons = consensus::refine(seed, &segs, consensus::copies_for(q), 4);
+    }
+    if cons.is_empty() {
+        return Vec::new();
+    }
+    let a = ra.saturating_sub(top + p.win2);
+    let b = (rb + p.win2).min(s.len());
+    let copies: Vec<MonomerCopy> = wrap::decompose_par(&s[a..b], &cons)
+        .into_iter()
+        .map(|c| MonomerCopy { start: c.start + a as u32, end: c.end + a as u32, cost: c.cost })
+        .collect();
+    let scores: Vec<f64> = copies.iter().map(|c| copy_score(c, p)).collect();
+    let mut out = Vec::new();
+    for (i0, i1) in max_segments(&scores) {
+        let cs = &copies[i0..i1];
+        let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
+        if cs.len() < p.min_copies || en - st < p.min_len {
+            continue;
+        }
+        out.push(Array {
+            seq,
+            start: st,
+            end: en,
+            consensus: cons.clone(),
+            consensus_family: Vec::new(),
+            hor_unit: hor_unit.clone(),
+            period_est: est,
+            copies: cs.to_vec(),
+            score: scores[i0..i1].iter().sum(),
+            family: usize::MAX,
+            strand: true,
+            hor: None,
+        });
+    }
+    out
+}
+
+fn overlaps(o: &BTreeMap<usize, usize>, s: usize, e: usize) -> bool {
+    o.range(..e).next_back().is_some_and(|(_, &oe)| oe > s)
+}
+
+/// Makes arrays disjoint: best-scoring first; a later array loses the
+/// copies that overlap ones already kept and splits at the holes.
+pub(crate) fn resolve_overlaps(mut arrays: Vec<Array>, nseq: usize, p: &Params) -> Vec<Array> {
+    arrays.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.seq.cmp(&b.seq)).then(a.start.cmp(&b.start)));
+    let mut occ: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); nseq];
+    let mut out = Vec::with_capacity(arrays.len());
+    for arr in arrays {
+        let o = &occ[arr.seq];
+        if !overlaps(o, arr.start, arr.end) {
+            occ[arr.seq].insert(arr.start, arr.end);
+            out.push(arr);
+            continue;
+        }
+        let mut runs: Vec<Vec<MonomerCopy>> = Vec::new();
+        let mut cur: Vec<MonomerCopy> = Vec::new();
+        for c in &arr.copies {
+            if overlaps(o, c.start as usize, c.end as usize) {
+                if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(*c);
+            }
+        }
+        if !cur.is_empty() {
+            runs.push(cur);
+        }
+        let mut kept = Vec::new();
+        for r in runs {
+            // trim low-scoring ends left by the cut
+            let scores: Vec<f64> = r.iter().map(|c| copy_score(c, p)).collect();
+            for (i0, i1) in max_segments(&scores) {
+                let cs = &r[i0..i1];
+                let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
+                if cs.len() < p.min_copies || en - st < p.min_len {
+                    continue;
+                }
+                kept.push(Array {
+                    start: st,
+                    end: en,
+                    copies: cs.to_vec(),
+                    score: scores[i0..i1].iter().sum(),
+                    ..arr.clone()
+                });
+            }
+        }
+        for k in kept {
+            occ[k.seq].insert(k.start, k.end);
+            out.push(k);
+        }
+    }
+    out.sort_by_key(|a| (a.seq, a.start));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_periods() {
+        assert!(compatible(178, 180));
+        assert!(compatible(171, 2052));
+        assert!(compatible(2720, 3232));
+        assert!(!compatible(178, 250));
+        assert!(!compatible(0, 5));
+    }
+
+    #[test]
+    fn mode_finds_cluster() {
+        let mut v = vec![178, 179, 178, 177, 356, 12, 178, 180, 5000];
+        v.sort_unstable();
+        assert_eq!(mode(&v), (178, 6));
+    }
+}
