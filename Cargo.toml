@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Fast tandem-repeat (satellite) array detection, consensus, monomer decomposition and higher-order-repeat structure"
 license = "MIT"
+include = ["/src", "/tests", "/Cargo.toml", "/README.md", "/LICENSE"]
 keywords = ["tandem-repeat", "satellite", "genomics", "bioinformatics", "centromere"]
 categories = ["science", "algorithms"]
 readme = "README.md"
