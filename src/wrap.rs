@@ -15,15 +15,20 @@ use rayon::prelude::*;
 /// given) and its edit cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WCopy {
+    /// Start in the text given.
     pub start: u32,
+    /// End (exclusive).
     pub end: u32,
+    /// Edit distance to the consensus.
     pub cost: u32,
 }
 
 impl WCopy {
+    /// Length in bp.
     pub fn len(&self) -> u32 {
         self.end - self.start
     }
+    /// True for a zero-length copy.
     pub fn is_empty(&self) -> bool {
         self.end == self.start
     }
@@ -107,10 +112,10 @@ const CHECK: usize = 512;
 /// Bit-parallel wraparound decomposition, any consensus length.
 ///
 /// Columns hold vertical deltas below row 0, whose value is the row-m
-/// score R[j]. Each column is stepped with the top delta set to +1 (an upper
-/// bound on R[j] − R[j−1]), which already gives R[j] exactly; if the true
+/// score `R[j]`. Each column is stepped with the top delta set to +1 (an upper
+/// bound on `R[j] − R[j−1]`), which already gives `R[j]` exactly; if the true
 /// delta differs the column is stepped again from the previous one with it.
-/// Only every [`CHECK`]th column is stored: the traceback recomputes a
+/// Only every 512th column is stored: the traceback recomputes a
 /// segment at a time from its checkpoint (one step per column, the top
 /// deltas now known from R), and recovers cell values from R and prefix
 /// popcounts. Memory is O((n/CHECK + CHECK)·⌈m/64⌉ + n) words.

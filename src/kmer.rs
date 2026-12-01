@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 
+/// Reusable previous-occurrence scanner; one per thread (see [`with_scanner`]).
 pub struct PrevScanner {
     k: u32,
     mask: u32,
@@ -25,6 +26,7 @@ impl PrevScanner {
         Self { k: k as u32, mask: (size - 1) as u32, table: vec![0; size], base: 0 }
     }
 
+    /// The k-mer size.
     pub fn k(&self) -> usize {
         self.k as usize
     }

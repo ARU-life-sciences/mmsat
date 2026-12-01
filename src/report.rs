@@ -4,6 +4,7 @@ use crate::engine::Report;
 use crate::seq::decode;
 use std::io::{self, Write};
 
+/// Header line of [`write_arrays`].
 pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand\tperiod\tcons_len\tcopies\tidentity\tidentity_median\thor_mult\thor_unit_bp\thor_fraction\thor_identity\tgc\tconsensus";
 
 /// One row per array (BED-like: 0-based half-open). `consensus` is the
@@ -42,6 +43,7 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     Ok(())
 }
 
+/// Header line of [`write_families`].
 pub const FAMILIES_HEADER: &str =
     "#family\tcons_len\tarrays\ttotal_bp\tseqs\tlargest_bp\tlargest_seq\tidentity\thor_arrays\tconsensus";
 
@@ -77,6 +79,7 @@ pub fn write_families<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     Ok(())
 }
 
+/// Header line of [`write_monomers`].
 pub const MONOMERS_HEADER: &str = "#seq\tstart\tend\tarray\tidentity";
 
 /// One row per monomer copy.

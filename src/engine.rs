@@ -59,11 +59,17 @@ impl Default for Params {
 /// Wall-clock seconds per stage, and how much sequence pass 2 looked at.
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
+    /// Pass 1: k-mer scan and candidate regions.
     pub scan_s: f64,
+    /// Pass 2: rough arrays, consensus, decomposition, overlaps.
     pub arrays_s: f64,
+    /// HOR analysis and GC.
     pub hor_s: f64,
+    /// Family clustering.
     pub families_s: f64,
+    /// Candidate regions from pass 1.
     pub regions: usize,
+    /// Total length of the candidate regions.
     pub region_bp: usize,
     /// rough arrays given consensus and decomposition
     pub rough: usize,
@@ -72,10 +78,13 @@ pub struct Timings {
 /// Name and length of a sequence the engine has seen (its codes may be gone).
 #[derive(Clone, Debug, Default)]
 pub struct SeqInfo {
+    /// Sequence name (FASTA ID).
     pub name: String,
+    /// Length in bp.
     pub len: usize,
 }
 
+/// Everything the engine found: sequences, arrays and families.
 #[derive(Clone, Debug)]
 pub struct Report {
     /// every sequence pushed, in order; `Array::seq` indexes this
@@ -84,6 +93,7 @@ pub struct Report {
     pub arrays: Vec<Array>,
     /// largest first
     pub families: Vec<Family>,
+    /// Wall-clock time per stage.
     pub timings: Timings,
 }
 
@@ -144,6 +154,7 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// An engine with these settings and nothing pushed yet.
     pub fn new(p: Params) -> Self {
         Self { p, seqs: Vec::new(), arrays: Vec::new(), timings: Timings::default() }
     }

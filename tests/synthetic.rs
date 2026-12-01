@@ -1,6 +1,6 @@
 //! End-to-end regression test on a synthetic genome with planted arrays.
 
-use satin::{Params, Sequence, find_arrays};
+use mmsat::{Params, Sequence, find_arrays};
 
 struct Rng(u64);
 impl Rng {

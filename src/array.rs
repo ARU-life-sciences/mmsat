@@ -24,15 +24,20 @@ use std::collections::BTreeMap;
 /// array consensus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonomerCopy {
+    /// Start in the sequence (0-based).
     pub start: u32,
+    /// End in the sequence (exclusive).
     pub end: u32,
+    /// Edit distance to the array consensus.
     pub cost: u32,
 }
 
 impl MonomerCopy {
+    /// Length in bp.
     pub fn len(&self) -> u32 {
         self.end - self.start
     }
+    /// True for a zero-length copy.
     pub fn is_empty(&self) -> bool {
         self.end == self.start
     }
@@ -46,9 +51,11 @@ impl MonomerCopy {
 /// A tandem array.
 #[derive(Clone, Debug)]
 pub struct Array {
+    /// Index of the sequence (into [`crate::Report::seqs`] or the input slice).
     pub seq: usize,
     /// 0-based, half-open
     pub start: usize,
+    /// End (0-based, exclusive).
     pub end: usize,
     /// monomer consensus as codes, in the array's own orientation and phase
     pub consensus: Vec<u8>,
@@ -56,22 +63,28 @@ pub struct Array {
     pub consensus_family: Vec<u8>,
     /// the de Bruijn HOR-unit consensus, when the distances pointed to one
     pub hor_unit: Option<Vec<u8>>,
+    /// Periods estimated from k-mer recurrence distances over the rough array.
     pub period_est: PeriodEst,
+    /// The monomer copies, contiguous and in sequence order.
     pub copies: Vec<MonomerCopy>,
+    /// Sum of copy scores, `(1 - min_identity) * length - edits`; ranks overlapping arrays.
     pub score: f64,
     /// index into the report's families
     pub family: usize,
     /// same orientation as the family consensus
     pub strand: bool,
+    /// Higher-order repeat structure, if any.
     pub hor: Option<Hor>,
     /// GC fraction of the array (over A, C, G, T)
     pub gc: f64,
 }
 
 impl Array {
+    /// Length in bp.
     pub fn len(&self) -> usize {
         self.end - self.start
     }
+    /// True for a zero-length array.
     pub fn is_empty(&self) -> bool {
         self.end == self.start
     }
@@ -94,6 +107,7 @@ impl Array {
         }
         if w > 0.0 { s / w } else { 0.0 }
     }
+    /// Median identity of the interior copies to the consensus.
     pub fn identity_median(&self) -> f64 {
         let m = self.consensus.len();
         let mut v: Vec<f64> = self.interior().iter().map(|c| c.identity(m)).collect();

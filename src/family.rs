@@ -11,12 +11,14 @@ use crate::array::Array;
 use crate::seq::{canonical_rotation, revcomp, rotate};
 use rayon::prelude::*;
 
+/// Arrays whose monomer consensuses match (any rotation, either strand).
 #[derive(Clone, Debug)]
 pub struct Family {
     /// canonical monomer consensus (codes)
     pub consensus: Vec<u8>,
     /// indices into the report's arrays, largest first
     pub members: Vec<usize>,
+    /// Total length of the member arrays.
     pub total_bp: usize,
     /// distinct sequences carrying the family
     pub n_seqs: usize,

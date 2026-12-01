@@ -8,8 +8,11 @@ use rayon::prelude::*;
 /// A stretch of one sequence worth a closer look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
+    /// Index of the sequence.
     pub seq: usize,
+    /// Start (0-based).
     pub start: usize,
+    /// End (exclusive).
     pub end: usize,
 }
 

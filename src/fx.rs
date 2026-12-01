@@ -5,6 +5,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
+/// Multiply-rotate hasher for integer keys (not DoS-resistant).
 #[derive(Default, Clone, Copy)]
 pub struct FxHasher {
     hash: u64,
@@ -48,6 +49,9 @@ impl Hasher for FxHasher {
     }
 }
 
+/// `BuildHasher` for [`FxHasher`].
 pub type FxBuild = BuildHasherDefault<FxHasher>;
+/// `HashMap` with [`FxHasher`].
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+/// `HashSet` with [`FxHasher`].
 pub type FxHashSet<K> = HashSet<K, FxBuild>;

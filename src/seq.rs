@@ -23,11 +23,14 @@ pub const DEC: [u8; 5] = *b"ACGTN";
 /// A named sequence held as codes.
 #[derive(Clone, Debug, Default)]
 pub struct Sequence {
+    /// Name (FASTA ID).
     pub name: String,
+    /// Bases as codes: A=0, C=1, G=2, T=3, anything else [`NB`].
     pub codes: Vec<u8>,
 }
 
 impl Sequence {
+    /// From ASCII bases (any case; IUPAC codes become [`NB`]).
     pub fn from_ascii(name: impl Into<String>, seq: &[u8]) -> Self {
         Self { name: name.into(), codes: encode(seq) }
     }
@@ -39,22 +42,27 @@ impl Sequence {
         codes.extend(seq.iter().filter(|&&c| c != b'\n' && c != b'\r').map(|&c| ENC[c as usize]));
         Self { name: name.into(), codes }
     }
+    /// Length in bp.
     pub fn len(&self) -> usize {
         self.codes.len()
     }
+    /// True for an empty sequence.
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
 }
 
+/// ASCII bases to codes (see [`ENC`]).
 pub fn encode(seq: &[u8]) -> Vec<u8> {
     seq.iter().map(|&c| ENC[c as usize]).collect()
 }
 
+/// Codes to ASCII bases (`N` for [`NB`]).
 pub fn decode(codes: &[u8]) -> String {
     codes.iter().map(|&c| DEC[c.min(NB) as usize] as char).collect()
 }
 
+/// Reverse complement of codes ([`NB`] stays [`NB`]).
 pub fn revcomp(codes: &[u8]) -> Vec<u8> {
     codes.iter().rev().map(|&c| if c < NB { 3 - c } else { NB }).collect()
 }

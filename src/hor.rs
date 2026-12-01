@@ -17,6 +17,7 @@ pub const SUPPORT: f64 = 0.6;
 /// split into by [`crate::consensus::sub_period`]).
 pub const MAX_MULT: usize = 64;
 
+/// Higher-order repeat structure of an array: HOR units of `mult` monomers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hor {
     /// monomers per HOR unit

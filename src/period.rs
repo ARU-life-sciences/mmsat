@@ -13,6 +13,7 @@ const PEAK_FRAC: f64 = 0.05;
 /// Multiples of a fundamental count as supported at this fraction of the top.
 const MULT_FRAC: f64 = 0.02;
 
+/// Periods read from a distance histogram.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeriodEst {
     /// strongest period (bp)

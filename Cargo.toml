@@ -1,10 +1,13 @@
 [package]
-name = "satin"
+name = "mmsat"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast tandem-repeat (satellite) array detection, consensus, monomer decomposition and higher-order-repeat structure"
 license = "MIT"
+keywords = ["tandem-repeat", "satellite", "genomics", "bioinformatics", "centromere"]
+categories = ["science", "algorithms"]
+readme = "README.md"
 
 [dependencies]
 rayon = "1.10"

@@ -1,6 +1,7 @@
 //! Unit-cost alignments: global with traceback (for consensus voting) and
 //! bit-parallel semi-global search (Myers 1999, Hyyrö's multi-word form).
 
+/// One alignment column, as produced by [`global_ops`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     /// match or mismatch: consumes one base of each
