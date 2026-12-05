@@ -2,7 +2,7 @@
 
 Fast satellite (tandem-repeat array) detection for genome assemblies. For each array it finds the monomer consensus and period, cuts it into monomer copies with their identity, detects higher-order repeats (HORs) and groups arrays into families across sequences. It depends only on rayon.
 
-mmsat is the engine behind [cdet](../README.md), but it knows nothing about centromeres and can be used on its own.
+mmsat is the engine behind [cdet](https://github.com/ARU-life-sciences/cdet), but it knows nothing about centromeres and can be used on its own.
 
 ```rust,no_run
 use mmsat::{Engine, Params, Sequence, find_arrays};
