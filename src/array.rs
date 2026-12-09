@@ -48,6 +48,44 @@ impl MonomerCopy {
     }
 }
 
+/// Which detector found an array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Detector {
+    /// The satellite engine (k-mer recurrence, any period, long arrays).
+    #[default]
+    Satellite,
+    /// The short-period detector ([`crate::short`]).
+    Short,
+}
+
+/// Alignment counts of an array against its consensus (TRF's statistics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlnStats {
+    /// Alignment score (match +2, mismatch and indel −7 by default).
+    pub score: i32,
+    /// Aligned positions where the base equals the consensus.
+    pub matches: u32,
+    /// Aligned positions where it does not.
+    pub mismatches: u32,
+    /// Bases in the array not in the consensus.
+    pub insertions: u32,
+    /// Consensus bases missing from the array.
+    pub deletions: u32,
+}
+
+impl AlnStats {
+    /// Matches over all alignment columns.
+    pub fn pct_match(&self) -> f64 {
+        let n = self.matches + self.mismatches + self.insertions + self.deletions;
+        if n == 0 { 0.0 } else { 100.0 * self.matches as f64 / n as f64 }
+    }
+    /// Indels over all alignment columns.
+    pub fn pct_indel(&self) -> f64 {
+        let n = self.matches + self.mismatches + self.insertions + self.deletions;
+        if n == 0 { 0.0 } else { 100.0 * (self.insertions + self.deletions) as f64 / n as f64 }
+    }
+}
+
 /// A tandem array.
 #[derive(Clone, Debug)]
 pub struct Array {
@@ -77,6 +115,10 @@ pub struct Array {
     pub hor: Option<Hor>,
     /// GC fraction of the array (over A, C, G, T)
     pub gc: f64,
+    /// The detector that found it.
+    pub detector: Detector,
+    /// Alignment counts against the consensus, where the detector keeps them.
+    pub stats: Option<AlnStats>,
 }
 
 impl Array {
@@ -331,23 +373,12 @@ fn build_at(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Para
         return out;
     }
     let min_gap = p.min_len.max(5 * est.fund as usize).max(3_000);
-    let mut cov: Vec<(usize, usize)> = out.iter().map(|a| (a.start, a.end)).collect();
-    cov.sort_unstable();
-    let mut gaps = Vec::new();
-    let mut cur = ra;
-    for &(x, y) in &cov {
-        if x > cur && x.min(rb) - cur >= min_gap {
-            gaps.push((cur, x.min(rb)));
-        }
-        cur = cur.max(y);
-    }
-    if rb > cur && rb - cur >= min_gap {
-        gaps.push((cur, rb));
-    }
+    let cov: Vec<(usize, usize)> = out.iter().map(|a| (a.start, a.end)).collect();
     // the whole rough array failed: one more try would see the same sequence
     if cov.is_empty() {
         return out;
     }
+    let gaps = uncovered(ra, rb, cov, min_gap);
     for (ga, gb) in gaps {
         // the gap's own period: it may be another satellite altogether
         let mut ds = vec![0u32; gb - ga];
@@ -360,6 +391,26 @@ fn build_at(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Para
         out.extend(build_at(s, seq, ga, gb, gest, p, depth + 1));
     }
     out
+}
+
+/// Stretches of `ra..rb` at least `min_gap` long that no range in `cov`
+/// covers. Ranges may reach past either end (decomposition runs on padded
+/// text).
+fn uncovered(ra: usize, rb: usize, mut cov: Vec<(usize, usize)>, min_gap: usize) -> Vec<(usize, usize)> {
+    cov.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut cur = ra;
+    for &(x, y) in &cov {
+        let x = x.min(rb);
+        if x > cur && x - cur >= min_gap {
+            gaps.push((cur, x));
+        }
+        cur = cur.max(y);
+    }
+    if rb > cur && rb - cur >= min_gap {
+        gaps.push((cur, rb));
+    }
+    gaps
 }
 
 fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Params) -> Vec<Array> {
@@ -440,6 +491,8 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
             strand: true,
             hor: None,
             gc: 0.0,
+            detector: Detector::Satellite,
+            stats: None,
         });
     }
     out
@@ -515,6 +568,16 @@ mod tests {
         assert!(compatible(2720, 3232));
         assert!(!compatible(178, 250));
         assert!(!compatible(0, 5));
+    }
+
+    /// MS-01: an array ending past the rough array's end, then another
+    /// beyond it, underflowed the gap length (`--min-len 10` on the
+    /// planted-array bench: capacity overflow in release).
+    #[test]
+    fn ms01_uncovered_ranges_past_the_end() {
+        assert_eq!(uncovered(1000, 5000, vec![(900, 5100), (5200, 5300)], 100), vec![]);
+        assert_eq!(uncovered(1000, 5000, vec![(2000, 3000)], 100), vec![(1000, 2000), (3000, 5000)]);
+        assert_eq!(uncovered(1000, 5000, vec![(1000, 4950), (6000, 7000)], 100), vec![]);
     }
 
     #[test]

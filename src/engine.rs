@@ -5,6 +5,7 @@ use crate::family::{self, Family};
 use crate::hor;
 use crate::scan;
 use crate::seq::Sequence;
+use crate::short::{self, ShortParams};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -35,6 +36,9 @@ pub struct Params {
     pub family_identity: f64,
     /// pass-1 chunk (bp)
     pub chunk: usize,
+    /// the short-period detector's settings; `None` turns it off (cdet runs
+    /// the satellite engine alone)
+    pub short: Option<ShortParams>,
 }
 
 impl Default for Params {
@@ -52,6 +56,7 @@ impl Default for Params {
             hor_k: 12,
             family_identity: 0.7,
             chunk: 8_000_000,
+            short: Some(ShortParams::default()),
         }
     }
 }
@@ -65,6 +70,10 @@ pub struct Timings {
     pub arrays_s: f64,
     /// HOR analysis and GC.
     pub hor_s: f64,
+    /// The short-period detector.
+    pub short_s: f64,
+    /// Short arrays kept (before the merge with satellite arrays).
+    pub short_arrays: usize,
     /// Family clustering.
     pub families_s: f64,
     /// Candidate regions from pass 1.
@@ -102,6 +111,8 @@ impl Timings {
         self.scan_s += o.scan_s;
         self.arrays_s += o.arrays_s;
         self.hor_s += o.hor_s;
+        self.short_s += o.short_s;
+        self.short_arrays += o.short_arrays;
         self.regions += o.regions;
         self.region_bp += o.region_bp;
         self.rough += o.rough;
@@ -138,10 +149,62 @@ fn batch(seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Array>, Timings) 
         let s = &seqs[a.seq].codes;
         a.hor = hor::analyse(s, &a.copies, p.hor_k);
         a.gc = crate::seq::gc(&s[a.start..a.end]);
-        a.seq += offset;
     });
     t.hor_s = t2.elapsed().as_secs_f64();
+
+    if let Some(sp) = &p.short {
+        let t3 = Instant::now();
+        let shorts: Vec<Array> =
+            seqs.par_iter().enumerate().flat_map_iter(|(i, s)| short::find(&s.codes, i, sp)).collect();
+        t.short_arrays = shorts.len();
+        arrays = merge_short(arrays, shorts, seqs.len());
+        t.short_s = t3.elapsed().as_secs_f64();
+    }
+    for a in arrays.iter_mut() {
+        a.seq += offset;
+    }
     (arrays, t)
+}
+
+/// Satellite arrays and short arrays together, sorted by sequence and
+/// start. A short array is dropped when a satellite array with the same
+/// period, or a consensus of at most four of its units (within 4%), covers
+/// at least half of it: the
+/// satellite engine's copy carries the HORs and the family. Short arrays
+/// of other periods inside a satellite array are kept (a microsatellite in
+/// a satellite monomer, say).
+fn merge_short(sat: Vec<Array>, shorts: Vec<Array>, nseq: usize) -> Vec<Array> {
+    let mut by_seq: Vec<Vec<(usize, usize, u32)>> = vec![Vec::new(); nseq];
+    for a in &sat {
+        by_seq[a.seq].push((a.start, a.end, a.period().max(a.consensus.len() as u32)));
+    }
+    for v in by_seq.iter_mut() {
+        v.sort_unstable();
+    }
+    let keep = |x: &Array| {
+        let v = &by_seq[x.seq];
+        let per = x.consensus.len() as u32;
+        let len = x.end - x.start;
+        // satellite arrays are disjoint, so those overlapping x are a run
+        let i = v.partition_point(|&(_, e, _)| e <= x.start);
+        let mut cov = 0usize;
+        for &(s, e, sp) in &v[i..] {
+            if s >= x.end {
+                break;
+            }
+            if same_unit(sp, per) {
+                cov += e.min(x.end) - s.max(x.start);
+            }
+        }
+        2 * cov < len
+    };
+    let mut out: Vec<Array> = shorts.into_iter().filter(keep).collect();
+    fn same_unit(sat: u32, per: u32) -> bool {
+        (1..=4).any(|k| (sat as f64 - (k * per) as f64).abs() <= 0.04 * sat as f64 + 0.5)
+    }
+    out.extend(sat);
+    out.sort_by_key(|a| (a.seq, a.start, a.end));
+    out
 }
 
 /// Streams sequences through the engine in batches, so only one batch of
@@ -174,7 +237,7 @@ impl Engine {
         arrays.sort_by_key(|a| (a.seq, a.start));
         let mut t = self.timings;
         let t3 = Instant::now();
-        let families = family::cluster(&mut arrays, self.p.family_identity);
+        let families = family::cluster_all(&mut arrays, self.p.family_identity);
         t.families_s = t3.elapsed().as_secs_f64();
         Report { seqs: self.seqs, arrays, families, timings: t }
     }

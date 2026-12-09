@@ -83,13 +83,15 @@ pub mod report;
 pub mod scan;
 pub mod segment;
 pub mod seq;
+pub mod short;
 pub mod wrap;
 
-pub use array::{Array, MonomerCopy};
+pub use array::{AlnStats, Array, Detector, MonomerCopy};
 pub use engine::{Engine, Params, Report, SeqInfo, Timings, find_arrays};
 pub use family::Family;
 pub use hor::Hor;
 pub use seq::Sequence;
+pub use short::ShortParams;
 
 // compile the README's examples as doctests
 #[doc = include_str!("../README.md")]

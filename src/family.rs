@@ -7,7 +7,8 @@
 //! strands), so the same satellite reads the same in every genome.
 
 use crate::align::circular;
-use crate::array::Array;
+use crate::array::{Array, Detector};
+use std::collections::HashMap;
 use crate::seq::{canonical_rotation, revcomp, rotate};
 use rayon::prelude::*;
 
@@ -86,6 +87,60 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
         f.n_seqs = seqs.len();
     }
     // renumber by total length
+    let mut idx: Vec<usize> = (0..fams.len()).collect();
+    idx.sort_by(|&a, &b| fams[b].total_bp.cmp(&fams[a].total_bp).then(a.cmp(&b)));
+    let mut new_id = vec![0usize; fams.len()];
+    for (new, &old) in idx.iter().enumerate() {
+        new_id[old] = new;
+    }
+    for a in arrays.iter_mut() {
+        if a.family != usize::MAX {
+            a.family = new_id[a.family];
+        }
+    }
+    let mut slots: Vec<Option<Family>> = fams.into_iter().map(Some).collect();
+    idx.iter().map(|&old| slots[old].take().expect("family")).collect()
+}
+
+/// Families of all arrays: satellite arrays by [`cluster`]; short-period
+/// arrays by their canonical unit (least rotation over both strands, exact),
+/// so (CA)n and (TG)n share one family. Families are numbered by total
+/// length, largest first, and `members` index `arrays`.
+pub fn cluster_all(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
+    let (sat_idx, short_idx): (Vec<usize>, Vec<usize>) =
+        (0..arrays.len()).partition(|&i| arrays[i].detector == Detector::Satellite);
+    // satellite families on a compact copy, then mapped back
+    let mut sat: Vec<Array> = sat_idx.iter().map(|&i| arrays[i].clone()).collect();
+    let mut fams = cluster(&mut sat, min_identity);
+    for (k, a) in sat.into_iter().enumerate() {
+        arrays[sat_idx[k]] = a;
+    }
+    for f in fams.iter_mut() {
+        for m in f.members.iter_mut() {
+            *m = sat_idx[*m];
+        }
+    }
+    let mut by_unit: HashMap<Vec<u8>, usize> = HashMap::new();
+    for &i in &short_idx {
+        let (canon, strand) = canonical_rotation(&arrays[i].consensus);
+        let fi = *by_unit.entry(canon.clone()).or_insert_with(|| {
+            fams.push(Family { consensus: canon.clone(), members: Vec::new(), total_bp: 0, n_seqs: 0 });
+            fams.len() - 1
+        });
+        let a = &mut arrays[i];
+        a.consensus_family = canon;
+        a.family = fi;
+        a.strand = strand;
+        fams[fi].members.push(i);
+    }
+    for f in fams.iter_mut() {
+        f.members.sort_by(|&x, &y| arrays[y].len().cmp(&arrays[x].len()).then(x.cmp(&y)));
+        f.total_bp = f.members.iter().map(|&i| arrays[i].len()).sum();
+        let mut seqs: Vec<usize> = f.members.iter().map(|&i| arrays[i].seq).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        f.n_seqs = seqs.len();
+    }
     let mut idx: Vec<usize> = (0..fams.len()).collect();
     idx.sort_by(|&a, &b| fams[b].total_bp.cmp(&fams[a].total_bp).then(a.cmp(&b)));
     let mut new_id = vec![0usize; fams.len()];

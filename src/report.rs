@@ -94,3 +94,32 @@ pub fn write_monomers<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Header line of [`write_bed`] (BED6, then period, copies, identity to the
+/// consensus and consensus length).
+pub const BED_HEADER: &str = "#seq\tstart\tend\tname\tscore\tstrand\tperiod\tcopies\tidentity\tcons_len";
+
+/// One BED line per array, in sequence order: BED6 (name = family, score =
+/// the array score capped at 1000, strand = the family's), then period,
+/// copies, identity and consensus length. Sorts and merges as plain BED.
+pub fn write_bed<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
+    let seqs = &r.seqs;
+    writeln!(w, "{BED_HEADER}")?;
+    for a in &r.arrays {
+        writeln!(
+            w,
+            "{}\t{}\t{}\tF{}\t{}\t{}\t{}\t{}\t{:.4}\t{}",
+            seqs[a.seq].name,
+            a.start,
+            a.end,
+            a.family + 1,
+            a.score.round().clamp(0.0, 1000.0) as u32,
+            if a.strand { '+' } else { '-' },
+            a.period(),
+            a.copies.len(),
+            a.identity(),
+            a.consensus.len(),
+        )?;
+    }
+    Ok(())
+}
