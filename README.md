@@ -4,20 +4,82 @@ Fast tandem-repeat detection for genome assemblies, from microsatellites to sate
 
 mmsat is also the engine behind [cdet](https://github.com/ARU-life-sciences/cdet), but it knows nothing about centromeres and can be used on its own.
 
-## Use
+**Documentation:** [output columns](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md) · [library API](https://docs.rs/mmsat) · [changelog](https://github.com/ARU-life-sciences/mmsat/blob/main/CHANGELOG.md) · [llms.txt](https://github.com/ARU-life-sciences/mmsat/blob/main/llms.txt), a one-page summary for language models and scripts.
+
+## Install
 
 ```sh
 cargo install mmsat
+```
+
+From 0.2.0, each [GitHub release](https://github.com/ARU-life-sciences/mmsat/releases) also has binaries for Linux (x86_64), macOS (arm64 and x86_64) and Windows.
+
+## Use
+
+```sh
 mmsat find genome.fa.gz -o out -j 16
 ```
 
 This writes three tables:
 
-- `out.tandem.bed`: one line per array, sorted. BED6 (the name is the family, the score the array score capped at 1000, the strand the family's), then period, copies, identity to the consensus and consensus length.
+- `out.tandem.bed`: one line per array, sorted. BED6 (the name is the family, the score the array score capped at 1000, the strand the family's), then period, copies, identity to the consensus and consensus length. It works directly as a mask (`mmft mask -b`, `bedtools maskfasta`).
 - `out.arrays.tsv`: one row per array: position and length, array and family names, strand, period, consensus length, copies, mean and median copy identity, HOR multiplicity, unit length, fraction and copy identity, GC, the consensus (turned to the family's strand and phase) and the detector that found it (`satellite`, `short` or `diverged`).
 - `out.families.tsv`: one row per family, largest first: consensus length, arrays, total bp, sequences carrying it, the largest array and its sequence, mean identity, arrays with a HOR, and the family consensus.
 
-`--monomers` adds `out.monomers.tsv`, one row per copy. `--min-len`, `--min-copies`, `--max-period` and `--min-identity` tune the satellite engine. `--batch-mb` sets how much sequence is held at once (100 Mb by default; a longer sequence is taken whole). Sequences may be up to 4,294,967,295 bp long. Results do not depend on the thread count or the batch size.
+[docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md) defines every column, with examples. Coordinates are 0-based and half-open, as in BED.
+
+The options:
+
+- `--monomers` adds `out.monomers.tsv`, one row per copy.
+- `--json` prints a one-line JSON summary on stdout: the files written, the counts per detector, the families and the run time.
+- `--satellites-only` runs the satellite engine alone, as mmsat 0.1 did.
+- `--min-len`, `--min-copies`, `--max-period` and `--min-identity` tune the satellite engine.
+- `--batch-mb` sets how much sequence is held at once (100 Mb by default; a longer sequence is taken whole).
+
+Sequences may be up to 4,294,967,295 bp long. Results do not depend on the thread count or the batch size. `mmsat find --help` describes the outputs and the exit status (0 success, 1 error, 2 bad arguments).
+
+## Library
+
+```rust,no_run
+// a file: FASTA, FASTQ or GenBank, plain, gzip or BGZF
+let report = mmsat::find_file("genome.fa.gz", &mmsat::Params::default())?;
+for a in &report.arrays {
+    println!("{}\t{}\t{}\t{}\t{}", report.seq_name(a), a.start, a.end, a.period(), a.detector.as_str());
+}
+let s = report.summary(); // counts per detector, bases covered, families
+println!("{} arrays covering {} bp in {} families", s.arrays, s.covered_bp, s.families);
+# Ok::<(), std::io::Error>(())
+```
+
+```rust,no_run
+use mmsat::{Engine, Params, Sequence, find_arrays};
+
+// sequences already in memory
+let seqs = vec![Sequence::from_ascii("chr1", b"ACGT...")];
+let report = find_arrays(&seqs, &Params::default());
+for a in &report.arrays {
+    println!("{}:{}-{} period {} x{} identity {:.3}", report.seq_name(a), a.start, a.end, a.period(), a.n_copies(), a.identity());
+    if let Some(h) = &a.hor {
+        println!("  HOR: {} monomers, {} bp", h.mult, h.unit_bp);
+    }
+}
+
+// or in batches, so only one batch of sequence is held in memory; without
+// the copies themselves (counts and identities are kept)
+let mut e = Engine::new(Params { keep_copies: false, ..Params::default() });
+e.push(&seqs);
+let report = e.finish();
+mmsat::report::write_arrays(&mut std::io::stdout(), &report)?;
+# Ok::<(), std::io::Error>(())
+```
+
+`Params` holds every threshold and turns detectors off (`short: None`, `diverged: None`). `Params::satellites_only()` gives mmsat 0.1's satellite engine. Consensuses are held as codes; `Array::consensus_seq()` and `Family::consensus_seq()` give bases. The `mmsat` command is behind the default `cli` feature. A library that reads files needs only `fasta`:
+
+```toml
+mmsat = { version = "0.2", default-features = false, features = ["fasta"] }
+```
+
+With `default-features = false` alone, the library depends only on rayon. The [API documentation](https://docs.rs/mmsat) has the data model, recipes (fewer threads, less memory, one detector) and what counts as a breaking change.
 
 ## Method
 
@@ -51,33 +113,6 @@ Each comparison ran in one LSF job on one node (AMD EPYC 7713, twice as many slo
 | Human CHM13 (3.1 Gb) | 16 | 104 s, 2.33 GB | 179 s, 2.61 GB | |
 
 TRF stalls on arrays longer than its `-l` limit (`docs/notes/comparator_bugs.md`); in windows it took about 47 times mmsat's CPU time on CHM13. mmsat reads sequences in pieces and works on 100 Mb batches, so its memory grows with threads rather than genome size. On Kew-1, 1, 4 and 8 threads take 46, 14 and 8 s and peak at 214, 354 and 429 MB, with identical output.
-
-## Library
-
-```rust,no_run
-use mmsat::{Engine, Params, Sequence, find_arrays};
-
-// all at once
-let seqs = vec![Sequence::from_ascii("chr1", b"ACGT...")];
-let report = find_arrays(&seqs, &Params::default());
-for a in &report.arrays {
-    let name = &report.seqs[a.seq].name;
-    println!("{name}:{}-{} period {} x{} identity {:.3}", a.start, a.end, a.period(), a.n_copies(), a.identity());
-    if let Some(h) = &a.hor {
-        println!("  HOR: {} monomers, {} bp", h.mult, h.unit_bp);
-    }
-}
-
-// or in batches, so only one batch of sequence is held in memory; without
-// the copies themselves (counts and identities are kept)
-let mut e = Engine::new(Params { keep_copies: false, ..Params::default() });
-e.push(&seqs);
-let report = e.finish();
-mmsat::report::write_arrays(&mut std::io::stdout(), &report)?;
-# Ok::<(), std::io::Error>(())
-```
-
-`Params` turns detectors off (`short: None`, `diverged: None`) and holds every threshold. Coordinates are 0-based and half-open; consensuses are codes (`seq::decode` turns them into bases).
 
 ## Benchmarks
 

@@ -5,57 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn seq(&mut self, n: usize) -> Vec<u8> {
-        (0..n).map(|_| b"ACGT"[(self.next() % 4) as usize]).collect()
-    }
-    /// copies of `unit`, each with substitutions at rate `per_mille`/1000
-    fn array(&mut self, unit: &[u8], copies: usize, per_mille: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        for _ in 0..copies {
-            for &b in unit {
-                out.push(if self.next() % 1000 < per_mille { b"ACGT"[(self.next() % 4) as usize] } else { b });
-            }
-        }
-        out
-    }
-}
-
-/// Two sequences, an empty one between them: a 178 bp satellite and a
-/// (CA)n microsatellite in the first, a 9 bp microsatellite in the second.
-fn records() -> Vec<(&'static str, Vec<u8>)> {
-    let mut r = Rng(0xc11);
-    let mut a = r.seq(10_000);
-    let mono = r.seq(178);
-    a.extend(r.array(&mono, 30, 50));
-    a.extend(r.seq(20_000));
-    a.extend(r.array(b"CA", 60, 20));
-    a.extend(r.seq(20_000));
-    let mut b = r.seq(15_000);
-    let micro = r.seq(9);
-    b.extend(r.array(&micro, 40, 30));
-    b.extend(r.seq(15_000));
-    vec![("chr1", a), ("empty", Vec::new()), ("chr2", b)]
-}
-
-fn fasta(width: usize, eol: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (name, s) in records() {
-        out.extend(format!(">{name} some description{eol}").bytes());
-        for line in s.chunks(width) {
-            out.extend_from_slice(line);
-            out.extend(eol.bytes());
-        }
-    }
-    out
-}
+mod common;
+use common::{Rng, fasta, records};
 
 fn fastq() -> Vec<u8> {
     let mut out = Vec::new();
@@ -187,4 +138,62 @@ fn records_longer_than_a_piece() {
     assert!(near(4_100_000, "171") && near(8_202_600, "5"), "{}", whole[0]);
     assert_eq!(find(d.join("big.fa").to_str().unwrap(), &d.join("bigf"), &[], None), whole, "mapped pieces");
     assert_eq!(find("-", &d.join("bigs"), &[], Some(&fa)), whole, "streamed pieces");
+}
+
+/// The value of a numeric JSON key (the first `"key":` followed by a digit).
+fn json_num(json: &str, key: &str) -> usize {
+    let pat = format!("\"{key}\":");
+    json.match_indices(&pat)
+        .find_map(|(i, _)| {
+            let rest = &json[i + pat.len()..];
+            let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            n.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("no number for {key} in {json}"))
+}
+
+#[test]
+fn json_summary_matches_the_tables() {
+    let d = dir();
+    std::fs::write(d.join("j.fa"), fasta(60, "\n")).unwrap();
+    let out = d.join("j \"quoted\"");
+    let o = Command::new(env!("CARGO_BIN_EXE_mmsat"))
+        .args(["find", d.join("j.fa").to_str().unwrap(), "-j", "2", "--json", "--monomers", "-o"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let json = String::from_utf8(o.stdout).unwrap();
+    // one object on one line, and nothing else on stdout
+    assert!(json.starts_with('{') && json.ends_with("}\n") && json.lines().count() == 1, "{json}");
+    // the output path's quotes are escaped
+    assert!(json.contains("j \\\"quoted\\\".arrays.tsv"), "{json}");
+    let read = |suf: &str| {
+        let mut p = out.as_os_str().to_owned();
+        p.push(suf);
+        std::fs::read_to_string(p).unwrap()
+    };
+    let arrays = read(".arrays.tsv");
+    let rows: Vec<Vec<&str>> = arrays.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    let count = |det: &str| rows.iter().filter(|r| r[18] == det).count();
+    assert_eq!(json_num(&json, "arrays"), rows.len());
+    assert_eq!(json_num(&json, "satellite"), count("satellite"));
+    assert_eq!(json_num(&json, "short"), count("short"));
+    assert_eq!(json_num(&json, "diverged"), count("diverged"));
+    assert_eq!(json_num(&json, "array_bp"), rows.iter().map(|r| r[3].parse::<usize>().unwrap()).sum::<usize>());
+    assert!(json_num(&json, "covered_bp") <= json_num(&json, "array_bp"));
+    assert_eq!(json_num(&json, "with_hor"), rows.iter().filter(|r| r[12] != "0").count());
+    assert_eq!(json_num(&json, "families"), read(".families.tsv").lines().count() - 1);
+    assert_eq!(json_num(&json, "sequences"), 3);
+    assert_eq!(json_num(&json, "bp"), records().iter().map(|r| r.1.len()).sum::<usize>());
+    assert!(json.contains("\"satellites_only\":false") && json.contains(".monomers.tsv\""), "{json}");
+}
+
+#[test]
+fn satellites_only_runs_the_satellite_engine_alone() {
+    let d = dir();
+    std::fs::write(d.join("s.fa"), fasta(60, "\n")).unwrap();
+    let t = find(d.join("s.fa").to_str().unwrap(), &d.join("s"), &["--satellites-only"], None);
+    let rows: Vec<&str> = t[0].lines().skip(1).collect();
+    assert!(!rows.is_empty() && rows.iter().all(|l| l.ends_with("\tsatellite")), "{}", t[0]);
 }

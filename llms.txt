@@ -1,0 +1,64 @@
+# mmsat
+
+> Fast tandem-repeat finder for genome assemblies (Rust library and CLI, MIT). Finds tandem arrays of every period from 1 bp to 10 kb in one run and reports, for each array, its consensus monomer, period, copies, copy identity, higher-order repeat (HOR) structure, GC and a family shared with related arrays across the genome. Three detectors: `satellite` (k-mer recurrence; long arrays, HORs), `short` (periods 1-50 bp, TRF's scores) and `diverged` (few copies or diverged copies, FasTAN's method). Output is deterministic and does not depend on the thread count.
+
+Facts to rely on:
+
+- Coordinates are 0-based, half-open (BED).
+- Array IDs (`A1`...) and family IDs (`F1`...) link the tables of one run only. To match families across genomes, compare the `consensus` column of families.tsv, which is canonical (least rotation over both strands).
+- Arrays from one detector never overlap, but arrays from different detectors can: a short array may be nested in a satellite array. Use `covered_bp` (JSON) or `bedtools merge` for the bases covered, not the sum of lengths.
+- Input: FASTA, FASTQ or GenBank, plain, gzip or BGZF; `-` reads stdin. zstd is not read. Sequences may be up to 4,294,967,295 bp long.
+- Exit status: 0 success; 1 error (message on stderr names the file); 2 bad arguments.
+
+## Command line
+
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100]`
+
+Writes:
+
+- `PREFIX.tandem.bed`: BED6 (name = family, score 0-1000, strand relative to the family consensus), then period, copies, identity, cons_len.
+- `PREFIX.arrays.tsv`: columns seq, start, end, length, array, family, strand, period, cons_len, copies, identity, identity_median, hor_mult, hor_unit_bp, hor_fraction, hor_identity, gc, consensus, detector. `hor_mult` is 0 when there is no HOR.
+- `PREFIX.families.tsv`: columns family, cons_len, arrays, total_bp, seqs, largest_bp, largest_seq, identity, hor_arrays, consensus; largest family first.
+- `PREFIX.monomers.tsv` (with `--monomers`): columns seq, start, end, array, identity; one row per copy.
+
+`--json` prints one line on stdout:
+
+- `mmsat` (version), `input`;
+- `outputs`: `tandem_bed`, `arrays`, `families`, and `monomers` or null;
+- `sequences`, `bp`, `arrays`, `array_bp`, `covered_bp`;
+- `by_detector`: `satellite`, `short`, `diverged`;
+- `with_hor`, `families`, `satellites_only`, `threads`, `seconds`.
+
+Every table has one header line starting with `#` (`#seq`, `#family`). `tail -n +2` skips it. `pandas.read_csv(path, sep='\t')` keeps it, so the first column is named `#seq` or `#family`. Don't pass `comment='#'`: that drops the header.
+
+- [Output reference](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md): every column, the identity and score definitions, the JSON keys, examples.
+- [README](https://github.com/ARU-life-sciences/mmsat/blob/main/README.md): install, method, accuracy and speed against TRF and FasTAN.
+
+## Rust library
+
+Add `mmsat = { version = "0.2", default-features = false, features = ["fasta"] }`. Drop `features` if the sequences are already in memory: the library then depends only on rayon.
+
+- `mmsat::find_file(path, &Params::default()) -> std::io::Result<Report>`: reads a file in 100 Mb batches and runs everything.
+- `mmsat::find_arrays(&[Sequence], &Params) -> Report`: for sequences in memory. `Sequence::from_ascii(name, bytes)` builds one.
+- `Engine::new(params)`, then `push_owned(Vec<Sequence>)` per batch, then `finish() -> Report`: for streams. `mmsat::input::read_into(path, &mut engine, &ReadOptions)` fills it from a file.
+- `Params::default()` runs all three detectors; `Params::satellites_only()` is mmsat 0.1's satellite engine. Change fields with `Params { min_len: 500, ..Params::default() }`.
+- `Report`:
+  - `seqs: Vec<SeqInfo>` (name, len);
+  - `arrays: Vec<Array>`, sorted by seq and start;
+  - `families: Vec<Family>`, largest first;
+  - `summary() -> Summary` (counts per detector, `covered_bp`);
+  - `seq_name(&Array)`, `family_of(&Array)`, `arrays_by(Detector)`, `arrays_on(name)`.
+- `Array`:
+  - fields `seq` (index into `seqs`), `start`, `end`, `family` (index into `families`), `strand`, `detector`, `hor: Option<Hor>` (`mult`, `unit_bp`, `fraction`), `gc`, `score`;
+  - methods `period()`, `n_copies()`, `identity()`, `identity_median()`, `consensus_seq()` (bases), `len()`.
+- Consensus fields (`consensus`, `consensus_family`, `Family::consensus`) are codes (A=0, C=1, G=2, T=3, other 4). Use the `*_seq()` methods for bases.
+- `mmsat::report::{write_bed, write_arrays, write_families, write_monomers}(&mut impl Write, &Report)` write the CLI's tables.
+- Threads: everything runs on rayon's current pool. `rayon::ThreadPoolBuilder::new().num_threads(n).build()?.install(|| ...)` limits them.
+
+- [API documentation](https://docs.rs/mmsat): quick start, data model, recipes, stability policy.
+- [Changelog](https://github.com/ARU-life-sciences/mmsat/blob/main/CHANGELOG.md)
+
+## Optional
+
+- [Method notes on FasTAN](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/notes/fastan.md)
+- [Bugs found in TRF and FasTAN while benchmarking](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/notes/comparator_bugs.md)

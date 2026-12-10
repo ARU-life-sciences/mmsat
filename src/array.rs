@@ -201,6 +201,18 @@ impl Array {
         v.sort_by(f64::total_cmp);
         v.get(v.len() / 2).copied().unwrap_or(0.0)
     }
+    /// The monomer consensus as bases (`ACGTN`), in the array's own
+    /// orientation and phase.
+    pub fn consensus_seq(&self) -> String {
+        crate::seq::decode(&self.consensus)
+    }
+
+    /// The monomer consensus as bases turned to its family's strand and
+    /// phase (the arrays table's `consensus` column).
+    pub fn consensus_family_seq(&self) -> String {
+        crate::seq::decode(&self.consensus_family)
+    }
+
     /// Frees the copies, keeping their count, period and identities
     /// ([`CopySummary`]): the array reports as before, but
     /// [`crate::report::write_monomers`] has no copies to write for it.

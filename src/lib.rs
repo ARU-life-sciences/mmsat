@@ -2,51 +2,185 @@
 //! Fast tandem-repeat detection for genome assemblies, from microsatellites
 //! to satellites with higher-order structure.
 //!
-//! mmsat finds tandem arrays of every period, 1 bp to 10 kb, and describes
-//! their structure:
+//! mmsat finds tandem arrays of every period, 1 bp to 10 kb, in one run, and
+//! describes each one:
 //! - the monomer consensus and period;
 //! - each monomer copy and its identity to the consensus;
 //! - higher-order repeats (HORs);
-//! - families of related arrays across sequences.
+//! - the family it shares with related arrays anywhere in the input.
 //!
-//! It builds no multiple alignment, calls no other tool, and depends only on rayon.
+//! The library depends only on rayon; reading files (feature `fasta`, on by
+//! default) adds mmft. The `mmsat` command writes the same results as
+//! tables, described column by column in
+//! [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md).
 //!
-//! # Use
+//! # Quick start
 //!
-//! [`find_arrays`] runs everything on a slice of [`Sequence`]s. [`Engine`]
-//! does the same in batches (push, then finish), so only one batch of
-//! sequence is held in memory. Both return a [`Report`]:
-//! - [`SeqInfo`] for every sequence;
-//! - the [`Array`]s, with their [`MonomerCopy`] lists and [`Hor`] structure;
-//! - the [`Family`]s.
-//!
-//! [`report`] writes these as TSV. With [`Params::keep_copies`] off, each
-//! array keeps only its copies' count, period and identities after its
-//! batch ([`CopySummary`]), which saves memory on large genomes.
+//! A file, all in one call ([`find_file`]; FASTA, FASTQ or GenBank, plain,
+//! gzip or BGZF):
 //!
 //! ```no_run
-//! use mmsat::{Params, Sequence, find_arrays};
-//!
-//! let seqs = vec![Sequence::from_ascii("chr1", b"ACGT...")];
-//! let report = find_arrays(&seqs, &Params::default());
+//! # #[cfg(feature = "fasta")] {
+//! let report = mmsat::find_file("genome.fa.gz", &mmsat::Params::default())?;
 //! for a in &report.arrays {
 //!     println!(
-//!         "{}:{}-{} family {} period {} x{} identity {:.3} HOR {:?}",
-//!         report.seqs[a.seq].name,
+//!         "{}\t{}\t{}\tperiod {}\t{} copies\tidentity {:.3}\t{}",
+//!         report.seq_name(a),
 //!         a.start,
 //!         a.end,
-//!         a.family,
 //!         a.period(),
 //!         a.n_copies(),
 //!         a.identity(),
-//!         a.hor.as_ref().map(|h| (h.mult, h.unit_bp)),
+//!         a.detector.as_str(),
 //!     );
 //! }
+//! println!("{:?}", report.summary());
+//! # }
+//! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! Sequences are held as one code a base ([`seq::encode`]; A=0, C=1, G=2,
-//! T=3, other 4), and consensuses come back the same way ([`seq::decode`]).
-//! Coordinates are 0-based, half-open.
+//! Sequences already in memory ([`find_arrays`]):
+//!
+//! ```
+//! use mmsat::{Params, Sequence, find_arrays};
+//!
+//! // forty copies of a 171 bp monomer between random flanks
+//! let mut x = 7u64;
+//! let mut base = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b"ACGT"[(x % 4) as usize] };
+//! let monomer: Vec<u8> = (0..171).map(|_| base()).collect();
+//! let mut s: Vec<u8> = (0..5_000).map(|_| base()).collect();
+//! for _ in 0..40 {
+//!     s.extend_from_slice(&monomer);
+//! }
+//! s.extend((0..5_000).map(|_| base()));
+//!
+//! let report = find_arrays(&[Sequence::from_ascii("chr1", &s)], &Params::default());
+//! let a = &report.arrays[0];
+//! assert_eq!((a.start, a.end, a.period()), (5_000, 11_840, 171));
+//! // copies are cut where the consensus starts, so the 40 planted monomers
+//! // come back as 39 whole copies and a partial one at each end
+//! assert_eq!(a.n_copies(), 41);
+//! ```
+//!
+//! Many sequences in batches, holding one batch at a time ([`Engine`]):
+//!
+//! ```no_run
+//! # let batches: Vec<Vec<mmsat::Sequence>> = Vec::new();
+//! let mut e = mmsat::Engine::new(mmsat::Params::default());
+//! for batch in batches {
+//!     e.push_owned(batch); // worked on while the next batch is read
+//! }
+//! let report = e.finish();
+//! ```
+//!
+//! [`input::read_into`] fills an [`Engine`] from a file in such batches.
+//!
+//! # What a report holds
+//!
+//! A [`Report`] has:
+//! - `seqs`: a [`SeqInfo`] (name, length) for every input sequence, in
+//!   input order;
+//! - `arrays`: the [`Array`]s, sorted by sequence and start;
+//! - `families`: the [`Family`]s, largest (by total length) first.
+//!
+//! An array's `seq` indexes `seqs` and its `family` indexes `families`
+//! ([`Report::seq_name`] and [`Report::family_of`] look them up). Its
+//! `detector` ([`Detector`]) says which detector found it, and so what is
+//! filled in:
+//!
+//! | | `Satellite` | `Short` | `Diverged` |
+//! |---|---|---|---|
+//! | periods | up to `max_period` (10 kb) | 1 to 50 bp | 20 bp to 10 kb |
+//! | `copies` | [`MonomerCopy`] list | yes | yes |
+//! | `hor` | [`Hor`] when present | `None` | `None` |
+//! | `stats` | `None` | [`AlnStats`] | [`AlnStats`] |
+//! | `score` | sum of copy scores | alignment score (+2/−7) | alignment score (+2/−3) |
+//!
+//! Arrays from one detector never overlap; arrays from different detectors
+//! can (a microsatellite inside a satellite monomer, say).
+//! [`Report::summary`] counts arrays per detector and the bases they cover.
+//!
+//! Conventions:
+//! - Coordinates are 0-based and half-open, as in BED.
+//! - Sequences and consensuses are held as one code a base (A=0, C=1, G=2,
+//!   T=3, anything else 4; [`seq::encode`]). [`Array::consensus_seq`],
+//!   [`Array::consensus_family_seq`] and [`Family::consensus_seq`] give
+//!   bases.
+//! - A family's consensus is canonical (its least rotation over both
+//!   strands), so the same satellite reads the same in every genome. Its
+//!   arrays carry `strand` (`true` = as the family consensus) and
+//!   `consensus_family`, their consensus turned to the family's strand and
+//!   phase.
+//! - Results are deterministic, and do not depend on the thread count or on
+//!   how sequences are split into batches.
+//!
+//! # Recipes
+//!
+//! **The satellite engine alone, as mmsat 0.1** (for cdet, or tables
+//! comparable with 0.1's): [`Params::satellites_only`].
+//!
+//! **Tables as the `mmsat` command writes them**: [`report::write_bed`],
+//! [`report::write_arrays`], [`report::write_families`] and
+//! [`report::write_monomers`] take any [`std::io::Write`].
+//!
+//! **Only some arrays**: [`Report::arrays_by`] (one detector),
+//! [`Report::arrays_on`] (one sequence), or filter `arrays` directly, for
+//! instance on `a.hor.is_some()` for arrays with higher-order structure.
+//!
+//! **Fewer threads**: everything runs on rayon's current pool, so run it in
+//! a pool of your own:
+//!
+//! ```no_run
+//! # let seqs: Vec<mmsat::Sequence> = Vec::new();
+//! let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+//! let report = pool.install(|| mmsat::find_arrays(&seqs, &mmsat::Params::default()));
+//! ```
+//!
+//! **Less memory**: [`ReadOptions::batch_bp`] sets how much sequence is held
+//! at once (100 Mb by default), and `keep_copies: false` in [`Params`] drops
+//! each array's copy list once its batch is done, keeping their count,
+//! period and identities ([`CopySummary`]).
+//!
+//! **Other thresholds**: start from a preset and change fields, so that
+//! fields added in later versions take their defaults:
+//!
+//! ```
+//! let p = mmsat::Params { min_len: 500, min_identity: 0.7, ..mmsat::Params::default() };
+//! ```
+//!
+//! # Parameters
+//!
+//! [`Params`] holds every threshold; the defaults are those of the `mmsat`
+//! command. The ones most worth changing:
+//! - `min_len` (1000 bp) and `min_copies` (3): the smallest satellite
+//!   array reported;
+//! - `max_period` (10,000 bp): the longest satellite period looked for;
+//! - `min_identity` (0.65): copies less alike than this to the consensus
+//!   count against a satellite array;
+//! - `family_identity` (0.7): the consensus identity for two arrays to
+//!   share a family;
+//! - `short` ([`ShortParams`]) and `diverged` ([`DivergedParams`]): the
+//!   other two detectors' settings, `None` to turn one off.
+//!
+//! # Features
+//!
+//! - `fasta`: [`find_file`], [`find_file_with`] and the [`input`] module
+//!   (adds mmft and anyhow).
+//! - `cli` (default; implies `fasta`): the `mmsat` command (adds clap).
+//!
+//! A library user who reads files wants
+//! `mmsat = { version = "0.2", default-features = false, features = ["fasta"] }`,
+//! and one who has sequences in memory `default-features = false` alone.
+//!
+//! # Stability
+//!
+//! The items re-exported at the crate root, the fields of [`Params`],
+//! [`Array`], [`Family`], [`Hor`] and [`Report`], and the table formats in
+//! [`report`] are the interface: while mmsat is 0.x, they change only in a
+//! minor release (0.2 → 0.3), with a note in the changelog. New `Params`
+//! fields come with defaults, so build `Params` from a preset with `..`.
+//! The modules below are public as building blocks, and may change in any
+//! release.
 //!
 //! # Method
 //!
@@ -77,11 +211,15 @@
 //!    strands; diverged arrays find their candidate families through a
 //!    k-mer index, short arrays by their canonical unit.
 //!
+//! # Building blocks
+//!
 //! The smaller pieces are public for reuse:
-//! - [`align::search`], a bit-parallel semi-global edit distance;
+//! - [`align::search`], a bit-parallel semi-global edit distance, and
+//!   [`align::search_within`], the same with a cost cut-off;
 //! - [`segment::max_segments`], the Ruzzo–Tompa maximal scoring
 //!   subsequences;
-//! - [`kmer::PrevScanner`].
+//! - [`kmer::PrevScanner`], previous-occurrence distances of k-mers;
+//! - [`seq`]: encoding, reverse complements and canonical rotations.
 
 pub mod align;
 pub mod array;
@@ -91,6 +229,8 @@ pub mod engine;
 pub mod family;
 pub mod fx;
 pub mod hor;
+#[cfg(feature = "fasta")]
+pub mod input;
 pub mod kmer;
 pub mod period;
 pub mod report;
@@ -102,13 +242,15 @@ pub mod wrap;
 
 pub use array::{AlnStats, Array, CopySummary, Detector, MonomerCopy};
 pub use diverged::DivergedParams;
-pub use engine::{Engine, Params, Report, SeqInfo, Timings, find_arrays};
+pub use engine::{Engine, Params, Report, SeqInfo, Summary, Timings, find_arrays};
 pub use family::Family;
 pub use hor::Hor;
+#[cfg(feature = "fasta")]
+pub use input::{ReadOptions, find_file, find_file_with};
 pub use seq::Sequence;
 pub use short::ShortParams;
 
 // compile the README's examples as doctests
 #[doc = include_str!("../README.md")]
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "fasta"))]
 pub struct ReadmeDoctests;

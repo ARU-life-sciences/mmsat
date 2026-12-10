@@ -25,6 +25,14 @@ pub struct Family {
     pub n_seqs: usize,
 }
 
+impl Family {
+    /// The canonical consensus as bases (`ACGTN`): its least rotation over
+    /// both strands, so the same satellite reads the same in any genome.
+    pub fn consensus_seq(&self) -> String {
+        crate::seq::decode(&self.consensus)
+    }
+}
+
 /// Assigns `family`, `strand` and `consensus_family` on every array and
 /// returns the families, numbered by total length (largest first).
 pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {

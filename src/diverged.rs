@@ -291,15 +291,9 @@ struct Row<'a> {
 const NEG: i32 = i32::MIN / 4;
 
 /// Whether [`row_avx2`] can run.
+#[cfg(target_arch = "x86_64")]
 fn row_simd_ok() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    std::is_x86_feature_detected!("avx2")
 }
 
 /// A row's cells into `out[..wv]`: the diagonal and insertion moves, the
@@ -1247,6 +1241,7 @@ mod tests {
     /// The AVX2 row gives the scalar row's cells, maximum and offset, on
     /// random rows with NEG cells, Ns, floors and both directions.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn row_avx2_matches_scalar() {
         if !row_simd_ok() {
             eprintln!("no AVX2 here: nothing to compare");

@@ -37,8 +37,8 @@ pub struct Params {
     pub family_identity: f64,
     /// pass-1 chunk (bp)
     pub chunk: usize,
-    /// the short-period detector's settings; `None` turns it off (cdet runs
-    /// the satellite engine alone)
+    /// the short-period detector's settings; `None` turns it off
+    /// ([`Params::satellites_only`] runs the satellite engine alone)
     pub short: Option<ShortParams>,
     /// trim the satellite engine's first and last copies to where they stop
     /// matching the consensus (0.1 kept edge copies whole, which could add
@@ -80,6 +80,44 @@ impl Default for Params {
             batches_in_flight: 1,
         }
     }
+}
+
+impl Params {
+    /// The satellite engine alone, as in mmsat 0.1: no short-period or
+    /// diverged-array detector, and edge copies kept whole
+    /// (`trim_ends: false`). It gives 0.1's arrays and families (the arrays
+    /// table has 0.2's extra `detector` column); other settings are the
+    /// defaults.
+    pub fn satellites_only() -> Self {
+        Self { short: None, diverged: None, trim_ends: false, ..Self::default() }
+    }
+}
+
+/// Counts over a [`Report`] ([`Report::summary`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Sequences read.
+    pub sequences: usize,
+    /// Their total length (bp).
+    pub bp: usize,
+    /// Arrays found.
+    pub arrays: usize,
+    /// Sum of their lengths (bp). Arrays of different detectors can
+    /// overlap (a microsatellite inside a satellite monomer, say), so bases
+    /// in two arrays count twice here; see `covered_bp`.
+    pub array_bp: usize,
+    /// Bases inside at least one array.
+    pub covered_bp: usize,
+    /// Arrays from the satellite engine.
+    pub satellite: usize,
+    /// Arrays from the short-period detector.
+    pub short: usize,
+    /// Arrays from the diverged-array detector.
+    pub diverged: usize,
+    /// Arrays with higher-order structure ([`crate::Hor`]).
+    pub with_hor: usize,
+    /// Families.
+    pub families: usize,
 }
 
 /// Wall-clock seconds per stage, and how much sequence pass 2 looked at.
@@ -129,6 +167,57 @@ pub struct Report {
     pub families: Vec<Family>,
     /// Wall-clock time per stage.
     pub timings: Timings,
+}
+
+impl Report {
+    /// Name of the sequence an array lies on.
+    pub fn seq_name(&self, a: &Array) -> &str {
+        &self.seqs[a.seq].name
+    }
+
+    /// The family an array belongs to.
+    pub fn family_of(&self, a: &Array) -> &Family {
+        &self.families[a.family]
+    }
+
+    /// The arrays a detector found, in sequence order.
+    pub fn arrays_by(&self, d: crate::Detector) -> impl Iterator<Item = &Array> {
+        self.arrays.iter().filter(move |a| a.detector == d)
+    }
+
+    /// The arrays on one sequence (by name), in order of start.
+    pub fn arrays_on<'a>(&'a self, seq_name: &str) -> impl Iterator<Item = &'a Array> {
+        let i = self.seqs.iter().position(|s| s.name == seq_name);
+        self.arrays.iter().filter(move |a| Some(a.seq) == i)
+    }
+
+    /// Counts of sequences, arrays (by detector) and families.
+    pub fn summary(&self) -> Summary {
+        let mut s = Summary {
+            sequences: self.seqs.len(),
+            bp: self.seqs.iter().map(|x| x.len).sum(),
+            arrays: self.arrays.len(),
+            families: self.families.len(),
+            ..Summary::default()
+        };
+        // arrays are sorted by sequence, then start
+        let (mut seq, mut end) = (usize::MAX, 0);
+        for a in &self.arrays {
+            if a.seq != seq {
+                (seq, end) = (a.seq, 0);
+            }
+            s.covered_bp += a.end.saturating_sub(a.start.max(end));
+            end = end.max(a.end);
+            s.array_bp += a.len();
+            s.with_hor += usize::from(a.hor.is_some());
+            match a.detector {
+                crate::Detector::Satellite => s.satellite += 1,
+                crate::Detector::Short => s.short += 1,
+                crate::Detector::Diverged => s.diverged += 1,
+            }
+        }
+        s
+    }
 }
 
 impl Timings {

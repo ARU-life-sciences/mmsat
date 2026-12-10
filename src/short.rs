@@ -1529,6 +1529,7 @@ mod tests {
     /// range and every step, so the same tie-breaks), on random texts with
     /// planted arrays, Ns, both score sets and periods 1 to 60.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn wrap_local_avx2_matches_serial() {
         if !simd_ok(&ShortParams::default()) {
             eprintln!("no AVX2 here: nothing to compare");
@@ -1591,6 +1592,7 @@ mod tests {
     /// Kernel timings by consensus length (run with --ignored --nocapture).
     #[test]
     #[ignore]
+    #[cfg(target_arch = "x86_64")]
     fn bench_wrap_local() {
         let mut x = 0x5eed_0005u64;
         let rng = |x: &mut u64| {

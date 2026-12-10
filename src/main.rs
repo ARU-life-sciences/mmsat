@@ -2,14 +2,21 @@
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use mmsat::{Engine, Params, Sequence};
+use mmsat::{Engine, Params};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(version, about = "Tandem repeats of every period, from microsatellites to satellites")]
+#[command(
+    version,
+    about = "Tandem repeats of every period, from microsatellites to satellites",
+    long_about = "Tandem repeats of every period, from microsatellites to satellites.\n\n\
+mmsat finds tandem arrays of periods 1 bp to 10 kb in genome assemblies, describes each \
+(consensus, period, copies, identity, higher-order repeats, GC) and groups them into families \
+across sequences. `mmsat find --help` lists the outputs and their columns."
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -18,8 +25,30 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Find tandem arrays: writes PREFIX.tandem.bed, PREFIX.arrays.tsv and PREFIX.families.tsv
+    #[command(long_about = FIND_LONG, after_long_help = FIND_AFTER)]
     Find(FindArgs),
 }
+
+const FIND_LONG: &str = "Find tandem arrays of every period (1 bp to 10 kb) and group them into families.\n\n\
+Three detectors run on every sequence: the satellite engine (k-mer recurrence; long arrays of any \
+period, with monomer copies and higher-order repeats), the short-period detector (periods 1-50, \
+TRF's alignment scores) and the diverged-array detector (arrays of few copies, or of copies down to 60% \
+alike). Arrays then join families by circular, strand-free alignment of their consensuses.\n\n\
+Writes, for the output prefix PREFIX:\n  \
+PREFIX.tandem.bed     one BED line per array: BED6, then period, copies, identity, cons_len\n  \
+PREFIX.arrays.tsv     one row per array: family, period, copies, identity, HOR, consensus\n  \
+PREFIX.families.tsv   one row per family, largest first\n  \
+PREFIX.monomers.tsv   one row per monomer copy (with --monomers)\n\n\
+Coordinates are 0-based and half-open, as in BED. Every column is described at \
+https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md";
+
+const FIND_AFTER: &str = "Examples:\n  \
+mmsat find genome.fa.gz -o out/genome -j 8\n  \
+mmsat find genome.fa -o sat --satellites-only       # the satellite engine alone, as mmsat 0.1\n  \
+zcat genome.fa.gz | mmsat find - -o genome --json  # read stdin; a JSON summary on stdout\n\n\
+Exit status: 0 on success; 1 on an error (unreadable input, a sequence over 4,294,967,295 bp, an \
+output that cannot be written); 2 on bad arguments. A one-line summary goes to stderr; with \
+--json, stdout holds only the JSON summary.";
 
 #[derive(Args)]
 struct FindArgs {
@@ -40,6 +69,13 @@ struct FindArgs {
     /// Also write PREFIX.monomers.tsv (one row per copy)
     #[arg(long)]
     monomers: bool,
+    /// Print a JSON summary on stdout: output files, counts per detector, families, run time
+    #[arg(long)]
+    json: bool,
+    /// The satellite engine alone, as mmsat 0.1: no short-period or diverged-array detector,
+    /// edge copies kept whole
+    #[arg(long)]
+    satellites_only: bool,
     /// Shortest satellite array reported (bp)
     #[arg(long, default_value_t = 1_000)]
     min_len: usize,
@@ -69,36 +105,6 @@ fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
 fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
     let p = with_suffix(prefix, suffix);
     Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
-}
-
-use mmsat::engine::MAX_SEQ;
-
-/// Sequences gathered into batches of about `limit` bp for the engine.
-struct Batches {
-    e: Engine,
-    seqs: Vec<Sequence>,
-    bp: usize,
-    total: usize,
-    limit: usize,
-}
-
-impl Batches {
-    fn add(&mut self, s: Sequence) -> Result<()> {
-        anyhow::ensure!(
-            s.len() <= MAX_SEQ,
-            "{} is {} bp: mmsat reads sequences of up to {MAX_SEQ} bp (32-bit coordinates)",
-            s.name,
-            s.len()
-        );
-        self.bp += s.len();
-        self.total += s.len();
-        self.seqs.push(s);
-        if self.bp >= self.limit {
-            self.e.push_owned(std::mem::take(&mut self.seqs));
-            self.bp = 0;
-        }
-        Ok(())
-    }
 }
 
 /// With MMSAT_TIMING: every 2 s, the cores the process used since the
@@ -131,6 +137,7 @@ fn find(a: &FindArgs) -> Result<()> {
     if std::env::var_os("MMSAT_TIMING").is_some() {
         util_sampler();
     }
+    let base = if a.satellites_only { Params::satellites_only() } else { Params::default() };
     let p = Params {
         min_len: a.min_len,
         min_copies: a.min_copies,
@@ -138,52 +145,12 @@ fn find(a: &FindArgs) -> Result<()> {
         min_identity: a.min_identity,
         keep_copies: a.monomers,
         batches_in_flight: a.in_flight.max(1),
-        ..Params::default()
+        ..base
     };
-    let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8))
-        .with_context(|| format!("opening {}", a.fasta.display()))?;
-    let mut b = Batches { e: Engine::new(p), seqs: Vec::new(), bp: 0, total: 0, limit: a.batch_mb.max(1) * 1_000_000 };
-    if rd.peek_format()? == Some(mmft::Format::Fastq) {
-        while let Some(rec) = rd.next()? {
-            b.add(Sequence::from_lines(String::from_utf8_lossy(rec.id()), rec.raw, rec.seq_len()))?;
-        }
-    } else {
-        // FASTA (GenBank/EMBL read as FASTA) in pieces, encoded on all
-        // threads: a chromosome is never held as text as well as codes
-        type Pieces = Vec<(Option<String>, Vec<u8>, bool)>;
-        let mut cur: Option<Sequence> = None;
-        mmft::fasta_pieces(
-            &mut rd,
-            nt.clamp(1, 8),
-            || (),
-            Pieces::new,
-            |_, out: &mut Pieces, pc| {
-                let name = pc.id().map(|id| String::from_utf8_lossy(id).into_owned());
-                out.push((name, Sequence::from_lines("", pc.raw, pc.seq_len()).codes, pc.last));
-            },
-            |out| {
-                for (name, codes, last) in out {
-                    match (name, cur.as_mut()) {
-                        (Some(name), _) => cur = Some(Sequence { name, codes }),
-                        (None, Some(s)) => s.codes.extend_from_slice(&codes),
-                        (None, None) => anyhow::bail!("a FASTA piece without its record's header"),
-                    }
-                    if last {
-                        let mut s = cur.take().expect("record in progress");
-                        s.codes.shrink_to_fit();
-                        b.add(s)?;
-                    }
-                }
-                Ok(true)
-            },
-        )?;
-    }
-    drop(rd);
-    let total = b.total;
-    if !b.seqs.is_empty() {
-        b.e.push_owned(std::mem::take(&mut b.seqs));
-    }
-    let r = b.e.finish();
+    let mut e = Engine::new(p);
+    let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
+    let (_, total) = mmsat::input::read_into(&a.fasta, &mut e, &opts)?;
+    let r = e.finish();
     let t = &r.timings;
     let mut bed = create(&a.out, ".tandem.bed")?;
     mmsat::report::write_bed(&mut bed, &r)?;
@@ -218,7 +185,53 @@ fn find(a: &FindArgs) -> Result<()> {
     if std::env::var_os("MMSAT_TIMING").is_some() {
         eprintln!("{}", mmsat::diverged::timing_summary());
     }
+    if a.json {
+        let s = r.summary();
+        let path = |suffix: &str| json_str(&with_suffix(&a.out, suffix).to_string_lossy());
+        let monomers = if a.monomers { path(".monomers.tsv") } else { "null".to_string() };
+        println!(
+            "{{\"mmsat\":{},\"input\":{},\"outputs\":{{\"tandem_bed\":{},\"arrays\":{},\"families\":{},\"monomers\":{monomers}}},\
+\"sequences\":{},\"bp\":{},\"arrays\":{},\"array_bp\":{},\"covered_bp\":{},\"by_detector\":{{\"satellite\":{},\"short\":{},\"diverged\":{}}},\
+\"with_hor\":{},\"families\":{},\"satellites_only\":{},\"threads\":{nt},\"seconds\":{:.1}}}",
+            json_str(env!("CARGO_PKG_VERSION")),
+            json_str(&a.fasta.to_string_lossy()),
+            path(".tandem.bed"),
+            path(".arrays.tsv"),
+            path(".families.tsv"),
+            s.sequences,
+            s.bp,
+            s.arrays,
+            s.array_bp,
+            s.covered_bp,
+            s.satellite,
+            s.short,
+            s.diverged,
+            s.with_hor,
+            s.families,
+            a.satellites_only,
+            t0.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
+}
+
+/// A JSON string literal.
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 fn main() -> Result<()> {
