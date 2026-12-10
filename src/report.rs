@@ -30,7 +30,7 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             if a.strand { '+' } else { '-' },
             a.period(),
             a.consensus.len(),
-            a.copies.len(),
+            a.n_copies(),
             a.identity(),
             a.identity_median(),
             hm,
@@ -84,7 +84,8 @@ pub fn write_families<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
 /// Header line of [`write_monomers`].
 pub const MONOMERS_HEADER: &str = "#seq\tstart\tend\tarray\tidentity";
 
-/// One row per monomer copy.
+/// One row per monomer copy (none for arrays whose copies were dropped:
+/// [`crate::Params::keep_copies`]).
 pub fn write_monomers<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{MONOMERS_HEADER}")?;
@@ -118,7 +119,7 @@ pub fn write_bed<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             a.score.round().clamp(0.0, 1000.0) as u32,
             if a.strand { '+' } else { '-' },
             a.period(),
-            a.copies.len(),
+            a.n_copies(),
             a.identity(),
             a.consensus.len(),
         )?;

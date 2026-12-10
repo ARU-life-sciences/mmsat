@@ -253,7 +253,7 @@ impl KmerIndex {
 
 /// Puts the arrays `idx` (largest first) into the families `fams` by
 /// [`cluster`]'s rule, founding new ones as needed; candidates from a
-/// [`KmerIndex`].
+/// `KmerIndex`.
 fn assign_indexed(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, min_identity: f64) {
     let mut order = idx.to_vec();
     order.sort_by(|&a, &b| {
@@ -319,7 +319,7 @@ fn assign_indexed(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, m
 
 /// Families of all arrays: satellite arrays by [`cluster`]; diverged
 /// arrays then join those families or found new ones by the same rule, the
-/// candidates picked by shared k-mers ([`KmerIndex`]); short-period
+/// candidates picked by shared k-mers (`KmerIndex`); short-period
 /// arrays by their canonical unit (least rotation over both strands, exact),
 /// so (CA)n and (TG)n share one family. Families are numbered by total
 /// length, largest first, and `members` index `arrays`.
@@ -427,6 +427,7 @@ mod tests {
             hor_unit: None,
             period_est: est,
             copies: Vec::new(),
+            summary: None,
             score: 0.0,
             family: usize::MAX,
             strand: true,

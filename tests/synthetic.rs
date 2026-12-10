@@ -180,3 +180,60 @@ fn ms06_edge_copies_trimmed() {
     let b = old.arrays.iter().find(|a| a.consensus.len() == 1000).expect("array found");
     assert!(b.start <= a.start && b.end >= a.end);
 }
+
+/// M4: with `keep_copies` off each array frees its copies after its batch
+/// and keeps their statistics; every table but the monomers must come out
+/// byte for byte as with the copies kept.
+#[test]
+fn dropped_copies_report_the_same() {
+    use mmsat::report::{write_arrays, write_bed, write_families};
+    let (mut seqs, _) = genome();
+    // plus a sequence with a 360 bp microsatellite (short detector) and six
+    // 250 bp copies 20% diverged (neighbour-copy detector)
+    let mut r = Rng(0x5eed_0004);
+    let mut s = r.seq(20_000);
+    let micro = r.seq(9);
+    for _ in 0..40 {
+        s.extend(r.mutate(&micro, 50));
+    }
+    s.extend(r.seq(20_000));
+    let unit = r.seq(250);
+    for _ in 0..6 {
+        s.extend(r.mutate(&unit, 200));
+    }
+    s.extend(r.seq(20_000));
+    seqs.push(Sequence::from_ascii("extra", &s));
+    let kept = find_arrays(&seqs, &Params::default());
+    let dropped = find_arrays(&seqs, &Params { keep_copies: false, ..Params::default() });
+    let tables = |r: &mmsat::Report| {
+        let (mut a, mut b, mut f) = (Vec::new(), Vec::new(), Vec::new());
+        write_arrays(&mut a, r).unwrap();
+        write_bed(&mut b, r).unwrap();
+        write_families(&mut f, r).unwrap();
+        (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap(), String::from_utf8(f).unwrap())
+    };
+    let (k, d) = (tables(&kept), tables(&dropped));
+    assert_eq!(k.0, d.0, "arrays.tsv differs");
+    assert_eq!(k.1, d.1, "tandem.bed differs");
+    assert_eq!(k.2, d.2, "families.tsv differs");
+    // the comparison covers every detector, and the copies really went
+    for det in [mmsat::Detector::Satellite, mmsat::Detector::Short, mmsat::Detector::Diverged] {
+        assert!(kept.arrays.iter().any(|a| a.detector == det), "no {det:?} array in the synthetic genome");
+    }
+    assert_eq!(kept.arrays.len(), dropped.arrays.len());
+    for (x, y) in kept.arrays.iter().zip(&dropped.arrays) {
+        assert!(y.copies.is_empty() && y.summary.is_some());
+        assert_eq!(x.copies.len(), y.n_copies());
+        assert!(x.summary.is_none());
+    }
+}
+
+/// Copy coordinates are 32-bit: a longer sequence is refused up front
+/// instead of wrapping them. (Zeroed pages are mapped lazily, so the 4 Gb
+/// sequence costs nothing unless something reads it.)
+#[test]
+#[should_panic(expected = "handles sequences of up to")]
+fn sequences_beyond_32_bit_coordinates_are_refused() {
+    let huge = Sequence { name: "huge".into(), codes: vec![0u8; mmsat::engine::MAX_SEQ + 1] };
+    mmsat::Engine::new(Params::default()).push(&[huge]);
+}

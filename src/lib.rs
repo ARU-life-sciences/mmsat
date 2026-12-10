@@ -1,7 +1,9 @@
 #![warn(missing_docs)]
-//! Fast satellite (tandem-repeat array) detection for genome assemblies.
+//! Fast tandem-repeat detection for genome assemblies, from microsatellites
+//! to satellites with higher-order structure.
 //!
-//! mmsat finds tandem arrays and describes their structure:
+//! mmsat finds tandem arrays of every period, 1 bp to 10 kb, and describes
+//! their structure:
 //! - the monomer consensus and period;
 //! - each monomer copy and its identity to the consensus;
 //! - higher-order repeats (HORs);
@@ -18,7 +20,9 @@
 //! - the [`Array`]s, with their [`MonomerCopy`] lists and [`Hor`] structure;
 //! - the [`Family`]s.
 //!
-//! [`report`] writes these as TSV.
+//! [`report`] writes these as TSV. With [`Params::keep_copies`] off, each
+//! array keeps only its copies' count, period and identities after its
+//! batch ([`CopySummary`]), which saves memory on large genomes.
 //!
 //! ```no_run
 //! use mmsat::{Params, Sequence, find_arrays};
@@ -33,15 +37,15 @@
 //!         a.end,
 //!         a.family,
 //!         a.period(),
-//!         a.copies.len(),
+//!         a.n_copies(),
 //!         a.identity(),
 //!         a.hor.as_ref().map(|h| (h.mult, h.unit_bp)),
 //!     );
 //! }
 //! ```
 //!
-//! Sequences are held as 2-bit codes ([`seq::encode`]; A=0, C=1, G=2, T=3,
-//! other 4), and consensuses come back the same way ([`seq::decode`]).
+//! Sequences are held as one code a base ([`seq::encode`]; A=0, C=1, G=2,
+//! T=3, other 4), and consensuses come back the same way ([`seq::decode`]).
 //! Coordinates are 0-based, half-open.
 //!
 //! # Method
@@ -61,8 +65,17 @@
 //!    - Long stretches left uncovered get a consensus of their own.
 //! 3. **Structure**:
 //!    - HORs come from k-mer containment between monomer i and i+h ([`hor`]).
-//!    - Families come from circular, strand-free alignment of consensuses,
-//!      each named by its least rotation over both strands ([`family`]).
+//! 4. **Diverged arrays** ([`diverged`]): arrays of a few copies, or of
+//!    copies 15–30% diverged, which the k-mer scan misses, are found by
+//!    aligning each copy with its neighbour from 8-mer seed distances,
+//!    outside the arrays already found.
+//! 5. **Short periods** ([`short`]): periods 1 to 50 by a bit-parallel
+//!    filter and wraparound alignment with TRF's scores; a short array the
+//!    satellite engine already reports at the same unit gives way to it.
+//! 6. **Families** ([`family`]): circular, strand-free alignment of
+//!    consensuses, each family named by its least rotation over both
+//!    strands; diverged arrays find their candidate families through a
+//!    k-mer index, short arrays by their canonical unit.
 //!
 //! The smaller pieces are public for reuse:
 //! - [`align::search`], a bit-parallel semi-global edit distance;
@@ -87,7 +100,7 @@ pub mod seq;
 pub mod short;
 pub mod wrap;
 
-pub use array::{AlnStats, Array, Detector, MonomerCopy};
+pub use array::{AlnStats, Array, CopySummary, Detector, MonomerCopy};
 pub use diverged::DivergedParams;
 pub use engine::{Engine, Params, Report, SeqInfo, Timings, find_arrays};
 pub use family::Family;

@@ -99,7 +99,7 @@ impl DivergedParams {
 /// Mismatch and indel penalty of the consensus alignments (match +2):
 /// positive down to 60% identity. Random sequence aligns to a long
 /// consensus at a profit under these scores, so the alignment is confined
-/// to the self-alignment's span and [`END_SLACK`] bases either side.
+/// to the self-alignment's span and `END_SLACK` bases either side.
 pub const FINAL_PENALTY: i32 = short::POLISH_PENALTY;
 /// Bases beyond the self-alignment the consensus alignment may reach.
 const END_SLACK: usize = 8;

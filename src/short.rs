@@ -379,7 +379,7 @@ fn estimate_adj(self_sc: i32, p: usize) -> i32 {
     self_sc - (4 * p as i32) / 10
 }
 
-/// Lowest estimated score ([`estimate`]) for a candidate to be aligned
+/// Lowest estimated score (`estimate`) for a candidate to be aligned
 /// (the reporting threshold is 50; the slack covers estimation noise).
 pub const MIN_ESTIMATE: i32 = 35;
 
@@ -917,6 +917,7 @@ pub(crate) fn to_array(x: ShortArray, seq: usize, s: &[u8], detector: Detector) 
             .iter()
             .map(|c| MonomerCopy { start: c.start as u32, end: c.end as u32, cost: c.mismatches + c.ins + c.dels })
             .collect(),
+        summary: None,
         consensus: x.cons,
         consensus_family: Vec::new(),
         hor_unit: None,

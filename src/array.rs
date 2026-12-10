@@ -48,6 +48,20 @@ impl MonomerCopy {
     }
 }
 
+/// Statistics of an array's copies, kept when [`Array::drop_copies`] frees
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopySummary {
+    /// Number of copies.
+    pub n: usize,
+    /// [`Array::period`].
+    pub period: u32,
+    /// [`Array::identity`].
+    pub identity: f64,
+    /// [`Array::identity_median`].
+    pub identity_median: f64,
+}
+
 /// Which detector found an array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Detector {
@@ -117,8 +131,12 @@ pub struct Array {
     pub hor_unit: Option<Vec<u8>>,
     /// Periods estimated from k-mer recurrence distances over the rough array.
     pub period_est: PeriodEst,
-    /// The monomer copies, contiguous and in sequence order.
+    /// The monomer copies, contiguous and in sequence order; empty once
+    /// [`Array::drop_copies`] has freed them.
     pub copies: Vec<MonomerCopy>,
+    /// The copies' statistics once [`Array::drop_copies`] has freed them;
+    /// `None` while `copies` holds them.
+    pub summary: Option<CopySummary>,
     /// Sum of copy scores, `(1 - min_identity) * length - edits`; ranks overlapping arrays.
     pub score: f64,
     /// index into the report's families
@@ -147,14 +165,24 @@ impl Array {
     fn interior(&self) -> &[MonomerCopy] {
         if self.copies.len() > 2 { &self.copies[1..self.copies.len() - 1] } else { &self.copies }
     }
+    /// Number of monomer copies.
+    pub fn n_copies(&self) -> usize {
+        self.summary.map_or(self.copies.len(), |s| s.n)
+    }
     /// Median length of the interior copies.
     pub fn period(&self) -> u32 {
+        if let Some(s) = &self.summary {
+            return s.period;
+        }
         let mut v: Vec<u32> = self.interior().iter().map(|c| c.len()).collect();
         v.sort_unstable();
         v.get(v.len() / 2).copied().unwrap_or(0)
     }
     /// Length-weighted mean identity of the copies to the consensus.
     pub fn identity(&self) -> f64 {
+        if let Some(s) = &self.summary {
+            return s.identity;
+        }
         let m = self.consensus.len();
         let (mut w, mut s) = (0f64, 0f64);
         for c in &self.copies {
@@ -165,10 +193,27 @@ impl Array {
     }
     /// Median identity of the interior copies to the consensus.
     pub fn identity_median(&self) -> f64 {
+        if let Some(s) = &self.summary {
+            return s.identity_median;
+        }
         let m = self.consensus.len();
         let mut v: Vec<f64> = self.interior().iter().map(|c| c.identity(m)).collect();
         v.sort_by(f64::total_cmp);
         v.get(v.len() / 2).copied().unwrap_or(0.0)
+    }
+    /// Frees the copies, keeping their count, period and identities
+    /// ([`CopySummary`]): the array reports as before, but
+    /// [`crate::report::write_monomers`] has no copies to write for it.
+    pub fn drop_copies(&mut self) {
+        if self.summary.is_none() {
+            self.summary = Some(CopySummary {
+                n: self.copies.len(),
+                period: self.period(),
+                identity: self.identity(),
+                identity_median: self.identity_median(),
+            });
+        }
+        self.copies = Vec::new();
     }
 }
 
@@ -504,6 +549,7 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
             period_est: est,
             score: cs.iter().map(|c| copy_score(c, p)).sum(),
             copies: cs,
+            summary: None,
             family: usize::MAX,
             strand: true,
             hor: None,

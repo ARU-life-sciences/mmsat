@@ -47,6 +47,11 @@ pub struct Params {
     /// the neighbour-copy detector's settings (diverged arrays, and arrays
     /// too short for the satellite engine); `None` turns it off
     pub diverged: Option<DivergedParams>,
+    /// keep every array's monomer copies once its batch is done, for
+    /// [`crate::report::write_monomers`]; when false each array keeps only
+    /// their count, period and identities ([`crate::CopySummary`]),
+    /// which saves about 0.3 GB on a human genome
+    pub keep_copies: bool,
 }
 
 impl Default for Params {
@@ -67,6 +72,7 @@ impl Default for Params {
             short: Some(ShortParams::default()),
             trim_ends: true,
             diverged: Some(DivergedParams::default()),
+            keep_copies: true,
         }
     }
 }
@@ -302,6 +308,9 @@ fn merge_short(sat: Vec<Array>, shorts: Vec<Array>, nseq: usize) -> Vec<Array> {
     out
 }
 
+/// Longest sequence the engine takes: copy coordinates are 32-bit.
+pub const MAX_SEQ: usize = u32::MAX as usize;
+
 /// Streams sequences through the engine in batches, so only one batch of
 /// sequence is held at a time: push batches, then [`Engine::finish`].
 pub struct Engine {
@@ -318,10 +327,36 @@ impl Engine {
     }
 
     /// Finds the arrays of a batch of sequences (on rayon's current pool).
+    ///
+    /// # Panics
+    /// If a sequence is longer than [`MAX_SEQ`].
     pub fn push(&mut self, batch_seqs: &[Sequence]) {
+        if let Some(s) = batch_seqs.iter().find(|s| s.len() > MAX_SEQ) {
+            panic!("{} is {} bp: mmsat handles sequences of up to {MAX_SEQ} bp", s.name, s.len());
+        }
         let offset = self.seqs.len();
         self.seqs.extend(batch_seqs.iter().map(|s| SeqInfo { name: s.name.clone(), len: s.len() }));
-        let (arrays, t) = batch(batch_seqs, offset, &self.p);
+        let (mut arrays, t) = batch(batch_seqs, offset, &self.p);
+        if std::env::var_os("MMSAT_TIMING").is_some() {
+            let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
+            eprintln!(
+                "batch: {} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
+                batch_seqs.len(),
+                arrays.len(),
+                t.scan_s,
+                t.arrays_s,
+                t.hor_s,
+                t.diverged_s,
+                t.short_s
+            );
+        }
+        for a in arrays.iter_mut() {
+            if self.p.keep_copies {
+                a.copies.shrink_to_fit();
+            } else {
+                a.drop_copies();
+            }
+        }
         self.arrays.extend(arrays);
         self.timings.add(&t);
     }

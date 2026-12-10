@@ -23,7 +23,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct FindArgs {
-    /// FASTA, FASTQ or GenBank, plain or compressed ('-' for stdin)
+    /// FASTA, FASTQ or GenBank: plain, gzip or BGZF ('-' for stdin)
     fasta: PathBuf,
     /// Output prefix
     #[arg(short, long)]
@@ -32,7 +32,7 @@ struct FindArgs {
     #[arg(short = 'j', long)]
     threads: Option<usize>,
     /// Sequence held in memory at once (Mb); a longer sequence is taken whole
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 100)]
     batch_mb: usize,
     /// Also write PREFIX.monomers.tsv (one row per copy)
     #[arg(long)]
@@ -68,6 +68,37 @@ fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
     Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
 }
 
+use mmsat::engine::MAX_SEQ;
+
+/// Sequences gathered into batches of about `limit` bp for the engine.
+struct Batches {
+    e: Engine,
+    seqs: Vec<Sequence>,
+    bp: usize,
+    total: usize,
+    limit: usize,
+}
+
+impl Batches {
+    fn add(&mut self, s: Sequence) -> Result<()> {
+        anyhow::ensure!(
+            s.len() <= MAX_SEQ,
+            "{} is {} bp: mmsat reads sequences of up to {MAX_SEQ} bp (32-bit coordinates)",
+            s.name,
+            s.len()
+        );
+        self.bp += s.len();
+        self.total += s.len();
+        self.seqs.push(s);
+        if self.bp >= self.limit {
+            self.e.push(&self.seqs);
+            self.seqs.clear();
+            self.bp = 0;
+        }
+        Ok(())
+    }
+}
+
 fn find(a: &FindArgs) -> Result<()> {
     let t0 = Instant::now();
     let nt = threads(a.threads);
@@ -77,30 +108,54 @@ fn find(a: &FindArgs) -> Result<()> {
         min_copies: a.min_copies,
         max_period: a.max_period,
         min_identity: a.min_identity,
+        keep_copies: a.monomers,
         ..Params::default()
     };
     let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8))
         .with_context(|| format!("opening {}", a.fasta.display()))?;
-    let mut e = Engine::new(p);
-    let (mut batch, mut batch_bp, mut total) = (Vec::new(), 0usize, 0usize);
-    let limit = a.batch_mb.max(1) * 1_000_000;
-    while let Some(rec) = rd.next()? {
-        let name = String::from_utf8_lossy(rec.id()).into_owned();
-        let s = Sequence::from_lines(name, rec.raw, rec.seq_len());
-        batch_bp += s.len();
-        total += s.len();
-        batch.push(s);
-        if batch_bp >= limit {
-            e.push(&batch);
-            batch.clear();
-            batch_bp = 0;
+    let mut b = Batches { e: Engine::new(p), seqs: Vec::new(), bp: 0, total: 0, limit: a.batch_mb.max(1) * 1_000_000 };
+    if rd.peek_format()? == Some(mmft::Format::Fastq) {
+        while let Some(rec) = rd.next()? {
+            b.add(Sequence::from_lines(String::from_utf8_lossy(rec.id()), rec.raw, rec.seq_len()))?;
         }
+    } else {
+        // FASTA (GenBank/EMBL read as FASTA) in pieces, encoded on all
+        // threads: a chromosome is never held as text as well as codes
+        type Pieces = Vec<(Option<String>, Vec<u8>, bool)>;
+        let mut cur: Option<Sequence> = None;
+        mmft::fasta_pieces(
+            &mut rd,
+            nt.clamp(1, 8),
+            || (),
+            Pieces::new,
+            |_, out: &mut Pieces, pc| {
+                let name = pc.id().map(|id| String::from_utf8_lossy(id).into_owned());
+                out.push((name, Sequence::from_lines("", pc.raw, pc.seq_len()).codes, pc.last));
+            },
+            |out| {
+                for (name, codes, last) in out {
+                    match (name, cur.as_mut()) {
+                        (Some(name), _) => cur = Some(Sequence { name, codes }),
+                        (None, Some(s)) => s.codes.extend_from_slice(&codes),
+                        (None, None) => anyhow::bail!("a FASTA piece without its record's header"),
+                    }
+                    if last {
+                        let mut s = cur.take().expect("record in progress");
+                        s.codes.shrink_to_fit();
+                        b.add(s)?;
+                    }
+                }
+                Ok(true)
+            },
+        )?;
     }
-    if !batch.is_empty() {
-        e.push(&batch);
+    drop(rd);
+    let total = b.total;
+    if !b.seqs.is_empty() {
+        b.e.push(&b.seqs);
     }
-    drop(batch);
-    let r = e.finish();
+    drop(b.seqs);
+    let r = b.e.finish();
     let t = &r.timings;
     let mut bed = create(&a.out, ".tandem.bed")?;
     mmsat::report::write_bed(&mut bed, &r)?;
