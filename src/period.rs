@@ -34,6 +34,60 @@ pub fn tol(d: usize) -> usize {
     d / 50
 }
 
+/// The window around period `d` in which a peak must stand out:
+/// `lo..d` on the left, `d + 1..=hi` on the right.
+#[inline]
+fn peak_window(d: usize, dm: usize) -> (usize, usize) {
+    let t = tol(d).max(1);
+    (d.saturating_sub(t).max(1), (d + t).min(dm))
+}
+
+/// Periods `d` in `1..=dm` whose smoothed count is non-zero, above every
+/// count in `lo..d` and at least every count in `d + 1..=hi`
+/// ([`peak_window`]), ascending. Both ends of the window only move right as
+/// d grows, so a deque of decreasing counts per side gives each window's
+/// maximum in one pass (scanning each window took O(dm²/50)).
+fn local_peaks(sm: &[u64], dm: usize) -> Vec<(usize, u64)> {
+    let mut peaks = Vec::new();
+    // left: indices < d, counts decreasing from the front
+    let (mut lq, mut lh) = (Vec::with_capacity(dm + 1), 0usize);
+    // right: indices in d + 1..=hi, counts decreasing from the front
+    let (mut rq, mut rh) = (Vec::with_capacity(dm + 1), 0usize);
+    let mut next_r = 2usize;
+    let push = |q: &mut Vec<usize>, h: usize, i: usize| {
+        while q.len() > h && sm[*q.last().unwrap()] <= sm[i] {
+            q.pop();
+        }
+        q.push(i);
+    };
+    for d in 1..=dm {
+        let (lo, hi) = peak_window(d, dm);
+        if d >= 2 {
+            push(&mut lq, lh, d - 1);
+        }
+        while lh < lq.len() && lq[lh] < lo {
+            lh += 1;
+        }
+        while next_r <= hi {
+            push(&mut rq, rh, next_r);
+            next_r += 1;
+        }
+        while rh < rq.len() && rq[rh] <= d {
+            rh += 1;
+        }
+        let v = sm[d];
+        if v == 0 {
+            continue;
+        }
+        let left_ok = lh == lq.len() || sm[lq[lh]] < v;
+        let right_ok = rh == rq.len() || sm[rq[rh]] <= v;
+        if left_ok && right_ok {
+            peaks.push((d, v));
+        }
+    }
+    peaks
+}
+
 /// Estimates periods from distances (0 = no previous occurrence, ignored).
 /// `None` when fewer than 20 distances are at most `dmax`.
 pub fn estimate(ds: &[u32], dmax: u32) -> Option<PeriodEst> {
@@ -57,21 +111,7 @@ pub fn estimate(ds: &[u32], dmax: u32) -> Option<PeriodEst> {
     let sm: Vec<u64> = (0..=dm)
         .map(|d| if d == 0 { 0 } else { range(d.saturating_sub(tol(d)), d + tol(d)) })
         .collect();
-    let mut peaks: Vec<(usize, u64)> = Vec::new();
-    for d in 1..=dm {
-        let v = sm[d];
-        if v == 0 {
-            continue;
-        }
-        let t = tol(d).max(1);
-        let lo = d.saturating_sub(t).max(1);
-        let hi = (d + t).min(dm);
-        let left_ok = (lo..d).all(|x| sm[x] < v);
-        let right_ok = (d + 1..=hi).all(|x| sm[x] <= v);
-        if left_ok && right_ok {
-            peaks.push((d, v));
-        }
-    }
+    let peaks = local_peaks(&sm, dm);
     // a smoothed peak is a plateau as wide as its tolerance: move each to the
     // weighted centre of the raw counts under it
     let centre = |d: usize| -> usize {
@@ -125,6 +165,48 @@ pub fn estimate(ds: &[u32], dmax: u32) -> Option<PeriodEst> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The peak test as it was: every window scanned.
+    fn local_peaks_scan(sm: &[u64], dm: usize) -> Vec<(usize, u64)> {
+        let mut peaks = Vec::new();
+        for d in 1..=dm {
+            let v = sm[d];
+            if v == 0 {
+                continue;
+            }
+            let (lo, hi) = peak_window(d, dm);
+            if (lo..d).all(|x| sm[x] < v) && (d + 1..=hi).all(|x| sm[x] <= v) {
+                peaks.push((d, v));
+            }
+        }
+        peaks
+    }
+
+    #[test]
+    fn local_peaks_match_the_scan() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut r = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for trial in 0..3000 {
+            let dm = [1usize, 2, 3, 10, 49, 50, 51, 100, 300, 1000, 10_000][trial % 11];
+            // sparse, dense, flat (ties) and smooth counts
+            let kind = (trial / 11) % 4;
+            let mut sm = vec![0u64; dm + 1];
+            for d in 1..=dm {
+                sm[d] = match kind {
+                    0 => if r() % 20 == 0 { r() % 50 } else { 0 },
+                    1 => r() % 1000,
+                    2 => r() % 3,
+                    _ => ((d as f64 / 7.0).sin() * 40.0 + 41.0) as u64 + r() % 2,
+                };
+            }
+            assert_eq!(local_peaks(&sm, dm), local_peaks_scan(&sm, dm), "trial {trial}: dm {dm}, kind {kind}");
+        }
+    }
 
     #[test]
     fn simple_period() {

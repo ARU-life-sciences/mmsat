@@ -6,7 +6,7 @@
 //! consensus is its founder's, in canonical form (least rotation over both
 //! strands), so the same satellite reads the same in every genome.
 
-use crate::align::circular;
+use crate::align::{circular_within, max_cost};
 use crate::array::{Array, Detector};
 use std::collections::HashMap;
 use crate::seq::{canonical_rotation, revcomp, rotate};
@@ -50,9 +50,8 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
                 if la.max(lb) / la.min(lb).max(1.0) > 1.3 {
                     return None;
                 }
-                let (cf, of) = circular(&c, &f.consensus);
-                let (cr, or) = circular(&rc, &f.consensus);
-                let (cost, strand, off) = if cf <= cr { (cf, true, of) } else { (cr, false, or) };
+                let k = max_cost(c.len(), f.consensus.len(), min_identity)?;
+                let (cost, strand, off) = best_strand(&c, &rc, &f.consensus, k);
                 let id = 1.0 - cost as f64 / la.max(lb);
                 (id >= min_identity).then_some((fi, id, strand, off))
             })
@@ -104,21 +103,32 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
 
 /// Families' k-mers (circular, distinct), for finding the families an
 /// array's consensus may join without aligning it to every one: k = 6 for
-/// consensuses under 64 bp, 8 under 512 bp, 10 from there.
+/// consensuses under 64 bp, 8 under 512 bp, 10 from there. Each posting
+/// list holds family indices in increasing order (families are added in
+/// order).
 struct KmerIndex {
     /// posting lists by k-mer: k = 6 and 8 in flat tables, k = 10 hashed
     p6: Vec<Vec<u32>>,
     p8: Vec<Vec<u32>>,
     p10: HashMap<u32, Vec<u32>>,
-    /// shared k-mers per family for the query in hand, and the families
-    /// touched (reset after each strand)
-    counts: Vec<u32>,
-    touched: Vec<u32>,
+    /// longest posting list followed ([`MAX_POST`])
+    max_post: usize,
+    /// lists (k, k-mer) that grew past `max_post` since the last clear
+    crossed: Vec<(usize, u32)>,
 }
 
 /// Longest posting list followed (low-complexity k-mers shared by very
 /// many families carry little signal).
 const MAX_POST: usize = 5_000;
+
+/// Block sizes for [`assign_blocks`]: a block holds about [`BLOCK_NEW`]
+/// new families, from [`BLOCK_MIN`] to [`BLOCK_MAX`] arrays. Each array is
+/// fitted, in order, to the families founded earlier in its block, so the
+/// fewer founded, the less of the work is in order; each block's parallel
+/// step has a cost of its own, so blocks are not made smaller than needed.
+const BLOCK_NEW: usize = 16;
+const BLOCK_MIN: usize = 64;
+const BLOCK_MAX: usize = 4096;
 
 fn index_k(len: usize) -> usize {
     match len {
@@ -155,15 +165,25 @@ fn circ_kmers(c: &[u8], k: usize) -> Vec<u32> {
     out
 }
 
+/// A candidate family: (shared k-mers, family, forward strand).
+type Cand = (u32, usize, bool);
+
+/// The order candidates are tried in: most shared k-mers first, ties to
+/// the older family, then the forward strand.
+fn cand_order(a: &Cand, b: &Cand) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2))
+}
+
+/// Per-thread counters for [`KmerIndex::candidates`].
+#[derive(Default)]
+struct Scratch {
+    counts: Vec<u32>,
+    touched: Vec<u32>,
+}
+
 impl KmerIndex {
-    fn new() -> Self {
-        Self {
-            p6: vec![Vec::new(); 1 << 12],
-            p8: vec![Vec::new(); 1 << 16],
-            p10: HashMap::new(),
-            counts: Vec::new(),
-            touched: Vec::new(),
-        }
+    fn new(max_post: usize) -> Self {
+        Self { p6: vec![Vec::new(); 1 << 12], p8: vec![Vec::new(); 1 << 16], p10: HashMap::new(), max_post, crossed: Vec::new() }
     }
 
     fn list(&self, k: usize, x: u32) -> Option<&Vec<u32>> {
@@ -182,43 +202,52 @@ impl KmerIndex {
     fn add(&mut self, fi: usize, cons: &[u8]) {
         let lb = cons.len() as f64;
         let reach = |lo: f64, hi: f64| lb * 1.3 >= lo && lb / 1.3 < hi;
+        let max_post = self.max_post;
+        let push = |k: usize, x: u32, v: &mut Vec<u32>, crossed: &mut Vec<(usize, u32)>| {
+            v.push(fi as u32);
+            if v.len() == max_post + 1 {
+                crossed.push((k, x));
+            }
+        };
         if reach(0.0, 64.0) {
             for x in circ_kmers(cons, 6) {
-                self.p6[x as usize].push(fi as u32);
+                push(6, x, &mut self.p6[x as usize], &mut self.crossed);
             }
         }
         if reach(64.0, 512.0) {
             for x in circ_kmers(cons, 8) {
-                self.p8[x as usize].push(fi as u32);
+                push(8, x, &mut self.p8[x as usize], &mut self.crossed);
             }
         }
         if reach(512.0, f64::INFINITY) {
             for x in circ_kmers(cons, 10) {
-                self.p10.entry(x).or_default().push(fi as u32);
+                push(10, x, self.p10.entry(x).or_default(), &mut self.crossed);
             }
         }
     }
 
-    /// Families sharing enough k-mers with either strand of the consensus
-    /// `c` (`rc` its reverse complement), within the length ratio
-    /// [`cluster`] allows, most shared first, each on the strand sharing
-    /// more. The floor is half the k-mers two consensuses 70% alike share,
-    /// but no more than twice those two random ones share.
-    fn candidates(&mut self, c: &[u8], rc: &[u8], fams: &[Family]) -> Vec<(usize, bool)> {
-        let la = c.len();
+    /// Families `from` onwards sharing enough k-mers with either strand of
+    /// the consensus `c` (`rc` its reverse complement), within the length
+    /// ratio [`cluster`] allows, in [`cand_order`], each family once (on
+    /// the strand sharing more), at most [`MAX_CANDIDATES`]. The floor is
+    /// half the k-mers two consensuses 70% alike share, but no more than
+    /// twice those two random ones share.
+    fn candidates(&self, q: &Query, fams: &[Family], from: usize, sc: &mut Scratch) -> Vec<Cand> {
+        let la = q.len;
         let k = index_k(la);
-        let (mut counts, mut touched) = (std::mem::take(&mut self.counts), std::mem::take(&mut self.touched));
+        let Scratch { counts, touched } = sc;
         if counts.len() < fams.len() {
             counts.resize(fams.len(), 0);
         }
-        let mut out: Vec<(u32, usize, bool)> = Vec::new();
-        for (fwd, strand) in [(true, c), (false, rc)] {
-            for x in circ_kmers(strand, k) {
+        let mut out: Vec<Cand> = Vec::new();
+        for (fwd, kmers) in [(true, &q.fwd), (false, &q.rev)] {
+            for &x in kmers {
                 let Some(v) = self.list(k, x) else { continue };
-                if v.len() > MAX_POST {
+                if v.len() > self.max_post {
                     continue;
                 }
-                for &fi in v {
+                // the families from `from` on are the list's tail
+                for &fi in v.iter().rev().take_while(|&&fi| fi as usize >= from) {
                     let n = &mut counts[fi as usize];
                     if *n == 0 {
                         touched.push(fi);
@@ -226,7 +255,7 @@ impl KmerIndex {
                     *n += 1;
                 }
             }
-            for &fi in &touched {
+            for &fi in touched.iter() {
                 let n = std::mem::take(&mut counts[fi as usize]);
                 let lb = fams[fi as usize].consensus.len();
                 let (lo, hi) = (la.min(lb) as f64, la.max(lb) as f64);
@@ -242,19 +271,100 @@ impl KmerIndex {
             }
             touched.clear();
         }
-        (self.counts, self.touched) = (counts, touched);
-        // most shared k-mers first (ties to the older family, then the
-        // forward strand); each family once
-        out.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
+        out.sort_unstable_by(cand_order);
         let mut seen = std::collections::HashSet::new();
-        out.into_iter().filter(|x| seen.insert(x.1)).take(MAX_CANDIDATES).map(|x| (x.1, x.2)).collect()
+        out.retain(|x| seen.insert(x.1));
+        out.truncate(MAX_CANDIDATES);
+        out
     }
+
+    /// Whether a list that query `q` reads crossed `max_post` since the
+    /// last clear.
+    fn reads_crossed(&self, q: &Query) -> bool {
+        let k = index_k(q.len);
+        self.crossed.iter().any(|&(kx, x)| kx == k && (q.fwd.binary_search(&x).is_ok() || q.rev.binary_search(&x).is_ok()))
+    }
+}
+
+/// A consensus's k-mers for [`KmerIndex::candidates`] (k by its length),
+/// both strands, sorted.
+struct Query {
+    len: usize,
+    fwd: Vec<u32>,
+    rev: Vec<u32>,
+}
+
+impl Query {
+    fn new(c: &[u8], rc: &[u8]) -> Self {
+        let k = index_k(c.len());
+        Self { len: c.len(), fwd: circ_kmers(c, k), rev: circ_kmers(rc, k) }
+    }
+}
+
+/// An alignment to a candidate family: (identity, strand, offset), or None
+/// below the identity floor.
+type Fit = Option<(f64, bool, usize)>;
+
+/// Aligns both strands of `c` to family `f`'s consensus.
+fn fit(c: &[u8], rc: &[u8], f: &Family, min_identity: f64) -> Fit {
+    let (la, lb) = (c.len() as f64, f.consensus.len() as f64);
+    let k = max_cost(c.len(), f.consensus.len(), min_identity)?;
+    let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
+    let id = 1.0 - cost as f64 / la.max(lb);
+    (id >= min_identity).then_some((id, strand, off))
+}
+
+/// (cost, strand, offset) of the better strand of `c` (reverse complement
+/// `rc`) on the family consensus `fc`, ties to the forward strand, as two
+/// [`circular`](crate::align::circular) alignments would give it whenever
+/// the cost is at most `k`; above k some cost above k. Only costs within
+/// the identity threshold matter, and the reverse strand only below the
+/// forward one's cost, which bounds its alignment more tightly.
+fn best_strand(c: &[u8], rc: &[u8], fc: &[u8], k: u32) -> (u32, bool, usize) {
+    let (cf, of) = circular_within(c, fc, k);
+    let (cr, or) = circular_within(rc, fc, k.min(cf));
+    if cf <= cr {
+        (cf, true, of)
+    } else {
+        (cr, false, or)
+    }
+}
+
+/// An array's reverse complement, query, candidates and their fits.
+type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fit>);
+
+/// The best fit among the first [`MAX_CANDIDATES`] candidates: highest
+/// identity, ties to the older family.
+fn best_fit(fits: impl Iterator<Item = (usize, Fit)>) -> Option<(usize, f64, bool, usize)> {
+    fits.filter_map(|(fi, f)| f.map(|(id, strand, off)| (fi, id, strand, off)))
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
 }
 
 /// Puts the arrays `idx` (largest first) into the families `fams` by
 /// [`cluster`]'s rule, founding new ones as needed; candidates from a
-/// `KmerIndex`.
+/// `KmerIndex`. Arrays go in blocks (sized as [`BLOCK_NEW`] says): on all threads each
+/// array's candidates are found and aligned among the families that
+/// existed when its block started; then, in order, the families founded
+/// earlier in the block are added to its candidates (they can only push
+/// old ones out of the first [`MAX_CANDIDATES`]), so the result is the
+/// same as taking the arrays one at a time. An array reading a posting
+/// list that grew past [`MAX_POST`] within its block (it would have been
+/// skipped) is redone from scratch.
 fn assign_indexed(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, min_identity: f64) {
+    assign_blocks(arrays, idx, fams, min_identity, None, MAX_POST);
+}
+
+/// [`assign_indexed`] with its block size (None: sized by [`BLOCK_NEW`])
+/// and posting-list limit; returns how many arrays merged in families
+/// founded in their block, and how many were redone.
+fn assign_blocks(
+    arrays: &mut [Array],
+    idx: &[usize],
+    fams: &mut Vec<Family>,
+    min_identity: f64,
+    block: Option<usize>,
+    max_post: usize,
+) -> (usize, usize) {
     let mut order = idx.to_vec();
     order.sort_by(|&a, &b| {
         arrays[b]
@@ -263,58 +373,139 @@ fn assign_indexed(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, m
             .then(arrays[a].seq.cmp(&arrays[b].seq))
             .then(arrays[a].start.cmp(&arrays[b].start))
     });
-    let mut index = KmerIndex::new();
+    let mut index = KmerIndex::new(max_post);
     for (fi, f) in fams.iter().enumerate() {
         index.add(fi, &f.consensus);
     }
-    let (mut t_cand, mut n_cand) = (std::time::Duration::ZERO, 0usize);
-    for &ai in &order {
-        let c = arrays[ai].consensus.clone();
-        let rc = revcomp(&c);
-        let la = c.len() as f64;
+    index.crossed.clear();
+    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
+    let (mut t_ser, mut t_new, mut t_found, mut n_newfits) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+    let (mut t_ahead, mut n_ahead, mut n_missed) = (std::time::Duration::ZERO, 0usize, 0usize);
+    let mut sc = Scratch::default();
+    let (mut next, mut size, mut n_blocks) = (0usize, block.unwrap_or(BLOCK_MIN).max(1), 0usize);
+    while next < order.len() {
+        let blk = &order[next..(next + size).min(order.len())];
+        next += blk.len();
+        n_blocks += 1;
+        let nf0 = fams.len();
         let t0 = std::time::Instant::now();
-        let cands = index.candidates(&c, &rc, fams);
-        t_cand += t0.elapsed();
-        n_cand += cands.len();
-        // both strands: the k-mer counts pick the strand wrongly now and
-        // then for consensuses near the identity floor
-        let best: Option<(usize, f64, bool, usize)> = cands
+        // candidates and fits among the families so far, on all threads
+        let mut pre: Vec<Option<Pre>> = blk
             .par_iter()
-            .filter_map(|&(fi, _)| {
-                let f = &fams[fi];
-                let lb = f.consensus.len() as f64;
-                let (cf, of) = circular(&c, &f.consensus);
-                let (cr, or) = circular(&rc, &f.consensus);
-                let (cost, strand, off) = if cf <= cr { (cf, true, of) } else { (cr, false, or) };
-                let id = 1.0 - cost as f64 / la.max(lb);
-                (id >= min_identity).then_some((fi, id, strand, off))
+            .map_init(Scratch::default, |sc, &ai| {
+                let c = &arrays[ai].consensus;
+                let rc = revcomp(c);
+                let q = Query::new(c, &rc);
+                let cands = index.candidates(&q, fams, 0, sc);
+                let fits = cands.iter().map(|&(_, fi, _)| fit(c, &rc, &fams[fi], min_identity)).collect();
+                Some((rc, q, cands, fits))
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-        match best {
-            Some((fi, _, strand, off)) => {
-                let lb = fams[fi].consensus.len();
-                let oriented = if strand { c } else { rc };
-                let shift = ((lb - off % lb) % lb) as f64 * oriented.len() as f64 / lb as f64;
-                let a = &mut arrays[ai];
-                a.consensus_family = rotate(&oriented, shift.round() as usize);
-                a.family = fi;
-                a.strand = strand;
-                fams[fi].members.push(ai);
-            }
-            None => {
-                let (canon, strand) = canonical_rotation(&c);
-                let a = &mut arrays[ai];
-                a.consensus_family = canon.clone();
-                a.family = fams.len();
-                a.strand = strand;
-                index.add(fams.len(), &canon);
-                fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
+            .collect();
+        t_par += t0.elapsed();
+        // fits of the later arrays of the block on the families founded
+        // in it, worked out when each is founded (a fit depends only on the
+        // two consensuses)
+        let mut ahead: Vec<Vec<(usize, Fit)>> = vec![Vec::new(); blk.len()];
+        let t1 = std::time::Instant::now();
+        for (bi, &ai) in blk.iter().enumerate() {
+            let (rc, q, cands, fits) = pre[bi].take().expect("each array once");
+            let c = arrays[ai].consensus.clone();
+            let best = if fams.len() == nf0 && index.crossed.is_empty() {
+                best_fit(cands.iter().map(|x| x.1).zip(fits))
+            } else if index.reads_crossed(&q) {
+                n_redo += 1;
+                let all = index.candidates(&q, fams, 0, &mut sc);
+                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, _)| fit(&c, &rc, &fams[fi], min_identity)).collect();
+                best_fit(all.iter().map(|x| x.1).zip(fits))
+            } else {
+                // old candidates with their fits, and the families founded
+                // in this block, merged in candidate order
+                n_merge += 1;
+                let t2 = std::time::Instant::now();
+                let new = index.candidates(&q, fams, nf0, &mut sc);
+                n_newfits += new.len();
+                let mut all: Vec<(Cand, Option<Fit>)> =
+                    cands.into_iter().zip(fits).map(|(x, f)| (x, Some(f))).chain(new.into_iter().map(|x| (x, None))).collect();
+                all.sort_by(|a, b| cand_order(&a.0, &b.0));
+                all.truncate(MAX_CANDIDATES);
+                let mine = &ahead[bi];
+                let fits: Vec<Fit> = all
+                    .iter()
+                    .map(|(x, f)| {
+                        f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1)).unwrap_or_else(|| {
+                            n_missed += 1;
+                            fit(&c, &rc, &fams[x.1], min_identity)
+                        })
+                    })
+                    .collect();
+                t_new += t2.elapsed();
+                best_fit(all.iter().map(|x| x.0.1).zip(fits))
+            };
+            match best {
+                Some((fi, _, strand, off)) => {
+                    let lb = fams[fi].consensus.len();
+                    let oriented = if strand { c } else { rc };
+                    let shift = ((lb - off % lb) % lb) as f64 * oriented.len() as f64 / lb as f64;
+                    let a = &mut arrays[ai];
+                    a.consensus_family = rotate(&oriented, shift.round() as usize);
+                    a.family = fi;
+                    a.strand = strand;
+                    fams[fi].members.push(ai);
+                }
+                None => {
+                    let t2 = std::time::Instant::now();
+                    let (canon, strand) = canonical_rotation(&c);
+                    let a = &mut arrays[ai];
+                    a.consensus_family = canon.clone();
+                    a.family = fams.len();
+                    a.strand = strand;
+                    index.add(fams.len(), &canon);
+                    fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
+                    t_found += t2.elapsed();
+                    // the later arrays that have the new family among their
+                    // candidates: their fits on it, on all threads
+                    let t3 = std::time::Instant::now();
+                    let fnew = fams.len() - 1;
+                    let (arr, fams_r, index_r, pre_r) = (&*arrays, &*fams, &index, &pre);
+                    let found: Vec<(usize, Fit)> = (bi + 1..blk.len())
+                        .into_par_iter()
+                        .map_init(Scratch::default, |sc, j| {
+                            let (rc, q, _, _) = pre_r[j].as_ref().expect("later arrays not taken yet");
+                            if index_r.candidates(q, fams_r, fnew, sc).is_empty() {
+                                return None;
+                            }
+                            Some((j, fit(&arr[blk[j]].consensus, rc, &fams_r[fnew], min_identity)))
+                        })
+                        .flatten()
+                        .collect();
+                    n_ahead += found.len();
+                    for (j, f) in found {
+                        ahead[j].push((fnew, f));
+                    }
+                    t_ahead += t3.elapsed();
+                }
             }
         }
+        t_ser += t1.elapsed();
+        index.crossed.clear();
+        if block.is_none() {
+            // aim at BLOCK_NEW new families in the next block
+            let founded = fams.len() - nf0;
+            size = (blk.len() * BLOCK_NEW / founded.max(1)).clamp(BLOCK_MIN, BLOCK_MAX).min(2 * blk.len());
+        }
     }
-    if std::env::var_os("MMSAT_TIMING").is_some() {
-        eprintln!("families: k-mer candidates {:.2}s ({n_cand} aligned)", t_cand.as_secs_f64());
+    if timing {
+        eprintln!("families: candidates and fits on all threads {:.2}s; {n_merge} merged, {n_redo} redone", t_par.as_secs_f64());
+        eprintln!(
+            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits); {n_blocks} blocks",
+            t_ser.as_secs_f64(),
+            t_new.as_secs_f64(),
+            t_found.as_secs_f64(),
+            t_ahead.as_secs_f64()
+        );
     }
+    (n_merge, n_redo)
 }
 
 /// Families of all arrays: satellite arrays by [`cluster`]; diverged
@@ -388,6 +579,7 @@ pub fn cluster_all(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align::circular;
     use crate::period::PeriodEst;
 
     struct Rng(u64);
@@ -498,5 +690,58 @@ mod tests {
                 assert!(cost as f64 <= 0.3 * f.consensus.len() as f64);
             }
         }
+    }
+
+    /// Assignment in parallel blocks gives what one array at a time gives
+    /// (block 1), with families already present, families founded inside a
+    /// block, and posting lists growing past the limit inside a block.
+    #[test]
+    fn blocks_match_one_at_a_time() {
+        let mut r = Rng(0xfa_0002);
+        let mut cons = Vec::new();
+        for u in 0..40 {
+            let len = [12usize, 20, 33, 47, 60, 80, 171, 340, 700, 1400][u % 10] + u;
+            let unit = r.seq(len);
+            for i in 0..6 {
+                let mut c = r.mutate(&unit, [5, 12, 20, 26][(u + i) % 4]);
+                let rot = (r.next() % c.len() as u64) as usize;
+                c.rotate_left(rot);
+                if r.next() % 2 == 1 {
+                    c = revcomp(&c);
+                }
+                cons.push(c);
+            }
+        }
+        for u in 0..60 {
+            cons.push(r.seq(10 + 23 * u % 900));
+        }
+        // families already there: those of the first five units
+        let mut pre: Vec<Array> = cons[..30].iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
+        let pre_fams = cluster(&mut pre, 0.7);
+        let rest: Vec<usize> = (30..cons.len()).collect();
+        let run = |block: Option<usize>, max_post: usize| {
+            let mut arrays: Vec<Array> = cons.iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
+            let mut fams = pre_fams.clone();
+            let stats = assign_blocks(&mut arrays, &rest, &mut fams, 0.7, block, max_post);
+            let got: Vec<(usize, bool, Vec<u8>)> =
+                rest.iter().map(|&i| (arrays[i].family, arrays[i].strand, arrays[i].consensus_family.clone())).collect();
+            let fams: Vec<(Vec<u8>, Vec<usize>)> = fams.into_iter().map(|f| (f.consensus, f.members)).collect();
+            (got, fams, stats)
+        };
+        let (mut merged, mut redone) = (0, 0);
+        for max_post in [MAX_POST, 4, 1] {
+            let (want, want_fams, _) = run(Some(1), max_post);
+            assert!(want_fams.len() > pre_fams.len() + 20, "{} families", want_fams.len());
+            // fixed sizes, and sized by the families founded
+            for block in [Some(2), Some(5), Some(16), Some(1000), None] {
+                let (got, got_fams, (m, d)) = run(block, max_post);
+                assert_eq!(got, want, "block {block:?}, max_post {max_post}");
+                assert_eq!(got_fams, want_fams, "block {block:?}, max_post {max_post}");
+                merged += m;
+                redone += d;
+            }
+        }
+        // both the merge and the redo paths ran
+        assert!(merged > 0 && redone > 0, "merged {merged}, redone {redone}");
     }
 }

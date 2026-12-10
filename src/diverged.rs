@@ -275,6 +275,233 @@ struct Ext {
     row_k: Vec<u32>,
 }
 
+/// One row of [`extend`]: the band's cells x < `wv` from the row before
+/// (`prev`, with x = 0's diagonal at `po`), the base `cm` (255 for N) and
+/// the X-drop floor.
+struct Row<'a> {
+    prev: &'a [i32],
+    po: usize,
+    wv: usize,
+    cm: u8,
+    fwd: bool,
+    floor: i32,
+}
+
+/// Cell value for "nothing" (outside the band or under the floor).
+const NEG: i32 = i32::MIN / 4;
+
+/// Whether [`row_avx2`] can run.
+fn row_simd_ok() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// A row's cells into `out[..wv]`: the diagonal and insertion moves, the
+/// deletions along the row (from higher offsets forwards, lower ones
+/// backwards; flooring after the run changes nothing, as a cell under the
+/// floor hands on less than the floor too), cells under the floor as NEG.
+/// Returns the row's best value and its offset: ties to the offset met
+/// first in the old serial order (highest forwards, lowest backwards), 0
+/// when the row is empty. `part` holds the partners, x's at wv − 1 − x.
+fn row_scalar(r: &Row, part: &[u8], out: &mut [i32]) -> (i32, usize) {
+    let (wv, po) = (r.wv, r.po);
+    let h = &mut out[..wv];
+    let diag = &r.prev[po..po + wv];
+    let ins = if r.fwd { &r.prev[po - 1..po - 1 + wv] } else { &r.prev[po + 1..po + 1 + wv] };
+    for (((h, &d), &g), &b) in h.iter_mut().zip(diag).zip(ins).zip(part.iter().rev()) {
+        let sg = if b == r.cm { S_MATCH } else { -S_MISS };
+        *h = (d + sg).max(g - S_GAP);
+    }
+    let mut run = NEG;
+    if r.fwd {
+        for h in h.iter_mut().rev() {
+            run = (run - S_GAP).max(*h);
+            *h = run;
+        }
+    } else {
+        for h in h.iter_mut() {
+            run = (run - S_GAP).max(*h);
+            *h = run;
+        }
+    }
+    for h in h.iter_mut() {
+        if *h < r.floor {
+            *h = NEG;
+        }
+    }
+    let rmax = h.iter().copied().max().unwrap_or(NEG);
+    let rx = if rmax <= NEG {
+        0
+    } else if r.fwd {
+        h.iter().rposition(|&v| v == rmax).unwrap_or(0)
+    } else {
+        h.iter().position(|&v| v == rmax).unwrap_or(0)
+    };
+    (rmax, rx)
+}
+
+// No vpermd on the dependency chains: on AMD Zen 3 (EPYC 7713, the farm's
+// nodes) it takes 8.5 cycles, vperm2i128 3.8, shuffles within 128-bit
+// halves 1.
+
+/// Running maximum up the 8 lanes of `g` (lane j: max over lanes <= j),
+/// `low` (a broadcast below every value) shifted in, and the maximum of
+/// all 8 in every lane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn prefix_max_low(g: std::arch::x86_64::__m256i, low: std::arch::x86_64::__m256i) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let g = _mm256_max_epi32(g, _mm256_alignr_epi8::<12>(g, low));
+    let g = _mm256_max_epi32(g, _mm256_alignr_epi8::<8>(g, low));
+    let tops = _mm256_shuffle_epi32::<0xFF>(g);
+    // [low | low half's top]
+    let g = _mm256_max_epi32(g, _mm256_permute2x128_si256::<0x02>(tops, low));
+    (g, _mm256_max_epi32(tops, _mm256_permute2x128_si256::<0x01>(tops, tops)))
+}
+
+/// Running maximum down the 8 lanes of `g` (lane j: max over lanes >= j),
+/// `low` shifted in, and the maximum of all 8 in every lane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn suffix_max_low(g: std::arch::x86_64::__m256i, low: std::arch::x86_64::__m256i) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let g = _mm256_max_epi32(g, _mm256_alignr_epi8::<4>(low, g));
+    let g = _mm256_max_epi32(g, _mm256_alignr_epi8::<8>(low, g));
+    let bots = _mm256_shuffle_epi32::<0x00>(g);
+    // [high half's bottom | low]
+    let g = _mm256_max_epi32(g, _mm256_permute2x128_si256::<0x21>(bots, low));
+    (g, _mm256_max_epi32(bots, _mm256_permute2x128_si256::<0x01>(bots, bots)))
+}
+
+/// [`row_scalar`] eight offsets at a time. The deletions along the row are
+/// a running maximum: backwards, cell x gets the maximum over y <= x of
+/// h_y − gap·(x − y) (a prefix maximum of h_y + gap·y, less gap·x),
+/// forwards the same over y >= x (a suffix maximum). The partner of x is
+/// `s[top − x]`.
+///
+/// # Safety
+/// The CPU must have AVX2; `r.prev` holds 8 cells past `po + wv`, and
+/// `out` 8 past `wv`; `top >= wv − 1`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn row_avx2(r: &Row, s: &[u8], top: usize, out: &mut [i32]) -> (i32, usize) {
+    use std::arch::x86_64::*;
+    const LOW: i32 = i32::MIN / 2;
+    let (wv, po) = (r.wv, r.po);
+    let nb = wv.div_ceil(8);
+    assert!(wv >= 1 && po >= 1 && po + 1 + 8 * nb <= r.prev.len() && out.len() >= 8 * nb && top + 1 >= wv);
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let vlow = _mm256_set1_epi32(LOW);
+    let vneg = _mm256_set1_epi32(NEG);
+    let vcm = _mm256_set1_epi32(r.cm as i32);
+    let (one, two) = (_mm256_set1_epi32(1), _mm256_set1_epi32(2));
+    let vgap = _mm256_set1_epi32(S_GAP);
+    let floor = _mm256_set1_epi32(r.floor);
+    let rev8 = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1);
+    debug_assert!(S_MATCH == 1 && S_MISS == 1);
+    // SAFETY: loads read prev[po − 1 .. po + 1 + 8·nb] and 8 bytes of s
+    // ending at top − 8b (or a copy when that would start before 0);
+    // stores write out[..8·nb]
+    unsafe {
+        let pp = r.prev.as_ptr();
+        let op = out.as_mut_ptr();
+        let gp = if r.fwd { pp.add(po - 1) } else { pp.add(po + 1) };
+        // diagonal and insertion; lanes x >= wv get LOW
+        for b in 0..nb {
+            let x0 = 8 * b;
+            let d = _mm256_loadu_si256(pp.add(po + x0) as *const __m256i);
+            let g = _mm256_loadu_si256(gp.add(x0) as *const __m256i);
+            let hi = top - x0; // partner of lane 0 (x0 < wv <= top + 1)
+            let bytes = if hi >= 7 {
+                _mm_shuffle_epi8(_mm_loadl_epi64(s.as_ptr().add(hi - 7) as *const __m128i), rev8)
+            } else {
+                let mut t = [255u8; 16];
+                for (l, v) in t.iter_mut().take(hi + 1).enumerate() {
+                    *v = s[hi - l];
+                }
+                _mm_loadu_si128(t.as_ptr() as *const __m128i)
+            };
+            let eq = _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(bytes), vcm);
+            let sg = _mm256_sub_epi32(_mm256_and_si256(eq, two), one);
+            let h = _mm256_max_epi32(_mm256_add_epi32(d, sg), _mm256_sub_epi32(g, vgap));
+            let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32((wv - x0) as i32), lane);
+            _mm256_storeu_si256(op.add(x0) as *mut __m256i, _mm256_blendv_epi8(vlow, h, valid));
+        }
+        // deletions along the row, then the floor
+        let mut vmax = vlow;
+        if r.fwd {
+            let mut carry = vlow;
+            for b in (0..nb).rev() {
+                let x0 = 8 * b;
+                let ramp = _mm256_mullo_epi32(_mm256_add_epi32(lane, _mm256_set1_epi32(x0 as i32)), vgap);
+                // suffix maximum within the block, then the blocks after
+                // (the carry chain is one max a block)
+                let (g, top) = suffix_max_low(_mm256_sub_epi32(_mm256_loadu_si256(op.add(x0) as *const __m256i), ramp), vlow);
+                let g = _mm256_max_epi32(g, carry);
+                carry = _mm256_max_epi32(carry, top);
+                let mut v = _mm256_add_epi32(g, ramp);
+                v = _mm256_blendv_epi8(v, vneg, _mm256_cmpgt_epi32(floor, v));
+                _mm256_storeu_si256(op.add(x0) as *mut __m256i, v);
+                let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32((wv - x0) as i32), lane);
+                vmax = _mm256_max_epi32(vmax, _mm256_blendv_epi8(vlow, v, valid));
+            }
+        } else {
+            let mut carry = vlow;
+            for b in 0..nb {
+                let x0 = 8 * b;
+                let ramp = _mm256_mullo_epi32(_mm256_add_epi32(lane, _mm256_set1_epi32(x0 as i32)), vgap);
+                // prefix maximum within the block, then the blocks before
+                let (g, top) = prefix_max_low(_mm256_add_epi32(_mm256_loadu_si256(op.add(x0) as *const __m256i), ramp), vlow);
+                let g = _mm256_max_epi32(g, carry);
+                carry = _mm256_max_epi32(carry, top);
+                let mut v = _mm256_sub_epi32(g, ramp);
+                v = _mm256_blendv_epi8(v, vneg, _mm256_cmpgt_epi32(floor, v));
+                _mm256_storeu_si256(op.add(x0) as *mut __m256i, v);
+                let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32((wv - x0) as i32), lane);
+                vmax = _mm256_max_epi32(vmax, _mm256_blendv_epi8(vlow, v, valid));
+            }
+        }
+        let m1 = _mm256_max_epi32(vmax, _mm256_permute2x128_si256::<1>(vmax, vmax));
+        let m2 = _mm256_max_epi32(m1, _mm256_shuffle_epi32::<0b0100_1110>(m1));
+        let m3 = _mm256_max_epi32(m2, _mm256_shuffle_epi32::<0b1011_0001>(m2));
+        let rmax = _mm256_cvtsi256_si32(m3);
+        if rmax <= NEG {
+            return (rmax, 0);
+        }
+        let want = _mm256_set1_epi32(rmax);
+        let hits = |b: usize| {
+            let v = _mm256_loadu_si256(op.add(8 * b) as *const __m256i);
+            let valid = (1u32 << (wv - 8 * b).min(8)) - 1;
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, want))) as u32 & valid
+        };
+        if r.fwd {
+            for b in (0..nb).rev() {
+                let m = hits(b);
+                if m != 0 {
+                    return (rmax, 8 * b + 31 - m.leading_zeros() as usize);
+                }
+            }
+        } else {
+            for b in 0..nb {
+                let m = hits(b);
+                if m != 0 {
+                    return (rmax, 8 * b + m.trailing_zeros() as usize);
+                }
+            }
+        }
+        unreachable!("the maximum is in the row")
+    }
+}
+
 /// Banded X-drop extension of the self-alignment of `s` from cell
 /// (`i0`, `k0`) with score 0: forwards over rows i0+1, i0+2, … or
 /// backwards over rows i0−1, i0−2, …. A cell (i, k) aligns s[i] with
@@ -285,17 +512,39 @@ fn const_assert_half(half: usize) {
     debug_assert!(half >= 1);
 }
 
-fn extend(s: &[u8], (lo, hi): (usize, usize), i0: usize, k0: usize, half: usize, fwd: bool) -> Ext {
-    const NEG: i32 = i32::MIN / 4;
+fn extend(s: &[u8], bounds: (usize, usize), i0: usize, k0: usize, half: usize, fwd: bool) -> Ext {
+    #[cfg(target_arch = "x86_64")]
+    if row_simd_ok() {
+        // SAFETY: the CPU has AVX2
+        return unsafe { extend_avx2(s, bounds, i0, k0, half, fwd) };
+    }
+    extend_with::<false>(s, bounds, i0, k0, half, fwd)
+}
+
+/// [`extend`] compiled for AVX2, its rows by [`row_avx2`] inlined.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn extend_avx2(s: &[u8], bounds: (usize, usize), i0: usize, k0: usize, half: usize, fwd: bool) -> Ext {
+    extend_with::<true>(s, bounds, i0, k0, half, fwd)
+}
+
+/// [`extend`]'s loop, its rows by [`row_avx2`] (`SIMD`, only from
+/// [`extend_avx2`]) or [`row_scalar`].
+#[inline(always)]
+fn extend_with<const SIMD: bool>(s: &[u8], (lo, hi): (usize, usize), i0: usize, k0: usize, half: usize, fwd: bool) -> Ext {
     let w = 2 * half + 1;
     let mut rows = 0u64;
     // cells by x = k − kb, stored at O + x; margins of w NEG cells either
     // side, as the band moves by at most `half` a row
     const_assert_half(half);
     let o = w + 1;
-    let mut prev = vec![NEG; 3 * w + 2];
-    let mut cur = vec![NEG; 3 * w + 2];
-    let mut h0 = vec![NEG; w];
+    // 16 spare cells: the AVX2 row reads up to 7 cells past the band
+    let mut prev = vec![NEG; 3 * w + 2 + 16];
+    let mut cur = vec![NEG; 3 * w + 2 + 16];
+    let mut h0 = vec![NEG; w + 8];
     let mut pkb = k0.saturating_sub(half).max(1);
     prev[o + k0 - pkb] = 0;
     let mut kb = pkb;
@@ -329,43 +578,15 @@ fn extend(s: &[u8], (lo, hi): (usize, usize), i0: usize, k0: usize, half: usize,
             *x = NEG;
         }
         let cm = if c < NB { c } else { u8::MAX }; // N matches nothing
-        let h = &mut h0[..wv];
-        // diagonal and insertion moves, independent across the band
-        let diag = &prev[po..po + wv];
-        let ins = if fwd { &prev[po - 1..po - 1 + wv] } else { &prev[po + 1..po + 1 + wv] };
-        for (((h, &d), &g), &b) in h.iter_mut().zip(diag).zip(ins).zip(part.iter().rev()) {
-            let sg = if b == cm { S_MATCH } else { -S_MISS };
-            *h = (d + sg).max(g - S_GAP);
-        }
-        // deletions run along the row: from higher offsets forwards, lower
-        // ones backwards. Flooring after the run changes nothing: a cell
-        // under the floor hands on less than the floor too.
-        let mut run = NEG;
-        if fwd {
-            for h in h.iter_mut().rev() {
-                run = (run - S_GAP).max(*h);
-                *h = run;
-            }
-        } else {
-            for h in h.iter_mut() {
-                run = (run - S_GAP).max(*h);
-                *h = run;
-            }
-        }
-        for (cv, &hv) in cur[o..o + wv].iter_mut().zip(h.iter()) {
-            *cv = if hv < floor { NEG } else { hv };
-        }
-        let row = &cur[o..o + wv];
-        let rmax = row.iter().copied().max().unwrap_or(NEG);
-        // ties: the offset met first in the old serial order (highest
-        // forwards, lowest backwards)
-        let rx = if rmax <= NEG {
-            0
-        } else if fwd {
-            row.iter().rposition(|&v| v == rmax).unwrap_or(0)
-        } else {
-            row.iter().position(|&v| v == rmax).unwrap_or(0)
-        };
+        let rw = Row { prev: &prev, po, wv, cm, fwd, floor };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SIMD only from extend_avx2 (the CPU has AVX2); prev has
+        // 16 spare cells and h0 8; the partners s[i − kb − x] (x < wv) are
+        // at lo or later
+        let (rmax, rx) = if SIMD { unsafe { row_avx2(&rw, s, i - kb, &mut h0) } } else { row_scalar(&rw, part, &mut h0) };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (rmax, rx) = row_scalar(&rw, part, &mut h0);
+        cur[o..o + wv].copy_from_slice(&h0[..wv]);
         rows += 1;
         if rmax <= NEG / 2 {
             break;
@@ -974,6 +1195,98 @@ pub fn timing_summary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Extension timings, scalar and AVX2 (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn bench_extend() {
+        let mut x = 0x5eed_0009u64;
+        let mut rng = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for d in [40usize, 120, 171, 400] {
+            let unit: Vec<u8> = (0..d).map(|_| (rng() % 4) as u8).collect();
+            let mut s = Vec::new();
+            while s.len() < 200_000 {
+                for &c in &unit {
+                    match rng() % 100 {
+                        0..=9 => s.push((rng() % 4) as u8),
+                        10..=11 => {}
+                        12..=13 => s.extend([c, (rng() % 4) as u8]),
+                        _ => s.push(c),
+                    }
+                }
+            }
+            let half = (d / 10).clamp(3, 24);
+            let i0 = s.len() / 2;
+            let mut t = [0f64; 2];
+            let mut cells = [0usize; 2];
+            for round in 0..2 {
+                for (k, simd) in [false, true].into_iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    let mut n = 0;
+                    for rep in 0..40 {
+                        let e = if simd { extend(&s, (0, s.len()), i0 + rep, d, half, rep % 2 == 0) } else { extend_with::<false>(&s, (0, s.len()), i0 + rep, d, half, rep % 2 == 0) };
+                        n += e.row_k.len() + e.score as usize;
+                    }
+                    std::hint::black_box(n);
+                    if round == 1 {
+                        t[k] = t0.elapsed().as_secs_f64();
+                        cells[k] = n;
+                    }
+                }
+            }
+            assert_eq!(cells[0], cells[1]);
+            eprintln!("d {d:3} (w {}): scalar {:.3}s, avx2 {:.3}s", 2 * half + 1, t[0], t[1]);
+        }
+    }
+
+    /// The AVX2 row gives the scalar row's cells, maximum and offset, on
+    /// random rows with NEG cells, Ns, floors and both directions.
+    #[test]
+    fn row_avx2_matches_scalar() {
+        if !row_simd_ok() {
+            eprintln!("no AVX2 here: nothing to compare");
+            return;
+        }
+        let mut x = 0x5eed_0008u64;
+        let mut rng = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut ties = 0;
+        for trial in 0..20000 {
+            let half = 3 + (rng() % 22) as usize;
+            let w = 2 * half + 1;
+            let o = w + 1;
+            let prev: Vec<i32> = (0..3 * w + 2 + 16)
+                .map(|_| if rng() % 4 == 0 { NEG } else { (rng() % 40) as i32 - 5 + if rng() % 3 == 0 { 1000 } else { 0 } })
+                .collect();
+            let po = o - half + (rng() % (2 * half as u64 + 1)) as usize;
+            let wv = 1 + (rng() % w as u64) as usize;
+            let top = wv - 1 + (rng() % 20) as usize;
+            let seq: Vec<u8> = (0..top + 1).map(|_| if rng() % 10 == 0 { 4 } else { (rng() % 4) as u8 }).collect();
+            let cm = if rng() % 10 == 0 { 255 } else { (rng() % 4) as u8 };
+            let floor = (rng() % 60) as i32 - 20 + if rng() % 3 == 0 { 1000 } else { 0 };
+            let fwd = rng() % 2 == 0;
+            let r = Row { prev: &prev, po, wv, cm, fwd, floor };
+            let part = &seq[top + 1 - wv..=top];
+            let mut a = vec![NEG; w + 8];
+            let mut b = vec![NEG; w + 8];
+            let want = row_scalar(&r, part, &mut a);
+            // SAFETY: AVX2 checked above; sizes as extend makes them
+            let got = unsafe { row_avx2(&r, &seq, top, &mut b) };
+            assert_eq!(got, want, "trial {trial}");
+            assert_eq!(a[..wv], b[..wv], "trial {trial}");
+            ties += (a[..wv].iter().filter(|&&v| v == want.0).count() > 1) as usize;
+        }
+        assert!(ties > 100, "{ties} rows with tied maxima");
+    }
     use crate::seq::encode;
 
     fn rng(x: &mut u64) -> u64 {

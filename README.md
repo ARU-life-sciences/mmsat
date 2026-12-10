@@ -42,14 +42,15 @@ Most of the difference on long arrays is at high divergence: at 25% and 30% mmsa
 
 ## Speed and memory
 
-Each comparison ran in one LSF job on one node, 2 threads (FasTAN's time includes converting the FASTA with FAtoGDB; Kew-1 is the median of three runs):
+Each comparison ran in one LSF job on one node (AMD EPYC 7713, twice as many slots as threads), with mmsat and FasTAN alternating; times are medians (three runs on Kew-1, two on CHM13 at 2 threads, one at 16), FasTAN's including converting the FASTA with FAtoGDB (1.5 s on Kew-1, about 25 s on CHM13):
 
-| Genome | mmsat 0.2 | FasTAN 0.8 | TRF 4.09 |
-|---|---|---|---|
-| *Arabidopsis thaliana* Kew-1 (133 Mb) | 40 s, 249 MB | 48 s, 42 MB | not finished in 12 h; 735–835 CPU s in 1 Mb windows |
-| Human CHM13 (3.1 Gb) | 1,182 s, 1.03 GB | 1,218 s, 0.53 GB | not finished in 12 h |
+| Genome | Threads | mmsat 0.2 | FasTAN 0.8 | TRF 4.09 |
+|---|---|---|---|---|
+| *Arabidopsis thaliana* Kew-1 (133 Mb) | 2 | 23 s, 228 MB | 41 s, 40 MB | not finished in 12 h; 735–835 CPU s in 1 Mb windows |
+| Human CHM13 (3.1 Gb) | 2 | 568 s, 1.17 GB | 881 s, 0.53 GB | not finished in 12 h; 53,015 CPU s in 1 Mb windows |
+| Human CHM13 (3.1 Gb) | 16 | 104 s, 2.33 GB | 179 s, 2.61 GB | |
 
-mmsat's CHM13 memory is the current build's, measured in a separate job with the same time and byte-identical output: reading sequences in pieces and in 100 Mb batches cut it from 1.8 GB. On Kew-1, 1, 2, 4 and 8 threads take 82, 47, 24 and 14 s and peak at 187, 249, 322 and 422 MB, with identical output.
+TRF stalls on arrays longer than its `-l` limit (`docs/notes/comparator_bugs.md`); in windows it took about 47 times mmsat's CPU time on CHM13. mmsat reads sequences in pieces and works on 100 Mb batches, so its memory grows with threads rather than genome size. On Kew-1, 1, 4 and 8 threads take 46, 14 and 8 s and peak at 214, 354 and 429 MB, with identical output.
 
 ## Library
 

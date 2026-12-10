@@ -358,9 +358,15 @@ pub(crate) struct RoughJob {
 }
 
 impl RoughJob {
-    /// Expected decomposition work, for scheduling the largest first.
+    /// Expected decomposition work: the order jobs' arrays are taken in
+    /// (scheduling goes by [`RoughJob::run_cost`]).
     pub fn cost(&self) -> u64 {
         (self.end - self.start) as u64 * self.est.fund.max(1) as u64
+    }
+
+    /// Expected run time, for scheduling: length times the top period.
+    pub fn run_cost(&self) -> u64 {
+        (self.end - self.start) as u64 * self.est.top.max(1) as u64
     }
 }
 

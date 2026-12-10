@@ -2,7 +2,42 @@
 
 use crate::engine::Report;
 use crate::seq::decode;
+use rayon::prelude::*;
 use std::io::{self, Write};
+
+/// Rows of `items` formatted on all threads, `piece` items to a task and
+/// `window` items at a time (bounding the memory held), written in order:
+/// the same bytes as formatting them one by one. `row` gets the item's
+/// index.
+fn rows<W: Write, T: Sync>(
+    w: &mut W,
+    items: &[T],
+    window: usize,
+    piece: usize,
+    row: impl Fn(&mut Vec<u8>, usize, &T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    for (wi, win) in items.chunks(window).enumerate() {
+        let bufs: Vec<io::Result<Vec<u8>>> = win
+            .par_chunks(piece)
+            .enumerate()
+            .map(|(pi, ch)| {
+                let mut b = Vec::with_capacity(ch.len() * 128);
+                for (j, x) in ch.iter().enumerate() {
+                    row(&mut b, wi * window + pi * piece + j, x)?;
+                }
+                Ok(b)
+            })
+            .collect();
+        for b in bufs {
+            w.write_all(&b?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Window and piece sizes of [`rows`] for one row per item.
+const WINDOW: usize = 1 << 16;
+const PIECE: usize = 1 << 11;
 
 /// Header line of [`write_arrays`].
 pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand\tperiod\tcons_len\tcopies\tidentity\tidentity_median\thor_mult\thor_unit_bp\thor_fraction\thor_identity\tgc\tconsensus\tdetector";
@@ -13,7 +48,7 @@ pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand
 pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{ARRAYS_HEADER}")?;
-    for (i, a) in r.arrays.iter().enumerate() {
+    rows(w, &r.arrays, WINDOW, PIECE, |w, i, a| {
         let (hm, hu, hf, hi) = match &a.hor {
             Some(h) => (h.mult, h.unit_bp, h.fraction, h.copy_identity()),
             None => (0, 0, 0.0, 0.0),
@@ -40,9 +75,8 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             a.gc,
             decode(&a.consensus_family),
             a.detector.as_str(),
-        )?;
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Header line of [`write_families`].
@@ -53,7 +87,7 @@ pub const FAMILIES_HEADER: &str =
 pub fn write_families<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{FAMILIES_HEADER}")?;
-    for (i, f) in r.families.iter().enumerate() {
+    rows(w, &r.families, WINDOW, PIECE, |w, i, f| {
         let largest = f.members.iter().max_by_key(|&&m| r.arrays[m].len()).map(|&m| &r.arrays[m]);
         let (lbp, lseq) = largest.map(|a| (a.len(), seqs[a.seq].name.as_str())).unwrap_or((0, "-"));
         let (mut w_, mut s) = (0f64, 0f64);
@@ -76,9 +110,8 @@ pub fn write_families<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             if w_ > 0.0 { s / w_ } else { 0.0 },
             hor,
             decode(&f.consensus),
-        )?;
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Header line of [`write_monomers`].
@@ -89,13 +122,14 @@ pub const MONOMERS_HEADER: &str = "#seq\tstart\tend\tarray\tidentity";
 pub fn write_monomers<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{MONOMERS_HEADER}")?;
-    for (i, a) in r.arrays.iter().enumerate() {
+    // many rows per array: smaller windows
+    rows(w, &r.arrays, 1 << 11, 1 << 6, |w, i, a| {
         let m = a.consensus.len();
         for c in &a.copies {
             writeln!(w, "{}\t{}\t{}\tA{}\t{:.4}", seqs[a.seq].name, c.start, c.end, i + 1, c.identity(m))?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Header line of [`write_bed`] (BED6, then period, copies, identity to the
@@ -108,7 +142,7 @@ pub const BED_HEADER: &str = "#seq\tstart\tend\tname\tscore\tstrand\tperiod\tcop
 pub fn write_bed<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{BED_HEADER}")?;
-    for a in &r.arrays {
+    rows(w, &r.arrays, WINDOW, PIECE, |w, _, a| {
         writeln!(
             w,
             "{}\t{}\t{}\tF{}\t{}\t{}\t{}\t{}\t{:.4}\t{}",
@@ -122,7 +156,6 @@ pub fn write_bed<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             a.n_copies(),
             a.identity(),
             a.consensus.len(),
-        )?;
-    }
-    Ok(())
+        )
+    })
 }

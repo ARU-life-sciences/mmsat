@@ -34,6 +34,9 @@ struct FindArgs {
     /// Sequence held in memory at once (Mb); a longer sequence is taken whole
     #[arg(long, default_value_t = 100)]
     batch_mb: usize,
+    /// Batches worked on at once (2 keeps more threads busy; uses more memory)
+    #[arg(long, default_value_t = 1, hide = true)]
+    in_flight: usize,
     /// Also write PREFIX.monomers.tsv (one row per copy)
     #[arg(long)]
     monomers: bool,
@@ -91,24 +94,50 @@ impl Batches {
         self.total += s.len();
         self.seqs.push(s);
         if self.bp >= self.limit {
-            self.e.push(&self.seqs);
-            self.seqs.clear();
+            self.e.push_owned(std::mem::take(&mut self.seqs));
             self.bp = 0;
         }
         Ok(())
     }
 }
 
+/// With MMSAT_TIMING: every 2 s, the cores the process used since the
+/// last line (from /proc/self/stat), to see where threads sit idle.
+fn util_sampler() {
+    fn ticks() -> Option<u64> {
+        let st = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let f: Vec<&str> = st.rsplit_once(')')?.1.split_whitespace().collect();
+        Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+    }
+    let Some(mut last) = ticks() else { return };
+    std::thread::spawn(move || {
+        let t0 = mmsat::engine::since_start();
+        let mut prev = t0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let Some(now) = ticks() else { return };
+            let t = mmsat::engine::since_start();
+            // clock ticks are 1/100 s on Linux
+            eprintln!("util\t{t:.0}s\t{:.1} cores", (now - last) as f64 / 100.0 / (t - prev));
+            (last, prev) = (now, t);
+        }
+    });
+}
+
 fn find(a: &FindArgs) -> Result<()> {
     let t0 = Instant::now();
     let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
+    if std::env::var_os("MMSAT_TIMING").is_some() {
+        util_sampler();
+    }
     let p = Params {
         min_len: a.min_len,
         min_copies: a.min_copies,
         max_period: a.max_period,
         min_identity: a.min_identity,
         keep_copies: a.monomers,
+        batches_in_flight: a.in_flight.max(1),
         ..Params::default()
     };
     let mut rd = mmft::open_with_threads(&a.fasta, nt.clamp(1, 8))
@@ -152,9 +181,8 @@ fn find(a: &FindArgs) -> Result<()> {
     drop(rd);
     let total = b.total;
     if !b.seqs.is_empty() {
-        b.e.push(&b.seqs);
+        b.e.push_owned(std::mem::take(&mut b.seqs));
     }
-    drop(b.seqs);
     let r = b.e.finish();
     let t = &r.timings;
     let mut bed = create(&a.out, ".tandem.bed")?;

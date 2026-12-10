@@ -289,13 +289,53 @@ pub(crate) fn self_score(s: &[u8], a: usize, b: usize, p: usize, band: bool) -> 
 #[inline(always)]
 fn hit(s: &[u8], i: usize, d: usize) -> i32 {
     let c = s[i];
-    if c < NB && c == s[i - d] { SELF_MATCH } else { -SELF_MISS }
+    std::hint::select_unpredictable((c < NB) & (c == s[i - d]), SELF_MATCH, -SELF_MISS)
 }
 
 /// First diagonal offset compared: p − 1 with a band, else p.
 #[inline(always)]
 fn first(p: usize, band: bool) -> usize {
     if band && p >= BAND_FROM / 2 { p + 1 } else { p }
+}
+
+/// The bases `s[i]` for i in `from..to` with their partners at p − 1, p
+/// and p + 1 back, a base that is not ACGT as 255 (it matches nothing).
+/// `from` is at least p + 1.
+#[inline(always)]
+fn band_bases(s: &[u8], from: usize, to: usize, p: usize) -> impl DoubleEndedIterator<Item = [u8; 4]> + ExactSizeIterator {
+    let x = &s[from..to];
+    let (d0, d1, d2) = (&s[from - (p - 1)..to - (p - 1)], &s[from - p..to - p], &s[from - p - 1..to - p - 1]);
+    x.iter().zip(d0).zip(d1).zip(d2).map(|(((&c, &e0), &e1), &e2)| [if c < NB { c } else { 255 }, e0, e1, e2])
+}
+
+/// max(a, b) as a conditional move. The self-alignment scans hover around
+/// zero outside repeats, so a branch here mispredicts about half the time;
+/// left alone, LLVM turns these maxima into branches (they are on the
+/// loop's dependency chain).
+#[inline(always)]
+fn cmax(a: i32, b: i32) -> i32 {
+    std::hint::select_unpredictable(a >= b, a, b)
+}
+
+/// max(x, 0) without a branch: x less its negative part (x >> 31 is all
+/// ones when x < 0); written so that LLVM does not see a maximum.
+#[inline(always)]
+fn pos(x: i32) -> i32 {
+    x - (x & (x >> 31))
+}
+
+/// One step of the banded self-alignment: diagonals p − 1, p and p + 1
+/// in `st`, a move between neighbours costing a mismatch; returns the
+/// best of the three.
+#[inline(always)]
+fn band_step(st: &mut [i32; 3], [c, e0, e1, e2]: [u8; 4]) -> i32 {
+    let sc = |e: u8| std::hint::select_unpredictable(c == e, SELF_MATCH, -SELF_MISS);
+    let [s0, s1, s2] = *st;
+    let n0 = pos(cmax(s0, s1 - SELF_MISS)) + sc(e0);
+    let n1 = pos(cmax(s1, cmax(s0, s2) - SELF_MISS)) + sc(e1);
+    let n2 = pos(cmax(s2, s1 - SELF_MISS)) + sc(e2);
+    *st = [n0, n1, n2];
+    cmax(cmax(n0, n1), n2)
 }
 
 /// The best self-alignment score in `s[a..b)` and where it ends; scores
@@ -307,28 +347,23 @@ fn self_fwd(s: &[u8], a: usize, b: usize, p: usize, band: bool) -> (i32, usize) 
         return (0, a);
     }
     if band && p >= BAND_FROM / 2 {
-        let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32); // diagonals p−1, p, p+1
-        for i in from..b {
-            let n0 = s0.max(s1 - SELF_MISS).max(0) + hit(s, i, p - 1);
-            let n1 = s1.max(s0.max(s2) - SELF_MISS).max(0) + hit(s, i, p);
-            let n2 = s2.max(s1 - SELF_MISS).max(0) + hit(s, i, p + 1);
-            s0 = n0;
-            s1 = n1;
-            s2 = n2;
-            let m = n0.max(n1).max(n2);
-            if m > best {
-                best = m;
-                end = i + 1;
-            }
+        let (mut st, mut k_best) = ([0i32; 3], usize::MAX);
+        for (k, x) in band_bases(s, from, b, p).enumerate() {
+            let m = band_step(&mut st, x);
+            let better = m > best;
+            best = std::hint::select_unpredictable(better, m, best);
+            k_best = std::hint::select_unpredictable(better, k, k_best);
+        }
+        if k_best != usize::MAX {
+            end = from + k_best + 1;
         }
     } else {
         let mut r = 0i32;
-        for i in from..b {
-            r = r.max(0) + hit(s, i, p);
-            if r > best {
-                best = r;
-                end = i + 1;
-            }
+        for (i, (&c, &e)) in (from..b).zip(s[from..b].iter().zip(&s[from - p..b - p])) {
+            r = pos(r) + std::hint::select_unpredictable((c < NB) & (c == e), SELF_MATCH, -SELF_MISS);
+            let better = r > best;
+            best = std::hint::select_unpredictable(better, r, best);
+            end = std::hint::select_unpredictable(better, i + 1, end);
         }
     }
     (best, end)
@@ -340,28 +375,26 @@ fn self_start(s: &[u8], a: usize, end: usize, p: usize, band: bool) -> usize {
     let from = a + first(p, band);
     let (mut best, mut start) = (0i32, end);
     if band && p >= BAND_FROM / 2 {
-        let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
-        for i in (from..end).rev() {
-            let n0 = s0.max(s1 - SELF_MISS).max(0) + hit(s, i, p - 1);
-            let n1 = s1.max(s0.max(s2) - SELF_MISS).max(0) + hit(s, i, p);
-            let n2 = s2.max(s1 - SELF_MISS).max(0) + hit(s, i, p + 1);
-            s0 = n0;
-            s1 = n1;
-            s2 = n2;
-            let m = n0.max(n1).max(n2);
-            if m > best {
-                best = m;
-                start = i;
-            }
+        if end <= from {
+            return start;
+        }
+        let (mut st, mut k_best) = ([0i32; 3], None);
+        for (k, x) in band_bases(s, from, end, p).enumerate().rev() {
+            let m = band_step(&mut st, x);
+            let better = m > best;
+            best = std::hint::select_unpredictable(better, m, best);
+            k_best = std::hint::select_unpredictable(better, Some(k), k_best);
+        }
+        if let Some(k) = k_best {
+            start = from + k;
         }
     } else {
         let mut r = 0i32;
         for i in (from..end).rev() {
-            r = r.max(0) + hit(s, i, p);
-            if r > best {
-                best = r;
-                start = i;
-            }
+            r = pos(r) + hit(s, i, p);
+            let better = r > best;
+            best = std::hint::select_unpredictable(better, r, best);
+            start = std::hint::select_unpredictable(better, i, start);
         }
     }
     start
@@ -382,6 +415,70 @@ fn estimate_adj(self_sc: i32, p: usize) -> i32 {
 /// Lowest estimated score (`estimate`) for a candidate to be aligned
 /// (the reporting threshold is 50; the slack covers estimation noise).
 pub const MIN_ESTIMATE: i32 = 35;
+
+/// Whether `s[a..b)` holds a banded self-alignment (`self_score`) at
+/// period p with an [`estimate`] of at least [`MIN_ESTIMATE`] spanning at
+/// least 0.9 periods. [`band_bound`] first rules out most stretches that
+/// cannot pass. A segment scoring sc spans at least sc / 2 bases (no base
+/// scores more than 2), so the scan stops as soon as its best score
+/// settles both; only weaker stretches are scanned to the end and their
+/// best segment's start found.
+fn worth_aligning(s: &[u8], a: usize, b: usize, p: usize) -> bool {
+    let need_est = MIN_ESTIMATE - estimate(0, p);
+    let need_len = SELF_MATCH * (9 * p).div_ceil(10) as i32;
+    let enough = need_est.max(need_len);
+    let from = a + first(p, true);
+    if p < BAND_FROM / 2 || b <= from {
+        let (sc, r1) = self_fwd(s, a, b, p, true);
+        return estimate(sc, p) >= MIN_ESTIMATE && 10 * (r1 - self_start(s, a, r1, p, true)) >= 9 * p;
+    }
+    if !band_bound(s, from, b, p, need_est.max(1), (9 * p).div_ceil(10)) {
+        return false;
+    }
+    let (mut st, mut best, mut k_best) = ([0i32; 3], 0i32, usize::MAX);
+    for (k, x) in band_bases(s, from, b, p).enumerate() {
+        let m = band_step(&mut st, x);
+        let better = m > best;
+        best = std::hint::select_unpredictable(better, m, best);
+        k_best = std::hint::select_unpredictable(better, k, k_best);
+        if best >= enough {
+            return true;
+        }
+    }
+    if estimate(best, p) < MIN_ESTIMATE {
+        return false;
+    }
+    let r1 = if k_best == usize::MAX { a } else { from + k_best + 1 };
+    10 * (r1 - self_start(s, a, r1, p, true)) >= 9 * p
+}
+
+/// Whether the banded self-alignment of `s[from..b)` at period p can have
+/// a segment scoring at least `need` (> 0) over at least `span` bases: a
+/// cheap bound, false only when it cannot.
+///
+/// No base adds more than u = +2 when it matches its partner on any of the
+/// three diagonals, else −3, so the band's best score ending at each base
+/// is at most R = max(R before, 0) + u. Where R ≤ 0 every path ending there
+/// scores ≤ 0, so a best segment (the latest-starting one, as
+/// `self_start` finds) lies within one run of positive R, whose maximum
+/// bounds its score and whose length its span.
+fn band_bound(s: &[u8], from: usize, b: usize, p: usize, need: i32, span: usize) -> bool {
+    let (mut r, mut run_start, mut run_max) = (0i32, 0usize, 0i32);
+    for (k, [c, e0, e1, e2]) in band_bases(s, from, b, p).enumerate() {
+        let u = std::hint::select_unpredictable((c == e0) | (c == e1) | (c == e2), SELF_MATCH, -SELF_MISS);
+        let restart = r <= 0;
+        run_start = std::hint::select_unpredictable(restart, k, run_start);
+        run_max = std::hint::select_unpredictable(restart, 0, run_max);
+        r = pos(r) + u;
+        run_max = cmax(run_max, r);
+        // one flag, so the three tests are not three branches
+        let ok = u8::from(r > 0) & u8::from(run_max >= need) & u8::from(k + 1 - run_start >= span);
+        if ok != 0 {
+            return true;
+        }
+    }
+    false
+}
 
 /// Candidates worth aligning. A candidate needs an estimated score of
 /// [`MIN_ESTIMATE`] over at least 0.9 periods beyond its first copy, and is
@@ -420,20 +517,16 @@ fn prune(s: &[u8], cands: Vec<Cand>) -> Vec<Cand> {
             let p = c.period as usize;
             let b = c.end.min(s.len());
             let c = Cand { end: b, ..c };
-            let (sc, r1) = self_fwd(s, c.start, b, p, true);
-            if estimate(sc, p) < MIN_ESTIMATE {
-                return None;
-            }
-            let r0 = self_start(s, c.start, r1, p, true);
-            if 10 * (r1 - r0) < 9 * p {
+            if !worth_aligning(s, c.start, b, p) {
                 return None;
             }
             // periods compared on their own diagonal (a band would let p ± 1
-            // borrow p's matches)
-            let exact = self_fwd(s, c.start, b, p, false).0;
-            let adj = estimate_adj(exact, p);
+            // borrow p's matches); p's own score only when another period
+            // covers the candidate
+            let mut exact = None;
+            let mut exact = || *exact.get_or_insert_with(|| self_fwd(s, c.start, b, p, false).0);
             for q in 1..p {
-                if p.is_multiple_of(q) && covers(q, &c) && estimate_adj(self_fwd(s, c.start, b, q, false).0, q) >= adj {
+                if p.is_multiple_of(q) && covers(q, &c) && estimate_adj(self_fwd(s, c.start, b, q, false).0, q) >= estimate_adj(exact(), p) {
                     return None;
                 }
             }
@@ -442,7 +535,8 @@ fn prune(s: &[u8], cands: Vec<Cand>) -> Vec<Cand> {
                     continue;
                 }
                 let qs = self_fwd(s, c.start, b, q, false).0;
-                if qs > exact || (qs == exact && q < p) {
+                let e = exact();
+                if qs > e || (qs == e && q < p) {
                     return None;
                 }
             }
@@ -483,24 +577,71 @@ pub(crate) struct LocalAln {
 
 /// Local wraparound alignment (TRF's scoring by default): any start and end
 /// in the text, any phase of the consensus. O(|text|·|cons|) time and
-/// traceback bytes. `None` when nothing scores above zero.
+/// traceback bytes. `None` when nothing scores above zero. Ties prefer the
+/// diagonal, then the insertion, then the deletion; the best cell is the
+/// first row's first one reaching the best score.
 pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<LocalAln> {
+    wrap_local_by(text, cons, p, simd_ok(p))
+}
+
+/// Whether the AVX2 kernel can run: the CPU has AVX2, and the indel
+/// penalty is positive (the deletions wrapping into a row's first positions
+/// then stay below the row's maximum).
+fn simd_ok(p: &ShortParams) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        p.indel > 0 && std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// [`wrap_local`] on the AVX2 kernel (`simd`) or the serial one.
+fn wrap_local_by(text: &[u8], cons: &[u8], p: &ShortParams, simd: bool) -> Option<LocalAln> {
     let m = cons.len();
     let n = text.len();
     if m == 0 || n == 0 {
         return None;
     }
-    let (ms, mm, gap) = (p.match_score, p.mismatch, p.indel);
-    // profile: score of base b against cons[j]
-    let mut prof = vec![0i32; 5 * m];
+    // 8 spare bytes: the AVX2 kernel stores pointers 8 at a time
+    let mut tb = vec![P_NONE; n * m + 8];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: simd is only set when the CPU has AVX2 (simd_ok)
+    let (best, bi, bj) = if simd { unsafe { fill_avx2_any(text, cons, p, &mut tb) } } else { fill_serial(text, cons, p, &mut tb) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (best, bi, bj) = {
+        let _ = simd;
+        fill_serial(text, cons, p, &mut tb)
+    };
+    if best <= 0 {
+        return None;
+    }
+    Some(traceback(&tb, m, best, bi, bj))
+}
+
+/// Score profile: the score of base b against `cons[j]` at b·`stride` + j
+/// (positions from |cons| to `stride` score a mismatch).
+fn profile(cons: &[u8], p: &ShortParams, stride: usize) -> Vec<i32> {
+    let mut prof = vec![-p.mismatch; 5 * stride];
     for b in 0..5u8 {
         for (j, &c) in cons.iter().enumerate() {
-            prof[b as usize * m + j] = if b < NB && b == c { ms } else { -mm };
+            prof[b as usize * stride + j] = if b < NB && b == c { p.match_score } else { -p.mismatch };
         }
     }
+    prof
+}
+
+/// Fills the traceback pointers `tb` (row i at i·|cons|) one cell at a
+/// time; returns the best score and its cell.
+fn fill_serial(text: &[u8], cons: &[u8], p: &ShortParams, tb: &mut [u8]) -> (i32, usize, usize) {
+    let m = cons.len();
+    let gap = p.indel;
+    let prof = profile(cons, p, m);
     let mut prev = vec![0i32; m];
     let mut cur = vec![0i32; m];
-    let mut tb = vec![P_NONE; n * m];
     let (mut best, mut bi, mut bj) = (0i32, 0usize, 0usize);
     // one cell: the diagonal from `hp` (nothing when it is not positive),
     // an insertion from `up`, a deletion from `left`; local (floor 0)
@@ -534,22 +675,7 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
             *r = ptr;
             left = h;
         }
-        // deletions wrapping from the last consensus position to the first
-        let mut j = 0;
-        let mut from = cur[m - 1];
-        loop {
-            let del = from - gap;
-            if del <= cur[j] || del <= 0 {
-                break;
-            }
-            cur[j] = del;
-            row[j] = P_DEL;
-            from = del;
-            j += 1;
-            if j == m {
-                break;
-            }
-        }
+        wrap_deletions(&mut cur, row, gap);
         let rmax = *cur.iter().max().expect("m > 0");
         if rmax > best {
             best = rmax;
@@ -558,11 +684,328 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
         }
         std::mem::swap(&mut prev, &mut cur);
     }
-    if best <= 0 {
-        return None;
+    (best, bi, bj)
+}
+
+/// Deletions wrapping from a row's last consensus position to its first
+/// ones (`cur` and `row` hold positions 0..m).
+#[inline(always)]
+fn wrap_deletions(cur: &mut [i32], row: &mut [u8], gap: i32) {
+    let m = cur.len();
+    let mut j = 0;
+    let mut from = cur[m - 1];
+    loop {
+        let del = from - gap;
+        if del <= cur[j] || del <= 0 {
+            break;
+        }
+        cur[j] = del;
+        row[j] = P_DEL;
+        from = del;
+        j += 1;
+        if j == m {
+            break;
+        }
     }
-    // traceback
-    let mut steps = Vec::new();
+}
+
+// The AVX2 kernels avoid vpermd/vpermq on their dependency chains: on
+// AMD Zen 3 (EPYC 7713, the farm's nodes) they take 8.5 and 6.5 cycles,
+// vperm2i128 3.8, and the shuffles within 128-bit halves 1.
+
+/// Lanes of `v` moved up one (lane j gets lane j − 1), lane 0 getting lane 7
+/// of `before`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn shift_in(v: std::arch::x86_64::__m256i, before: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // [before's high half | v's low half], then each half of v shifted in
+    _mm256_alignr_epi8::<12>(v, _mm256_permute2x128_si256::<0x03>(v, before))
+}
+
+/// Running maximum along the 8 lanes of `g` (all ≥ 0), and the maximum of
+/// all 8 in every lane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn prefix_max(g: std::arch::x86_64::__m256i) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    // within each half (zeros shifted in), then the low half's top into the high half
+    let g = _mm256_max_epi32(g, _mm256_slli_si256::<4>(g));
+    let g = _mm256_max_epi32(g, _mm256_slli_si256::<8>(g));
+    let tops = _mm256_shuffle_epi32::<0xFF>(g);
+    let g = _mm256_max_epi32(g, _mm256_permute2x128_si256::<0x08>(tops, tops));
+    (g, _mm256_max_epi32(tops, _mm256_permute2x128_si256::<0x01>(tops, tops)))
+}
+
+/// Lane `l` (< 8) of `v` in every lane; `sel` is [`lane_sel`]`(l)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn bcast_lane(v: std::arch::x86_64::__m256i, l: usize, sel: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let x = _mm256_shuffle_epi8(v, sel);
+    if l < 4 { _mm256_permute2x128_si256::<0x00>(x, x) } else { _mm256_permute2x128_si256::<0x11>(x, x) }
+}
+
+/// The byte shuffle that copies lane `l % 4` of each half to all of it.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn lane_sel(l: usize) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let q = 4 * (l % 4) as i32;
+    _mm256_set1_epi32(q | (q + 1) << 8 | (q + 2) << 16 | (q + 3) << 24)
+}
+
+/// The AVX2 fill for a consensus of 8·(K − 1) + 1 to 8·K bases.
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_avx2_any(text: &[u8], cons: &[u8], p: &ShortParams, tb: &mut [u8]) -> (i32, usize, usize) {
+    // SAFETY: the caller's AVX2 guarantee carries over
+    unsafe {
+        match cons.len().div_ceil(8) {
+            1 => fill_avx2_reg::<1>(text, cons, p, tb),
+            2 => fill_avx2_reg::<2>(text, cons, p, tb),
+            3 => fill_avx2_reg::<3>(text, cons, p, tb),
+            4 => fill_avx2_reg::<4>(text, cons, p, tb),
+            _ => fill_avx2(text, cons, p, tb),
+        }
+    }
+}
+
+/// [`fill_avx2`] for a consensus of 8·(K − 1) + 1 to 8·K bases, a row in K
+/// registers: rows never pass through memory, and the deletions wrapping
+/// from position m − 1 are applied to every block in the same pass (where
+/// one does not reach a position, it reaches none after it, so this
+/// matches `fill_avx2` stopping at the first such block).
+///
+/// # Safety
+/// The CPU must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_avx2_reg<const K: usize>(text: &[u8], cons: &[u8], p: &ShortParams, tb: &mut [u8]) -> (i32, usize, usize) {
+    use std::arch::x86_64::*;
+    let m = cons.len();
+    assert!(K > 0 && m.div_ceil(8) == K);
+    let mp = 8 * K;
+    let gap = p.indel;
+    assert!(gap > 0 && tb.len() >= text.len() * m + 8);
+    let prof = profile(cons, p, mp);
+    let zero = _mm256_setzero_si256();
+    let vgap = _mm256_set1_epi32(gap);
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut ramp = [zero; K];
+    let mut ramp1 = [zero; K];
+    for b in 0..K {
+        ramp[b] = _mm256_mullo_epi32(_mm256_add_epi32(lane, _mm256_set1_epi32(8 * b as i32)), vgap);
+        ramp1[b] = _mm256_add_epi32(ramp[b], vgap);
+    }
+    let (lpos, lsel) = ((m - 1) % 8, lane_sel((m - 1) % 8));
+    let (vstart, vins, vdel) = (_mm256_set1_epi32(P_START as i32), _mm256_set1_epi32(P_INS as i32), _mm256_set1_epi32(P_DEL as i32));
+    let pick = _mm256_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let pack = |v: __m256i| {
+        let bytes = _mm256_shuffle_epi8(v, pick);
+        _mm_unpacklo_epi32(_mm256_castsi256_si128(bytes), _mm256_extracti128_si256::<1>(bytes))
+    };
+    let tail = _mm256_cmpgt_epi32(_mm256_set1_epi32((m - 8 * (K - 1)) as i32), lane);
+    // the previous row (after its wrapping deletions), and its position m − 1
+    // in every lane
+    let mut up = [zero; K];
+    let mut prev_last = zero;
+    let (mut best, mut bi, mut bj) = (0i32, 0usize, 0usize);
+    for (i, &t) in text.iter().enumerate() {
+        // SAFETY: profile loads stay within its row (mp values); pointer
+        // stores write bytes i·m + 8b .. i·m + 8b + 8 for b < K, within
+        // tb's n·m + 8 bytes (8·K < m + 8)
+        unsafe {
+            let pr = prof.as_ptr().add(t.min(NB) as usize * mp);
+            let row = tb.as_mut_ptr().add(i * m);
+            let (mut carry, mut vmax) = (zero, zero);
+            let mut c = [zero; K];
+            let mut code = [zero; K];
+            for b in 0..K {
+                let u = up[b];
+                let hp = shift_in(u, if b == 0 { prev_last } else { up[b - 1] });
+                let d = _mm256_add_epi32(hp, _mm256_loadu_si256(pr.add(8 * b) as *const __m256i));
+                let ins = _mm256_sub_epi32(u, vgap);
+                let h = _mm256_max_epi32(_mm256_max_epi32(d, ins), zero);
+                // running maximum of h + gap·j: within the block, then the
+                // blocks before (the carry chain is one max a block)
+                let (g, top) = prefix_max(_mm256_add_epi32(h, ramp[b]));
+                let g = _mm256_max_epi32(g, carry);
+                carry = _mm256_max_epi32(carry, top);
+                c[b] = _mm256_sub_epi32(g, ramp[b]);
+                // pointers: start or diagonal, insertion, none, deletion
+                let mut k = _mm256_sub_epi32(vstart, _mm256_cmpgt_epi32(hp, zero));
+                k = _mm256_blendv_epi8(k, vins, _mm256_cmpgt_epi32(ins, d));
+                k = _mm256_andnot_si256(_mm256_cmpeq_epi32(h, zero), k);
+                code[b] = _mm256_blendv_epi8(k, vdel, _mm256_cmpgt_epi32(c[b], h));
+                vmax = _mm256_max_epi32(vmax, if b + 1 == K { _mm256_and_si256(c[b], tail) } else { c[b] });
+            }
+            let m1 = _mm256_max_epi32(vmax, _mm256_permute2x128_si256::<1>(vmax, vmax));
+            let m2 = _mm256_max_epi32(m1, _mm256_shuffle_epi32::<0b0100_1110>(m1));
+            let m3 = _mm256_max_epi32(m2, _mm256_shuffle_epi32::<0b1011_0001>(m2));
+            // the row's best and its first position, taken without a branch
+            // (whether a row improves on the best is hard to predict)
+            let rmax = _mm256_cvtsi256_si32(m3);
+            let mut bits = 0u64;
+            for (b, &cb) in c.iter().enumerate() {
+                bits |= (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(cb, m3))) as u32 as u64) << (8 * b);
+            }
+            let better = rmax > best;
+            best = if better { rmax } else { best };
+            bi = if better { i } else { bi };
+            bj = if better { bits.trailing_zeros() as usize } else { bj };
+            // deletions wrapping from position m − 1 (never reaching it)
+            let cm1 = bcast_lane(c[K - 1], lpos, lsel);
+            for b in 0..K {
+                let w = _mm256_sub_epi32(cm1, ramp1[b]);
+                let upd = _mm256_cmpgt_epi32(w, c[b]);
+                up[b] = _mm256_blendv_epi8(c[b], w, upd);
+                _mm_storel_epi64(row.add(8 * b) as *mut __m128i, pack(_mm256_blendv_epi8(code[b], vdel, upd)));
+            }
+            prev_last = cm1;
+        }
+    }
+    (best, bi, bj)
+}
+
+/// [`fill_serial`] eight consensus positions at a time. Per block of a
+/// row: the diagonal and insertion (floored at 0; values are never
+/// negative, so the diagonal is hp + sc whether or not it starts the
+/// alignment); then the deletions along the row as a running maximum (a
+/// chain from k reaches j with h_k − gap·(j − k), so the value at j is the
+/// maximum over k <= j of h_k + gap·k, less gap·j), carried from block to
+/// block; then the pointers, chosen as `fill_serial` chooses them. Then the
+/// deletions wrapping from the last position m − 1 into the first ones: as
+/// the row's values fall by at most gap a position, the serial chain is
+/// max(c_j, c_{m−1} − gap·(j + 1)) up to where that first fails to improve.
+/// They stay below the row maximum (gap > 0), so the best cell is found
+/// from the blocks alone. The diagonal's source, one position back, is
+/// shifted in registers (loads match the stores before them).
+///
+/// # Safety
+/// The CPU must have AVX2; `tb` holds |text|·|cons| + 8 bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_avx2(text: &[u8], cons: &[u8], p: &ShortParams, tb: &mut [u8]) -> (i32, usize, usize) {
+    use std::arch::x86_64::*;
+    let m = cons.len();
+    let nb = m.div_ceil(8);
+    let mp = 8 * nb;
+    let gap = p.indel;
+    assert!(gap > 0 && tb.len() >= text.len() * m + 8);
+    let prof = profile(cons, p, mp);
+    let ramp: Vec<i32> = (0..mp as i32).map(|j| gap * j).collect();
+    let ramp1: Vec<i32> = (1..=mp as i32).map(|j| gap * j).collect();
+    // positions m.. of a row are padding: computed, never read by a real
+    // position (values only move to higher positions within a row)
+    let mut prev = vec![0i32; mp];
+    let mut cur = vec![0i32; mp];
+    let (mut best, mut bi, mut bj) = (0i32, 0usize, 0usize);
+    let zero = _mm256_setzero_si256();
+    let vgap = _mm256_set1_epi32(gap);
+    let (lpos, lsel) = ((m - 1) % 8, lane_sel((m - 1) % 8));
+    let (vstart, vins, vdel) = (_mm256_set1_epi32(P_START as i32), _mm256_set1_epi32(P_INS as i32), _mm256_set1_epi32(P_DEL as i32));
+    let del8 = _mm_set1_epi8(P_DEL as i8);
+    // byte 0 of each 32-bit lane to the front of its 128-bit half
+    let pick = _mm256_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let valid = (m - 8 * (nb - 1)) as i32;
+    let tail = _mm256_cmpgt_epi32(_mm256_set1_epi32(valid), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    // the previous row's position m − 1, in every lane
+    let mut prev_last = zero;
+    for (i, &t) in text.iter().enumerate() {
+        // SAFETY: loads and stores stay within prev, cur, the profile row
+        // and the ramps (mp each); pointer stores write bytes i·m + j ..
+        // i·m + j + 8 for j < mp, within tb's n·m + 8 bytes (mp < m + 8)
+        unsafe {
+            let pack = |v: __m256i| {
+                let bytes = _mm256_shuffle_epi8(v, pick);
+                _mm_unpacklo_epi32(_mm256_castsi256_si128(bytes), _mm256_extracti128_si256::<1>(bytes))
+            };
+            let pr = prof.as_ptr().add(t.min(NB) as usize * mp);
+            let row = tb.as_mut_ptr().add(i * m);
+            let (pp, cp) = (prev.as_ptr(), cur.as_mut_ptr());
+            let mut carry = zero;
+            let mut vmax = zero;
+            let mut before = prev_last;
+            let mut c = zero;
+            for b in 0..nb {
+                let j = 8 * b;
+                let up = _mm256_loadu_si256(pp.add(j) as *const __m256i);
+                let hp = shift_in(up, before);
+                before = up;
+                let sc = _mm256_loadu_si256(pr.add(j) as *const __m256i);
+                let r = _mm256_loadu_si256(ramp.as_ptr().add(j) as *const __m256i);
+                let d = _mm256_add_epi32(hp, sc);
+                let ins = _mm256_sub_epi32(up, vgap);
+                let h = _mm256_max_epi32(_mm256_max_epi32(d, ins), zero);
+                // running maximum of h + gap·j: within the block, then the
+                // blocks before (the carry chain is one max a block)
+                let (g, top) = prefix_max(_mm256_add_epi32(h, r));
+                let g = _mm256_max_epi32(g, carry);
+                carry = _mm256_max_epi32(carry, top);
+                c = _mm256_sub_epi32(g, r);
+                _mm256_storeu_si256(cp.add(j) as *mut __m256i, c);
+                // pointers: start or diagonal, insertion, none, deletion
+                let mut code = _mm256_sub_epi32(vstart, _mm256_cmpgt_epi32(hp, zero));
+                code = _mm256_blendv_epi8(code, vins, _mm256_cmpgt_epi32(ins, d));
+                code = _mm256_andnot_si256(_mm256_cmpeq_epi32(h, zero), code);
+                code = _mm256_blendv_epi8(code, vdel, _mm256_cmpgt_epi32(c, h));
+                _mm_storel_epi64(row.add(j) as *mut __m128i, pack(code));
+                vmax = _mm256_max_epi32(vmax, if b + 1 == nb { _mm256_and_si256(c, tail) } else { c });
+            }
+            let cm1 = bcast_lane(c, lpos, lsel);
+            let m1 = _mm256_max_epi32(vmax, _mm256_permute2x128_si256::<1>(vmax, vmax));
+            let m2 = _mm256_max_epi32(m1, _mm256_shuffle_epi32::<0b0100_1110>(m1));
+            let m3 = _mm256_max_epi32(m2, _mm256_shuffle_epi32::<0b1011_0001>(m2));
+            let rmax = _mm256_cvtsi256_si32(m3);
+            if rmax > best {
+                best = rmax;
+                bi = i;
+                let want = _mm256_set1_epi32(rmax);
+                for b in 0..nb {
+                    let c = _mm256_loadu_si256(cp.add(8 * b) as *const __m256i);
+                    let hit = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(c, want)));
+                    if hit != 0 {
+                        bj = 8 * b + hit.trailing_zeros() as usize;
+                        break;
+                    }
+                }
+            }
+            // deletions wrapping from position m − 1 (never reaching it)
+            for b in 0..nb {
+                let j = 8 * b;
+                let cv = _mm256_loadu_si256(cp.add(j) as *const __m256i);
+                let w = _mm256_sub_epi32(cm1, _mm256_loadu_si256(ramp1.as_ptr().add(j) as *const __m256i));
+                let up = _mm256_cmpgt_epi32(w, cv);
+                let bits = _mm256_movemask_ps(_mm256_castsi256_ps(up));
+                if bits == 0 {
+                    break;
+                }
+                _mm256_storeu_si256(cp.add(j) as *mut __m256i, _mm256_blendv_epi8(cv, w, up));
+                let old = _mm_loadl_epi64(row.add(j) as *const __m128i);
+                _mm_storel_epi64(row.add(j) as *mut __m128i, _mm_blendv_epi8(old, del8, pack(up)));
+                if bits != 0xFF {
+                    break;
+                }
+            }
+            prev_last = cm1;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    (best, bi, bj)
+}
+
+/// The alignment ending at cell (`bi`, `bj`), read back from the pointers.
+fn traceback(tb: &[u8], m: usize, best: i32, bi: usize, bj: usize) -> LocalAln {
+    // a step a row, and a few deletions
+    let mut steps = Vec::with_capacity(bi + 9);
     let (mut i, mut j) = (bi, bj);
     loop {
         match tb[i * m + j] {
@@ -591,7 +1034,7 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
         Step::Diag(i, _) => i as usize,
         _ => unreachable!("alignments start on a diagonal"),
     };
-    Some(LocalAln { score: best, start, end: bi + 1, steps })
+    LocalAln { score: best, start, end: bi + 1, steps }
 }
 
 /// Consensus voted from an alignment: per consensus position the majority
@@ -1079,6 +1522,250 @@ mod tests {
                 assert_eq!(cs[0].start, a.start);
                 assert_eq!(cs[cs.len() - 1].end, a.end);
             }
+        }
+    }
+
+    /// The AVX2 kernel gives the serial kernel's alignments exactly (score,
+    /// range and every step, so the same tie-breaks), on random texts with
+    /// planted arrays, Ns, both score sets and periods 1 to 60.
+    #[test]
+    fn wrap_local_avx2_matches_serial() {
+        if !simd_ok(&ShortParams::default()) {
+            eprintln!("no AVX2 here: nothing to compare");
+            return;
+        }
+        let mut x = 0x5eed_0004u64;
+        let rng = |x: &mut u64| {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x
+        };
+        let (mut n_aln, mut n_del) = (0, 0);
+        for trial in 0..3000 {
+            let p = if trial % 2 == 0 {
+                ShortParams::default()
+            } else {
+                ShortParams { mismatch: POLISH_PENALTY, indel: POLISH_PENALTY, ..ShortParams::default() }
+            };
+            let m = 1 + (rng(&mut x) % 80) as usize;
+            let cons: Vec<u8> = (0..m).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut text: Vec<u8> = (0..rng(&mut x) % 30).map(|_| (rng(&mut x) % 5) as u8).collect();
+            let copies = rng(&mut x) % 8;
+            let rate = 1 + rng(&mut x) % 12;
+            for _ in 0..copies {
+                for &c in &cons {
+                    match rng(&mut x) % (6 * rate) {
+                        0 => {}
+                        1 => text.push((rng(&mut x) % 4) as u8),
+                        2 => text.extend([c, (rng(&mut x) % 4) as u8]),
+                        3 => text.push(4),
+                        _ => text.push(c),
+                    }
+                }
+            }
+            text.extend((0..rng(&mut x) % 30).map(|_| (rng(&mut x) % 5) as u8));
+            let want = wrap_local_by(&text, &cons, &p, false);
+            let got = wrap_local_by(&text, &cons, &p, true);
+            // the register kernels leave the same pointers as the general one
+            let n = text.len();
+            let (mut t1, mut t2) = (vec![P_NONE; n * m + 8], vec![P_NONE; n * m + 8]);
+            // SAFETY: simd_ok said the CPU has AVX2
+            let (r1, r2) = unsafe { (fill_avx2(&text, &cons, &p, &mut t1), fill_avx2_any(&text, &cons, &p, &mut t2)) };
+            assert_eq!(r1, r2, "trial {trial}: m {m}");
+            assert!(t1[..n * m] == t2[..n * m], "trial {trial}: m {m}");
+            match (&want, &got) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    assert_eq!((a.score, a.start, a.end), (b.score, b.start, b.end), "trial {trial}");
+                    assert_eq!(a.steps, b.steps, "trial {trial}");
+                    n_aln += 1;
+                    n_del += a.steps.iter().filter(|s| matches!(s, Step::Del(..))).count();
+                }
+                _ => panic!("trial {trial}: {:?} vs {:?}", want.map(|a| a.score), got.map(|a| a.score)),
+            }
+        }
+        assert!(n_aln > 2000 && n_del > 100, "{n_aln} alignments, {n_del} deletions");
+    }
+
+    /// Kernel timings by consensus length (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn bench_wrap_local() {
+        let mut x = 0x5eed_0005u64;
+        let rng = |x: &mut u64| {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x
+        };
+        let p = ShortParams::default();
+        type Fill = fn(&[u8], &[u8], &ShortParams, &mut [u8]) -> (i32, usize, usize);
+        // SAFETY (both): only run when simd_ok said the CPU has AVX2
+        let general: Fill = |t, c, p, tb| unsafe { fill_avx2(t, c, p, tb) };
+        let any: Fill = |t, c, p, tb| unsafe { fill_avx2_any(t, c, p, tb) };
+        let kernels: [(&str, Fill); 3] = [("serial", fill_serial), ("avx2", general), ("avx2 by width", any)];
+        for m in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 40, 64, 100, 200] {
+            let cons: Vec<u8> = (0..m).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut text = Vec::new();
+            while text.len() < 20_000 {
+                for &c in &cons {
+                    text.push(if rng(&mut x) % 10 == 0 { (rng(&mut x) % 4) as u8 } else { c });
+                }
+            }
+            let mut tb = vec![P_NONE; text.len() * m + 8];
+            let reps = (20_000_000 / (text.len() * m.div_ceil(8) * 8)).max(1);
+            let mut line = format!("m {m:3}:");
+            for (name, f) in kernels {
+                if name != "serial" && !simd_ok(&p) {
+                    continue;
+                }
+                let mut ns = f64::MAX;
+                for _ in 0..3 {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..reps {
+                        std::hint::black_box(f(&text, &cons, &p, &mut tb));
+                    }
+                    ns = ns.min(t0.elapsed().as_secs_f64() / (reps * text.len()) as f64 * 1e9);
+                }
+                line += &format!("  {name} {ns:.1} ns/row");
+            }
+            eprintln!("{line}");
+        }
+    }
+
+    /// The banded self-alignment as it was written before (indexing `s`),
+    /// to check `band_bases`/`band_step` against.
+    fn self_band_reference(s: &[u8], a: usize, b: usize, p: usize) -> (i32, usize, usize) {
+        let from = a + p + 1;
+        let (mut best, mut end) = (0i32, a);
+        let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
+        for i in from..b {
+            let n0 = s0.max(s1 - SELF_MISS).max(0) + hit(s, i, p - 1);
+            let n1 = s1.max(s0.max(s2) - SELF_MISS).max(0) + hit(s, i, p);
+            let n2 = s2.max(s1 - SELF_MISS).max(0) + hit(s, i, p + 1);
+            (s0, s1, s2) = (n0, n1, n2);
+            let m = n0.max(n1).max(n2);
+            if m > best {
+                best = m;
+                end = i + 1;
+            }
+        }
+        let (mut sb, mut start) = (0i32, end);
+        let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
+        for i in (from..end).rev() {
+            let n0 = s0.max(s1 - SELF_MISS).max(0) + hit(s, i, p - 1);
+            let n1 = s1.max(s0.max(s2) - SELF_MISS).max(0) + hit(s, i, p);
+            let n2 = s2.max(s1 - SELF_MISS).max(0) + hit(s, i, p + 1);
+            (s0, s1, s2) = (n0, n1, n2);
+            let m = n0.max(n1).max(n2);
+            if m > sb {
+                sb = m;
+                start = i;
+            }
+        }
+        (best, start, end)
+    }
+
+    #[test]
+    fn banded_self_alignment_matches_reference() {
+        let mut x = 0x5eed_0006u64;
+        let rng = |x: &mut u64| {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x
+        };
+        let mut hits = 0;
+        for trial in 0..4000 {
+            let p = BAND_FROM / 2 + (rng(&mut x) % 50) as usize;
+            let unit: Vec<u8> = (0..p).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut s: Vec<u8> = (0..rng(&mut x) % 40).map(|_| (rng(&mut x) % 5) as u8).collect();
+            let rate = 2 + rng(&mut x) % 10;
+            for _ in 0..rng(&mut x) % 6 {
+                for &c in &unit {
+                    match rng(&mut x) % (5 * rate) {
+                        0 => {}
+                        1 => s.push((rng(&mut x) % 4) as u8),
+                        2 => s.extend([c, (rng(&mut x) % 4) as u8]),
+                        3 => s.push(4),
+                        _ => s.push(c),
+                    }
+                }
+            }
+            s.extend((0..rng(&mut x) % 40).map(|_| (rng(&mut x) % 5) as u8));
+            let a = (rng(&mut x) % 8) as usize;
+            let b = s.len().saturating_sub((rng(&mut x) % 8) as usize).max(a);
+            let want = self_band_reference(&s, a, b, p);
+            let (sc, end) = self_fwd(&s, a, b, p, true);
+            let start = if sc > 0 { self_start(&s, a, end, p, true) } else { end };
+            assert_eq!((sc, start, end), want, "trial {trial} p {p}");
+            assert_eq!(self_score(&s, a, b, p, true), if sc > 0 { want } else { (0, a, a) }, "trial {trial}");
+            hits += (sc > 20) as usize;
+        }
+        assert!(hits > 1000, "{hits} with a score over 20");
+    }
+
+    /// The early-exit check gives the full scan's decision, on every period
+    /// (banded or not) and on stretches near the thresholds.
+    #[test]
+    fn worth_aligning_matches_full_scan() {
+        let mut x = 0x5eed_0007u64;
+        let rng = |x: &mut u64| {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            *x
+        };
+        let (mut yes, mut no) = (0, 0);
+        for trial in 0..20000 {
+            let p = 1 + (rng(&mut x) % 50) as usize;
+            let unit: Vec<u8> = (0..p).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut s: Vec<u8> = (0..rng(&mut x) % 30).map(|_| (rng(&mut x) % 5) as u8).collect();
+            let rate = 1 + rng(&mut x) % 6;
+            let len = (rng(&mut x) % (3 * p as u64 + 40)) as usize;
+            for &c in unit.iter().cycle().take(len) {
+                match rng(&mut x) % (4 * rate) {
+                    0 => {}
+                    1 => s.push((rng(&mut x) % 4) as u8),
+                    2 => s.extend([c, (rng(&mut x) % 4) as u8]),
+                    3 => s.push(4),
+                    _ => s.push(c),
+                }
+            }
+            s.extend((0..rng(&mut x) % 30).map(|_| (rng(&mut x) % 5) as u8));
+            let a = (rng(&mut x) % 5) as usize;
+            let b = s.len().saturating_sub((rng(&mut x) % 5) as usize).max(a);
+            let (sc, r1) = self_fwd(&s, a, b, p, true);
+            let want = estimate(sc, p) >= MIN_ESTIMATE && 10 * (r1 - self_start(&s, a, r1, p, true)) >= 9 * p;
+            assert_eq!(worth_aligning(&s, a, b, p), want, "trial {trial} p {p}");
+            if want { yes += 1 } else { no += 1 }
+        }
+        assert!(yes > 2000 && no > 2000, "{yes} worth aligning, {no} not");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_worth_aligning() {
+        let mut x = 0x5eed_000au64;
+        let mut rng = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let s: Vec<u8> = (0..2_000_000).map(|_| (rng() % 4) as u8).collect();
+        for p in [1usize, 2, 3, 4, 8, 20, 50] {
+            let mut n = 0usize;
+            let mut bases = 0usize;
+            let t0 = std::time::Instant::now();
+            for a in (100..s.len() - 300).step_by(150) {
+                let b = a + 160;
+                n += worth_aligning(&s, a, b, p) as usize;
+                bases += b - a;
+            }
+            let t = t0.elapsed().as_secs_f64();
+            eprintln!("p {p:2}: {:.2} ns/base ({n} pass)", t / bases as f64 * 1e9);
         }
     }
 

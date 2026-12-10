@@ -52,6 +52,10 @@ pub struct Params {
     /// their count, period and identities ([`crate::CopySummary`]),
     /// which saves about 0.3 GB on a human genome
     pub keep_copies: bool,
+    /// batches [`Engine::push_owned`] works on at once: 2 lets the threads
+    /// a batch's last stages leave idle start on the next batch, at the
+    /// cost of holding two batches and their work (results never change)
+    pub batches_in_flight: usize,
 }
 
 impl Default for Params {
@@ -73,6 +77,7 @@ impl Default for Params {
             trim_ends: true,
             diverged: Some(DivergedParams::default()),
             keep_copies: true,
+            batches_in_flight: 1,
         }
     }
 }
@@ -143,8 +148,39 @@ impl Timings {
 
 /// Arrays of one batch of sequences: everything that needs the sequence
 /// itself (scan, arrays, overlaps, HORs, GC). `offset` is the index of the
-/// batch's first sequence among all sequences.
+/// batch's first sequence among all sequences. The short-period detector
+/// needs nothing but the sequence, so it runs alongside the satellite
+/// engine and the diverged detector (all on the same pool: one stage's
+/// tail leaves threads to the other), and HOR analysis alongside the
+/// diverged detector; the merges then go in the same order as ever. Stage
+/// times overlap.
 fn batch(seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Array>, Timings) {
+    let ((mut arrays, mut t), shorts) = rayon::join(
+        || satellite_and_diverged(seqs, p),
+        || {
+            p.short.as_ref().map(|sp| {
+                let t0 = Instant::now();
+                let v: Vec<Array> =
+                    seqs.par_iter().enumerate().flat_map_iter(|(i, s)| short::find(&s.codes, i, sp)).collect();
+                (v, t0.elapsed().as_secs_f64())
+            })
+        },
+    );
+    if let Some((shorts, secs)) = shorts {
+        let t0 = Instant::now();
+        t.short_arrays = shorts.len();
+        arrays = merge_short(arrays, shorts, seqs.len());
+        t.short_s = secs + t0.elapsed().as_secs_f64();
+    }
+    for a in arrays.iter_mut() {
+        a.seq += offset;
+    }
+    (arrays, t)
+}
+
+/// The satellite engine's arrays (with HORs and GC) and the diverged
+/// detector's, merged; sequence indices within the batch.
+fn satellite_and_diverged(seqs: &[Sequence], p: &Params) -> (Vec<Array>, Timings) {
     let mut t = Timings::default();
     let t0 = Instant::now();
     let hits = scan::window_hits(seqs, p.k, p.max_period, p.scan_window, p.chunk);
@@ -159,25 +195,24 @@ fn batch(seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Array>, Timings) 
         .par_iter()
         .flat_map_iter(|r| array::rough_jobs(&seqs[r.seq].codes, r.seq, r.start, r.end, p))
         .collect();
+    // the order the arrays come out in (resolve_overlaps keeps it on ties)
     jobs.sort_by_key(|j| std::cmp::Reverse(j.cost()));
     t.rough = jobs.len();
-    let arrays: Vec<Array> =
-        jobs.par_iter().with_max_len(1).flat_map_iter(|j| array::run_job(&seqs[j.seq].codes, j, p)).collect();
+    // run the slowest first: a job's time goes more with its top period
+    // than with its fundamental (a 195 kb array with periods 7556 and 5 bp
+    // took 3.2 s, as long as the largest by the order above)
+    let mut sched: Vec<usize> = (0..jobs.len()).collect();
+    sched.sort_by_key(|&i| std::cmp::Reverse(jobs[i].run_cost()));
+    let mut done: Vec<(usize, Vec<Array>)> =
+        sched.par_iter().with_max_len(1).map(|&i| (i, array::run_job(&seqs[jobs[i].seq].codes, &jobs[i], p))).collect();
+    done.sort_unstable_by_key(|x| x.0);
+    let arrays: Vec<Array> = done.into_iter().flat_map(|x| x.1).collect();
     let mut arrays = array::resolve_overlaps(arrays, seqs.len(), p);
     t.arrays_s = t1.elapsed().as_secs_f64();
 
-    let t2 = Instant::now();
-    arrays.par_iter_mut().for_each(|a| {
-        let s = &seqs[a.seq].codes;
-        a.hor = hor::analyse(s, &a.copies, p.hor_k);
-        a.gc = crate::seq::gc(&s[a.start..a.end]);
-    });
-    t.hor_s = t2.elapsed().as_secs_f64();
-
-    if let Some(dp) = &p.diverged {
-        let t3 = Instant::now();
-        let dp = DivergedParams { max_period: dp.max_period.min(p.max_period as usize), ..dp.clone() };
-        let mut masks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); seqs.len()];
+    // the diverged detector's masks: the satellite arrays, merged per sequence
+    let mut masks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); seqs.len()];
+    if p.diverged.is_some() {
         for a in &arrays {
             masks[a.seq].push((a.start, a.end));
         }
@@ -193,22 +228,34 @@ fn batch(seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Array>, Timings) 
             }
             *m = out;
         }
-        let div: Vec<Array> =
-            seqs.par_iter().enumerate().flat_map_iter(|(i, s)| diverged::find(&s.codes, i, &dp, &masks[i])).collect();
-        t.diverged_arrays = div.len();
-        arrays = merge_diverged(arrays, div, &masks);
-        t.diverged_s = t3.elapsed().as_secs_f64();
     }
-    if let Some(sp) = &p.short {
+    let masks = &masks;
+    let (hor_s, div) = rayon::join(
+        || {
+            let t2 = Instant::now();
+            arrays.par_iter_mut().for_each(|a| {
+                let s = &seqs[a.seq].codes;
+                a.hor = hor::analyse(s, &a.copies, p.hor_k);
+                a.gc = crate::seq::gc(&s[a.start..a.end]);
+            });
+            t2.elapsed().as_secs_f64()
+        },
+        || {
+            p.diverged.as_ref().map(|dp| {
+                let t3 = Instant::now();
+                let dp = DivergedParams { max_period: dp.max_period.min(p.max_period as usize), ..dp.clone() };
+                let div: Vec<Array> =
+                    seqs.par_iter().enumerate().flat_map_iter(|(i, s)| diverged::find(&s.codes, i, &dp, &masks[i])).collect();
+                (div, t3.elapsed().as_secs_f64())
+            })
+        },
+    );
+    t.hor_s = hor_s;
+    if let Some((div, secs)) = div {
         let t3 = Instant::now();
-        let shorts: Vec<Array> =
-            seqs.par_iter().enumerate().flat_map_iter(|(i, s)| short::find(&s.codes, i, sp)).collect();
-        t.short_arrays = shorts.len();
-        arrays = merge_short(arrays, shorts, seqs.len());
-        t.short_s = t3.elapsed().as_secs_f64();
-    }
-    for a in arrays.iter_mut() {
-        a.seq += offset;
+        t.diverged_arrays = div.len();
+        arrays = merge_diverged(arrays, div, masks);
+        t.diverged_s = secs + t3.elapsed().as_secs_f64();
     }
     (arrays, t)
 }
@@ -311,6 +358,13 @@ fn merge_short(sat: Vec<Array>, shorts: Vec<Array>, nseq: usize) -> Vec<Array> {
 /// Longest sequence the engine takes: copy coordinates are 32-bit.
 pub const MAX_SEQ: usize = u32::MAX as usize;
 
+/// Seconds since the first call (or since the first [`Engine`] was made),
+/// for timing lines.
+pub fn since_start() -> f64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
 /// Streams sequences through the engine in batches, so only one batch of
 /// sequence is held at a time: push batches, then [`Engine::finish`].
 pub struct Engine {
@@ -318,12 +372,34 @@ pub struct Engine {
     seqs: Vec<SeqInfo>,
     arrays: Vec<Array>,
     timings: Timings,
+    /// batches pushed by [`Engine::push_owned`] and not yet taken in
+    done_tx: std::sync::mpsc::Sender<Done>,
+    done_rx: std::sync::mpsc::Receiver<Done>,
+    in_flight: usize,
 }
+
+/// A batch's results: its arrays, timings, sequence count and length.
+type Done = (Vec<Array>, Timings, usize, usize);
 
 impl Engine {
     /// An engine with these settings and nothing pushed yet.
     pub fn new(p: Params) -> Self {
-        Self { p, seqs: Vec::new(), arrays: Vec::new(), timings: Timings::default() }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        since_start();
+        Self { p, seqs: Vec::new(), arrays: Vec::new(), timings: Timings::default(), done_tx, done_rx, in_flight: 0 }
+    }
+
+    /// Records a batch's sequences; returns the index of its first one.
+    ///
+    /// # Panics
+    /// If a sequence is longer than [`MAX_SEQ`].
+    fn register(&mut self, batch_seqs: &[Sequence]) -> usize {
+        if let Some(s) = batch_seqs.iter().find(|s| s.len() > MAX_SEQ) {
+            panic!("{} is {} bp: mmsat handles sequences of up to {MAX_SEQ} bp", s.name, s.len());
+        }
+        let offset = self.seqs.len();
+        self.seqs.extend(batch_seqs.iter().map(|s| SeqInfo { name: s.name.clone(), len: s.len() }));
+        offset
     }
 
     /// Finds the arrays of a batch of sequences (on rayon's current pool).
@@ -331,17 +407,53 @@ impl Engine {
     /// # Panics
     /// If a sequence is longer than [`MAX_SEQ`].
     pub fn push(&mut self, batch_seqs: &[Sequence]) {
-        if let Some(s) = batch_seqs.iter().find(|s| s.len() > MAX_SEQ) {
-            panic!("{} is {} bp: mmsat handles sequences of up to {MAX_SEQ} bp", s.name, s.len());
+        let offset = self.register(batch_seqs);
+        let (arrays, t) = batch(batch_seqs, offset, &self.p);
+        let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
+        self.take_in((arrays, t, batch_seqs.len(), bp));
+    }
+
+    /// [`Engine::push`] for a batch handed over: it runs as a task on
+    /// rayon's current pool while the caller goes on (reading the next
+    /// batch, say), up to [`Params::batches_in_flight`] at once; this waits
+    /// for one to finish when that many are running. Results are the same
+    /// as from [`Engine::push`].
+    ///
+    /// # Panics
+    /// If a sequence is longer than [`MAX_SEQ`].
+    pub fn push_owned(&mut self, batch_seqs: Vec<Sequence>) {
+        let offset = self.register(&batch_seqs);
+        while self.in_flight >= self.p.batches_in_flight.max(1) {
+            self.wait_one();
         }
-        let offset = self.seqs.len();
-        self.seqs.extend(batch_seqs.iter().map(|s| SeqInfo { name: s.name.clone(), len: s.len() }));
-        let (mut arrays, t) = batch(batch_seqs, offset, &self.p);
-        if std::env::var_os("MMSAT_TIMING").is_some() {
+        let (p, tx) = (self.p.clone(), self.done_tx.clone());
+        self.in_flight += 1;
+        rayon::spawn(move || {
+            let t0 = since_start();
+            let (mut arrays, t) = batch(&batch_seqs, offset, &p);
+            if std::env::var_os("MMSAT_TIMING").is_some() {
+                eprintln!("batch_span\t{t0:.1}s\t{:.1}s\tseq {offset}", since_start());
+            }
+            arrays.shrink_to_fit();
             let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
+            let n = batch_seqs.len();
+            drop(batch_seqs);
+            // the receiver lives as long as the engine, which waits for
+            // every batch in flight
+            let _ = tx.send((arrays, t, n, bp));
+        });
+    }
+
+    fn wait_one(&mut self) {
+        let done = self.done_rx.recv().expect("a batch in flight reports back");
+        self.in_flight -= 1;
+        self.take_in(done);
+    }
+
+    fn take_in(&mut self, (mut arrays, t, n, bp): Done) {
+        if std::env::var_os("MMSAT_TIMING").is_some() {
             eprintln!(
-                "batch: {} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
-                batch_seqs.len(),
+                "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
                 arrays.len(),
                 t.scan_s,
                 t.arrays_s,
@@ -361,8 +473,14 @@ impl Engine {
         self.timings.add(&t);
     }
 
-    /// Groups all arrays into families.
-    pub fn finish(self) -> Report {
+    /// Groups all arrays into families (once every batch is in).
+    pub fn finish(mut self) -> Report {
+        while self.in_flight > 0 {
+            self.wait_one();
+        }
+        if std::env::var_os("MMSAT_TIMING").is_some() {
+            eprintln!("families_start\t{:.1}s", since_start());
+        }
         let mut arrays = self.arrays;
         arrays.sort_by_key(|a| (a.seq, a.start));
         let mut t = self.timings;

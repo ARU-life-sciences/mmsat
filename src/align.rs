@@ -232,6 +232,118 @@ pub fn search(pat: &[u8], text: &[u8]) -> (u32, usize) {
     best
 }
 
+/// [`search`] when only costs up to `k` matter: the same (cost, end) when
+/// the best cost is at most k, otherwise some cost above k. Ukkonen's
+/// cut-off on the blocks of 64 pattern rows: a cell above k only leads to
+/// cells above k, and the last row within k moves down at most one a
+/// column, so each column computes the blocks down to the one holding that
+/// row. Rows below it stand in as rising by one a row (an overestimate:
+/// cells within k come out exact, the rest above k).
+pub fn search_within(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
+    let m = pat.len();
+    let w = m.div_ceil(64);
+    // the cut-off pays when the rows within k are under half the blocks
+    // (EPYC 7713: 0.7x at 1 block; at 4 blocks 1.0-1.2x for k near 64,
+    // 1.2-2.5x for k under 25; 1.2-8x from 7 blocks)
+    if (w <= 2 * (k as usize / 64 + 1) && !cfg!(test)) || m == 0 {
+        return search(pat, text);
+    }
+    let mut peq = vec![0u64; 4 * w];
+    for (i, &c) in pat.iter().enumerate() {
+        if c < 4 {
+            peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    let rows = |b: usize| if b + 1 == w { m - 64 * b } else { 64 };
+    let high = 1u64 << ((m - 1) % 64);
+    let k = k as i64;
+    let mut pv = vec![!0u64; w];
+    let mut mv = vec![0u64; w];
+    // the cost at each block's last row (column 0: the row's index)
+    let mut score: Vec<i64> = (0..w).map(|b| (64 * b + rows(b)) as i64).collect();
+    // the last block computed: the one holding row min(k, m)
+    let mut y = ((k.min(m as i64).max(1) - 1) / 64) as usize;
+    let mut best = (m as u32, 0usize);
+    for (j, &c) in text.iter().enumerate() {
+        // the last row within k may move into the next block
+        if y + 1 < w && score[y] <= k {
+            y += 1;
+            pv[y] = !0;
+            mv[y] = 0;
+            score[y] = score[y - 1] + rows(y) as i64;
+        }
+        let mut hin: i32 = 0;
+        for b in 0..=y {
+            let eq = if c < 4 { peq[c as usize * w + b] } else { 0 };
+            let (p, mm) = (pv[b], mv[b]);
+            let xv = eq | mm;
+            let eqh = if hin < 0 { eq | 1 } else { eq };
+            let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
+            let mut ph = mm | !(xh | p);
+            let mut mh = p & xh;
+            let top = if b == w - 1 { high } else { 1u64 << 63 };
+            let hout = if ph & top != 0 {
+                1
+            } else if mh & top != 0 {
+                -1
+            } else {
+                0
+            };
+            ph <<= 1;
+            mh <<= 1;
+            if hin > 0 {
+                ph |= 1;
+            } else if hin < 0 {
+                mh |= 1;
+            }
+            pv[b] = mh | !(xv | ph);
+            mv[b] = ph & xv;
+            score[b] += hout as i64;
+            hin = hout;
+        }
+        // drop the last block while all its rows are above k
+        while y > 0 && score[y] - (rows(y) as i64 - 1) > k {
+            y -= 1;
+        }
+        if y == w - 1 && score[y] < best.0 as i64 {
+            best = (score[y] as u32, j + 1);
+        }
+    }
+    best
+}
+
+/// The highest cost whose identity, 1 − cost / max(la, lb), is at least
+/// `min_identity` (as that expression computes it), or None.
+pub fn max_cost(la: usize, lb: usize, min_identity: f64) -> Option<u32> {
+    let (l, top) = (la.max(lb) as f64, la.max(lb) as i64);
+    let ok = |c: i64| 1.0 - c as f64 / l >= min_identity;
+    // costs run from 0 to max(la, lb): start near the answer, inside that
+    // range (NaN starts at 0), then step to it
+    let mut k = (((1.0 - min_identity) * l).floor() as i64).clamp(-1, top);
+    while k >= 0 && !ok(k) {
+        k -= 1;
+    }
+    while k < top && ok(k + 1) {
+        k += 1;
+    }
+    (k >= 0).then_some(k as u32)
+}
+
+/// [`circular`] when only costs up to `k` matter (as [`search_within`]):
+/// the same result when the cost is at most k, otherwise a cost above k.
+pub fn circular_within(a: &[u8], b: &[u8], k: u32) -> (u32, usize) {
+    if b.is_empty() {
+        return (a.len() as u32, 0);
+    }
+    let mut bb = Vec::with_capacity(2 * b.len() + a.len());
+    while bb.len() < b.len() + a.len() + a.len() / 4 + 1 {
+        bb.extend_from_slice(b);
+    }
+    let (cost, end) = search_within(a, &bb, k);
+    let start = end.saturating_sub(a.len()) % b.len();
+    (cost, start)
+}
+
 /// Edit distance of `a` to the best rotation of the circular sequence `b`,
 /// and roughly where in `b` the alignment of `a[0]` starts.
 pub fn circular(a: &[u8], b: &[u8]) -> (u32, usize) {
@@ -257,6 +369,106 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         *seed
+    }
+
+    #[test]
+    fn search_within_matches_search() {
+        let mut x = 0x5eed_0a11u64;
+        let (mut within, mut above) = (0, 0);
+        for trial in 0..4000 {
+            let m = 1 + (xs(&mut x) % 300) as usize;
+            let unit: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            // a text holding a mutated copy of the pattern, or not
+            let mut t: Vec<u8> = (0..xs(&mut x) % 200).map(|_| (xs(&mut x) % 5) as u8).collect();
+            if trial % 3 != 0 {
+                let rate = 1 + xs(&mut x) % 40;
+                for &c in &unit {
+                    match xs(&mut x) % (100 / rate).max(3) {
+                        0 => {}
+                        1 => t.extend([c, (xs(&mut x) % 4) as u8]),
+                        2 => t.push((xs(&mut x) % 5) as u8),
+                        _ => t.push(c),
+                    }
+                }
+            }
+            t.extend((0..xs(&mut x) % 200).map(|_| (xs(&mut x) % 5) as u8));
+            let want = search(&unit, &t);
+            for k in [0u32, 1, 5, 17, 40, 63, 64, 65, 100, 200, 400] {
+                let got = search_within(&unit, &t, k);
+                if want.0 <= k {
+                    assert_eq!(got, want, "trial {trial}: m {m}, k {k}");
+                    within += 1;
+                } else {
+                    assert!(got.0 > k, "trial {trial}: m {m}, k {k}: {got:?} vs {want:?}");
+                    above += 1;
+                }
+            }
+        }
+        assert!(within > 5000 && above > 5000, "{within} within, {above} above");
+        // texts shorter than the pattern: the best cost is in an early column
+        for trial in 0..500 {
+            let m = 60 + (xs(&mut x) % 300) as usize;
+            let p: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let t: Vec<u8> = (0..xs(&mut x) % 12).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let want = search(&p, &t);
+            for k in [m as u32 - 20, m as u32, 2 * m as u32] {
+                let got = search_within(&p, &t, k);
+                assert!(if want.0 <= k { got == want } else { got.0 > k }, "short {trial}: m {m}, k {k}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn max_cost_is_the_identity_threshold() {
+        for la in [1usize, 7, 64, 171, 1000] {
+            for lb in [1usize, 50, 171, 2000] {
+                for mi in [f64::NEG_INFINITY, -1e300, -0.5, 0.0, 0.5, 0.7, 0.8, 0.85, 0.9, 1.0, 1.1, f64::INFINITY, f64::NAN] {
+                    let l = la.max(lb) as f64;
+                    // above max(la, lb) no alignment costs more
+                    let want = (0..=la.max(lb) as u32).filter(|&c| 1.0 - c as f64 / l >= mi).max();
+                    assert_eq!(max_cost(la, lb, mi), want, "la {la}, lb {lb}, mi {mi}");
+                }
+            }
+        }
+    }
+
+    /// search against the cut-off by pattern length and k, for related
+    /// (5% changed) and unrelated pairs (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn bench_search_within() {
+        let mut x = 0x5eed_0b0bu64;
+        for len in [64usize, 100, 128, 150, 192, 200, 256, 320, 400, 800, 1600] {
+            for kf in [0.3f64, 0.1, 0.03] {
+                for related in [true, false] {
+                    let a: Vec<u8> = (0..len).map(|_| (xs(&mut x) % 4) as u8).collect();
+                    let mut b: Vec<u8> = if related {
+                        a.iter().map(|&c| if xs(&mut x) % 100 < 5 { (xs(&mut x) % 4) as u8 } else { c }).collect()
+                    } else {
+                        (0..len).map(|_| (xs(&mut x) % 4) as u8).collect()
+                    };
+                    b.rotate_left(len / 3);
+                    let k = (kf * len as f64) as u32;
+                    let reps = (20_000_000 / (len * len.div_ceil(64))).max(3);
+                    let mut t = [0f64; 2];
+                    for round in 0..2 {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..reps {
+                            std::hint::black_box(circular(&a, &b));
+                        }
+                        let t1 = std::time::Instant::now();
+                        for _ in 0..reps {
+                            std::hint::black_box(circular_within(&a, &b, k));
+                        }
+                        if round == 1 {
+                            t = [(t1 - t0).as_secs_f64() / reps as f64 * 1e6, t1.elapsed().as_secs_f64() / reps as f64 * 1e6];
+                        }
+                    }
+                    let c = circular(&a, &b).0;
+                    eprintln!("len\t{len}\tw\t{}\tk\t{k}\t{}\tcost\t{c}\tfull\t{:.2}\twithin\t{:.2}\tx\t{:.2}", len.div_ceil(64), if related { "related" } else { "unrelated" }, t[0], t[1], t[0] / t[1]);
+                }
+            }
+        }
     }
 
     fn brute_search(p: &[u8], t: &[u8]) -> u32 {

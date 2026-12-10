@@ -117,6 +117,10 @@ fn every_input_route_gives_the_same_tables() {
     assert_eq!(find("-", &d.join("stdin"), &[], Some(&stdin)), base, "stdin");
     // a batch per sequence, and copies kept for --monomers: same tables
     assert_eq!(find(&path("wrapped.fa"), &d.join("small"), &["--batch-mb", "0", "--monomers"], None), base, "batches");
+    // batches worked on together: same tables
+    for n in ["2", "3"] {
+        assert_eq!(find(&path("wrapped.fa"), &d.join("flight"), &["--batch-mb", "0", "--in-flight", n], None), base, "{n} in flight");
+    }
 }
 
 #[test]

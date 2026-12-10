@@ -27,6 +27,31 @@ on Lustre (`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench`), not i
   On Kew-1 chr1 and chr2 it reproduces the whole-chromosome run: chr2 base for base, chr1 99.8%
   (the rest is where a 2.8 Mb centromere array is cut differently).
 
+### Speed
+The farm's nodes are shared (AMD EPYC 7713), and the same binary's time varies by up to a quarter
+between jobs, so every comparison runs its tools in one job, on one node; FasTAN and a reference
+mmsat run in the same job as the build being timed.
+Run them as LSF jobs (`bq`): they copy inputs to node-local `/tmp` and remove them on exit.
+- `speed_vs_fastan.sh THREADS FASTA OUT ROUNDS REF_BIN NEW_BIN`: one run of a reference mmsat, then
+  ROUNDS of the new build and FasTAN (FAtoGDB + FasTAN -vamp) alternating; checks the new build's
+  tables against the reference's.
+- `speed_configs.sh THREADS FASTA OUT "label=BIN[,ARGS]"...`: several builds or options in turn (e.g.
+  `--in-flight 2`), outputs compared with the first, then FasTAN (unless `NOFASTAN=1`).
+- `speed_cmp.sh REF NEW THREADS ROUNDS FASTA|CHR...`: two builds alternating on files or CHM13
+  chromosomes, with the arrays compared by content.
+- Scripts taking chromosome names extract them from `$CHM13` with `$MMFT` (defaults: the farm paths).
+- `perf.sh BIN THREADS OUT CHR...|all`: a `perf` profile by symbol (`ANNOTATE="sym"` adds the hottest
+  instructions).
+- `speed_threads.sh BIN FASTA OUT THREADS...`: wall time, CPU and peak memory at each thread count,
+  with each output checked against the first.
+- `serial_profile.sh BIN THREADS OUT CHR...` then `serial_profile.py BIN OUT/CHR.samples.gz [N]`: the
+  source lines and functions that run while at most N threads (default 2) are busy, in half-second
+  windows. BIN needs line tables (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release`).
+  It found the period estimator scanning every peak window (about 3 s on one thread on chr9).
+- `lat_probe.rs`: latency of AVX2 instructions on the node it runs on (build and run it there): on
+  EPYC 7713 `vpermd` takes 8.5 cycles, `vpermq` 6.5 and `vperm2i128` 3.8 against 1 for shuffles within
+  128-bit halves, which is why the kernels keep cross-lane permutes off their dependency chains.
+
 ## Typical run
 ```sh
 B=/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench
@@ -37,8 +62,9 @@ bq -q yesterday -n 2 -m 4G -t 2h -J planted -- \
 python3 bench/evaluate.py $B/planted/truth.tsv $B/planted/eval trf=$B/planted/run/trf.calls.tsv \
   fastan=$B/planted/run/fastan.calls.tsv dev=$B/planted/run/dev.calls.tsv
 ```
-`MMSAT_TIMING=1` prints the short detector's stage times; `MMSAT_DEBUG=1` prints every candidate and
-alignment.
+`MMSAT_TIMING=1` prints each stage's time, the short detector's per sequence, the family step's
+parts, each batch's span, and every 2 s the cores the process used (to find idle threads);
+`MMSAT_DEBUG=1` prints every candidate and alignment.
 
 ## Comparator notes
 - FasTAN 0.8 (the farm module) ends every mask one unit short; see `docs/notes/comparator_bugs.md` (F1).

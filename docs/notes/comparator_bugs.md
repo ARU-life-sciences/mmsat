@@ -44,7 +44,18 @@ Source read at 735bb6edfd (2026-10-22, current main). "ran" checks use cdet's Ke
 
 ## TRF 4.09 (behaviour only)
 
-Not bugs in the strict sense, but they matter when comparing:
+One looks like a bug:
+- **Stalls on an array longer than `-l`** (the longest array expected, in Mb; 2 by default). It neither truncates nor stops: it runs for hours. Arabidopsis Kew-1 (ddAraThal4.1) centromeres, cut out with `mmft extract`, TRF `2 7 7 80 10 50 2000 -h -ngs` (2026-12-10, farm job 677580 and 702847):
+
+  | region | longest array (period) | `-l 2` | `-l 10` |
+  |---|---|---|---|
+  | OW119596.1:14200001-17200000 (chr2) | 1.996 Mb (178) | 126 s | |
+  | OW119598.1:13300001-17100000 (chr3) | 3.61 Mb (178) | still running at the 5 h timeout | 291 s |
+  | OW119600.1:12300001-15900000 (chr5) | 3.10 Mb (355) | still running at the 5 h timeout | 238 s |
+
+  So whole plant genomes need `-l` above their longest satellite array (our whole-genome TRF runs use windows instead).
+
+The rest are not bugs in the strict sense, but they matter when comparing:
 - **Redundant periods**: the same array is reported at several periods (e.g. a 20 bp array at 20, 59 and 78).
 - **Overfitted units on diverged short-period arrays**: a 40 bp poly-A run, 15% diverged, is reported only at periods 12 and 20 (scores 51 and 70), never at period 1, where it scores about 26 under TRF's own rule. The planted bench counts these as "found" but with the wrong period.
 - **Single-threaded, plain FASTA only** (no gzip input).
