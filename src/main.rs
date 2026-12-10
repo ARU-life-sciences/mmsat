@@ -118,18 +118,23 @@ fn find(a: &FindArgs) -> Result<()> {
     }
     let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
     eprintln!(
-        "mmsat find: {} sequences, {total} bp; {} arrays ({arr_bp} bp), {} families; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, short {:.1}s ({} arrays), families {:.1}s; {:.1}s on {nt} threads",
+        "mmsat find: {} sequences, {total} bp; {} arrays ({arr_bp} bp), {} families; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s ({} arrays), short {:.1}s ({} arrays), families {:.1}s; {:.1}s on {nt} threads",
         r.seqs.len(),
         r.arrays.len(),
         r.families.len(),
         t.scan_s,
         t.arrays_s,
         t.hor_s,
+        t.diverged_s,
+        t.diverged_arrays,
         t.short_s,
         t.short_arrays,
         t.families_s,
         t0.elapsed().as_secs_f64()
     );
+    if std::env::var_os("MMSAT_TIMING").is_some() {
+        eprintln!("{}", mmsat::diverged::timing_summary());
+    }
     Ok(())
 }
 

@@ -156,3 +156,27 @@ fn planted_arrays() {
     let plain_fam = near(pl.plain, 200).unwrap().1.family;
     assert_ne!(plain_fam, xa.family);
 }
+
+/// MS-06: the satellite engine kept edge copies whole, so an array whose
+/// consensus phase started mid-unit gained up to a period of flank at
+/// each end (3 × 1 kb planted at 5000-8000 was reported as 4500-8500).
+/// Edge copies are now trimmed (Params::trim_ends); off, 0.1's ends return.
+#[test]
+fn ms06_edge_copies_trimmed() {
+    let mut r = Rng(0x5eed_0006);
+    let unit = r.seq(1000);
+    let mut s = r.seq(5000);
+    for _ in 0..3 {
+        s.extend_from_slice(&unit);
+    }
+    s.extend(r.seq(5000));
+    let seqs = vec![Sequence::from_ascii("c", &s)];
+    let base = Params { short: None, diverged: None, ..Params::default() };
+    let rep = find_arrays(&seqs, &base);
+    let a = rep.arrays.iter().find(|a| a.consensus.len() == 1000).expect("array found");
+    assert!(a.start <= 5000 && a.start + 20 >= 5000 && a.end >= 8000 && a.end <= 8020, "{}-{}", a.start, a.end);
+    // the old behaviour stays available for cdet
+    let old = find_arrays(&seqs, &Params { trim_ends: false, ..base });
+    let b = old.arrays.iter().find(|a| a.consensus.len() == 1000).expect("array found");
+    assert!(b.start <= a.start && b.end >= a.end);
+}

@@ -5,10 +5,11 @@ use crate::seq::decode;
 use std::io::{self, Write};
 
 /// Header line of [`write_arrays`].
-pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand\tperiod\tcons_len\tcopies\tidentity\tidentity_median\thor_mult\thor_unit_bp\thor_fraction\thor_identity\tgc\tconsensus";
+pub const ARRAYS_HEADER: &str = "#seq\tstart\tend\tlength\tarray\tfamily\tstrand\tperiod\tcons_len\tcopies\tidentity\tidentity_median\thor_mult\thor_unit_bp\thor_fraction\thor_identity\tgc\tconsensus\tdetector";
 
 /// One row per array (BED-like: 0-based half-open). `consensus` is the
-/// monomer in its family's strand and phase.
+/// monomer in its family's strand and phase; `detector` says which
+/// detector found the array (satellite, short or diverged).
 pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
     let seqs = &r.seqs;
     writeln!(w, "{ARRAYS_HEADER}")?;
@@ -19,7 +20,7 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
         };
         writeln!(
             w,
-            "{}\t{}\t{}\t{}\tA{}\tF{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{:.3}\t{:.4}\t{:.3}\t{}",
+            "{}\t{}\t{}\t{}\tA{}\tF{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{:.3}\t{:.4}\t{:.3}\t{}\t{}",
             seqs[a.seq].name,
             a.start,
             a.end,
@@ -38,6 +39,7 @@ pub fn write_arrays<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
             hi,
             a.gc,
             decode(&a.consensus_family),
+            a.detector.as_str(),
         )?;
     }
     Ok(())

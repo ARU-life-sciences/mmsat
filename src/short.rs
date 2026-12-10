@@ -453,16 +453,16 @@ fn prune(s: &[u8], cands: Vec<Cand>) -> Vec<Cand> {
 
 // ---------------------------------------------------------------- alignment
 
-const P_NONE: u8 = 0;
-const P_START: u8 = 1; // diagonal from nothing: the alignment starts here
-const P_DIAG: u8 = 2;
-const P_INS: u8 = 3; // text base not in the consensus
-const P_DEL: u8 = 4; // consensus base not in the text
+pub(crate) const P_NONE: u8 = 0;
+pub(crate) const P_START: u8 = 1; // diagonal from nothing: the alignment starts here
+pub(crate) const P_DIAG: u8 = 2;
+pub(crate) const P_INS: u8 = 3; // text base not in the consensus
+pub(crate) const P_DEL: u8 = 4; // consensus base not in the text
 
 /// One alignment step: the text position (or the one before which a
 /// deletion falls) and the consensus position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     /// text i aligned to consensus j (match when equal)
     Diag(u32, u32),
     /// text i inserted
@@ -478,7 +478,7 @@ pub(crate) struct LocalAln {
     /// text range aligned (half-open, relative to the text)
     pub start: usize,
     pub end: usize,
-    steps: Vec<Step>,
+    pub(crate) steps: Vec<Step>,
 }
 
 /// Local wraparound alignment (TRF's scoring by default): any start and end
@@ -502,31 +502,37 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
     let mut cur = vec![0i32; m];
     let mut tb = vec![P_NONE; n * m];
     let (mut best, mut bi, mut bj) = (0i32, 0usize, 0usize);
+    // one cell: the diagonal from `hp` (nothing when it is not positive),
+    // an insertion from `up`, a deletion from `left`; local (floor 0)
+    #[inline(always)]
+    fn cell(hp: i32, up: i32, left: i32, sc: i32, gap: i32) -> (i32, u8) {
+        let (mut h, mut ptr) = if hp > 0 { (hp + sc, P_DIAG) } else { (sc, P_START) };
+        let ins = up - gap;
+        if ins > h {
+            h = ins;
+            ptr = P_INS;
+        }
+        let del = left - gap;
+        if del > h {
+            h = del;
+            ptr = P_DEL;
+        }
+        if h <= 0 { (0, P_NONE) } else { (h, ptr) }
+    }
     for (i, &t) in text.iter().enumerate() {
         let pr = &prof[(t.min(NB) as usize) * m..][..m];
         let row = &mut tb[i * m..(i + 1) * m];
-        for j in 0..m {
-            let jm = if j == 0 { m - 1 } else { j - 1 };
-            let hp = prev[jm];
-            let (mut h, mut ptr) = if hp > 0 { (hp + pr[j], P_DIAG) } else { (pr[j], P_START) };
-            let ins = prev[j] - gap;
-            if ins > h {
-                h = ins;
-                ptr = P_INS;
-            }
-            if j > 0 {
-                let del = cur[j - 1] - gap;
-                if del > h {
-                    h = del;
-                    ptr = P_DEL;
-                }
-            }
-            if h <= 0 {
-                h = 0;
-                ptr = P_NONE;
-            }
-            cur[j] = h;
-            row[j] = ptr;
+        // j = 0: the diagonal comes from the last consensus position; no
+        // deletion yet (the wrapped ones follow)
+        let (h0, p0) = cell(prev[m - 1], prev[0], i32::MIN / 2, pr[0], gap);
+        cur[0] = h0;
+        row[0] = p0;
+        let mut left = h0;
+        for (((c, r), w), &sc) in cur[1..].iter_mut().zip(row[1..].iter_mut()).zip(prev.windows(2)).zip(&pr[1..]) {
+            let (h, ptr) = cell(w[0], w[1], left, sc, gap);
+            *c = h;
+            *r = ptr;
+            left = h;
         }
         // deletions wrapping from the last consensus position to the first
         let mut j = 0;
@@ -544,12 +550,11 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
                 break;
             }
         }
-        for (j, &h) in cur.iter().enumerate() {
-            if h > best {
-                best = h;
-                bi = i;
-                bj = j;
-            }
+        let rmax = *cur.iter().max().expect("m > 0");
+        if rmax > best {
+            best = rmax;
+            bi = i;
+            bj = cur.iter().position(|&h| h == rmax).expect("present");
         }
         std::mem::swap(&mut prev, &mut cur);
     }
@@ -592,7 +597,7 @@ pub(crate) fn wrap_local(text: &[u8], cons: &[u8], p: &ShortParams) -> Option<Lo
 /// Consensus voted from an alignment: per consensus position the majority
 /// base, dropped when most copies delete it; an insertion after a position
 /// is added when most copies carry one.
-fn polish(text: &[u8], cons: &[u8], a: &LocalAln) -> Vec<u8> {
+pub(crate) fn polish(text: &[u8], cons: &[u8], a: &LocalAln) -> Vec<u8> {
     let m = cons.len();
     let mut counts = vec![[0u32; 4]; m];
     let mut dels = vec![0u32; m];
@@ -650,7 +655,7 @@ fn argmax(c: &[u32; 4], pref: u8) -> u8 {
 /// Shorter units `cons` may be a tandem of, shortest first: each divisor q
 /// whose copies in `cons` disagree at no more than 40% of positions, as the
 /// majority of those copies.
-fn shorter_units(cons: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn shorter_units(cons: &[u8]) -> Vec<Vec<u8>> {
     let m = cons.len();
     (1..m)
         .filter(|&q| m.is_multiple_of(q))
@@ -675,39 +680,39 @@ fn shorter_units(cons: &[u8]) -> Vec<Vec<u8>> {
 /// two or three copies of a diverged short-period array memorises their
 /// variants and outscores the true unit on the raw score; once the copy it
 /// was taken from is discounted it no longer does.
-fn adjusted(score: i32, m: usize, p: &ShortParams) -> i32 {
+pub(crate) fn adjusted(score: i32, m: usize, p: &ShortParams) -> i32 {
     score - p.match_score * m as i32
 }
 
 /// A short array before conversion: copies with their alignment counts.
 #[derive(Clone, Debug)]
-struct ShortArray {
-    start: usize,
-    end: usize,
-    cons: Vec<u8>,
-    copies: Vec<CopyStats>,
-    score: i32,
+pub(crate) struct ShortArray {
+    pub start: usize,
+    pub end: usize,
+    pub cons: Vec<u8>,
+    pub copies: Vec<CopyStats>,
+    pub score: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct CopyStats {
-    start: usize,
-    end: usize,
-    matches: u32,
-    mismatches: u32,
-    ins: u32,
-    dels: u32,
+pub(crate) struct CopyStats {
+    pub start: usize,
+    pub end: usize,
+    pub matches: u32,
+    pub mismatches: u32,
+    pub ins: u32,
+    pub dels: u32,
 }
 
 impl CopyStats {
-    fn score(&self, p: &ShortParams) -> i32 {
+    pub(crate) fn score(&self, p: &ShortParams) -> i32 {
         p.match_score * self.matches as i32 - p.mismatch * self.mismatches as i32 - p.indel * (self.ins + self.dels) as i32
     }
 }
 
 /// Cuts an alignment into copies at each return to consensus position 0
 /// (text offset `off` added to positions).
-fn copies_of(text: &[u8], cons: &[u8], a: &LocalAln, off: usize) -> Vec<CopyStats> {
+pub(crate) fn copies_of(text: &[u8], cons: &[u8], a: &LocalAln, off: usize) -> Vec<CopyStats> {
     let mut out: Vec<CopyStats> = Vec::new();
     let mut cur = CopyStats { start: off + a.start, end: off + a.start, ..Default::default() };
     let mut first = true;
@@ -830,7 +835,7 @@ fn align_cand(s: &[u8], c: &Cand, p: &ShortParams, out: &mut Vec<ShortArray>, de
     }
 }
 
-fn passes(x: &ShortArray, p: &ShortParams) -> bool {
+pub(crate) fn passes(x: &ShortArray, p: &ShortParams) -> bool {
     let m = x.cons.len().max(1) as f64;
     x.score >= p.min_score && (x.end - x.start) as f64 / m >= p.min_copies
 }
@@ -838,7 +843,7 @@ fn passes(x: &ShortArray, p: &ShortParams) -> bool {
 /// Best [`adjusted`] score first, ties to the shorter period; an array
 /// overlapping one already kept loses its copies inside it and keeps its
 /// best-scoring run of the rest.
-fn resolve(mut v: Vec<ShortArray>, p: &ShortParams) -> Vec<ShortArray> {
+pub(crate) fn resolve(mut v: Vec<ShortArray>, p: &ShortParams) -> Vec<ShortArray> {
     v.sort_by(|a, b| {
         adjusted(b.score, b.cons.len(), p)
             .cmp(&adjusted(a.score, a.cons.len(), p))
@@ -893,7 +898,7 @@ fn resolve(mut v: Vec<ShortArray>, p: &ShortParams) -> Vec<ShortArray> {
     kept
 }
 
-fn to_array(x: ShortArray, seq: usize, s: &[u8]) -> Array {
+pub(crate) fn to_array(x: ShortArray, seq: usize, s: &[u8], detector: Detector) -> Array {
     let per = x.cons.len() as u32;
     let mut st = AlnStats::default();
     for c in &x.copies {
@@ -921,7 +926,7 @@ fn to_array(x: ShortArray, seq: usize, s: &[u8]) -> Array {
         strand: true,
         hor: None,
         gc: crate::seq::gc(&s[x.start..x.end]),
-        detector: Detector::Short,
+        detector,
         stats: Some(st),
     }
 }
@@ -972,7 +977,7 @@ pub fn find(s: &[u8], seq: usize, p: &ShortParams) -> Vec<Array> {
     let n_found = found.len();
     found.sort_by_key(|x| (x.start, x.end, x.cons.len()));
     found.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.cons == b.cons);
-    let out: Vec<Array> = resolve(found, p).into_iter().map(|x| to_array(x, seq, s)).collect();
+    let out: Vec<Array> = resolve(found, p).into_iter().map(|x| to_array(x, seq, s, Detector::Short)).collect();
     if timing {
         eprintln!(
             "short_timing\tseq {seq}\t{} bp\tfilter {t1:.2}s ({n_raw} intervals)\tprune {:.2}s ({} kept)\talign {:.2}s ({n_found} arrays)\tresolve {:.2}s ({} kept)",

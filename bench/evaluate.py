@@ -15,6 +15,7 @@ Per case:
   end_err    |start error| + |end error| of the call covering most of the array
   fp_bp      called bp in the flanks, more than max(2 x period, 20) bp from the array
   fp_calls   calls that touch no part of the array (or its margin)
+  overshoot  called bp outside the array in calls that overlap it (ends placed too far out)
 """
 import sys
 from collections import defaultdict
@@ -91,15 +92,18 @@ def main():
     for label, path in tools:
         calls = load_calls(path)
         for t in truth:
-            r = score_case(t, calls.get(t["seq"], []), None)
-            rows.append((label, t, r))
+            cs = calls.get(t["seq"], [])
+            r = score_case(t, cs, None)
+            a, b = int(t["start"]), int(t["end"])
+            over = sum((c[1] - c[0]) - (min(b, c[1]) - max(a, c[0])) for c in cs if c[0] < b and c[1] > a)
+            rows.append((label, t, r + (over,)))
     with open(outp + ".cases.tsv", "w") as f:
-        f.write("tool\tseq\tset\tperiod\tlength\tdivergence\tbackground\tcovered\tfound\tperiod_ok\tend_err\tbest_period\tfp_bp\tfp_calls\n")
+        f.write("tool\tseq\tset\tperiod\tlength\tdivergence\tbackground\tcovered\tfound\tperiod_ok\tend_err\tbest_period\tfp_bp\tfp_calls\tovershoot\n")
         for label, t, r in rows:
             f.write(f"{label}\t{t['seq']}\t{t['set']}\t{t['period']}\t{t['length']}\t{t['divergence']}\t{t['background']}\t"
-                    f"{r[0]:.3f}\t{r[1]}\t{r[2]}\t{r[3]}\t{r[4]}\t{r[5]}\t{r[6]}\n")
+                    f"{r[0]:.3f}\t{r[1]}\t{r[2]}\t{r[3]}\t{r[4]}\t{r[5]}\t{r[6]}\t{r[7]}\n")
     # headline: per tool and set, found / period_ok, and false positives per Mb of flank
-    agg = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    agg = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0])
     for label, t, r in rows:
         for key in ((label, t["set"]), (label, "all")):
             g = agg[key]
@@ -109,14 +113,16 @@ def main():
             g[3] += r[5]
             g[4] += r[6]
             g[5] += r[0]
+            g[6] += r[7]
     with open(outp + ".summary.tsv", "w") as f:
-        f.write("tool\tset\tcases\tfound\tperiod_ok\tmean_covered\tfp_bp_per_Mb\tfp_calls_per_Mb\n")
-        print(f"{'tool':<16}{'set':<7}{'found':>12}{'period ok':>12}{'covered':>9}{'FP bp/Mb':>10}{'FP calls/Mb':>12}")
+        f.write("tool\tset\tcases\tfound\tperiod_ok\tmean_covered\tfp_bp_per_Mb\tfp_calls_per_Mb\tovershoot_per_found\n")
+        print(f"{'tool':<16}{'set':<7}{'found':>12}{'period ok':>12}{'covered':>9}{'FP bp/Mb':>10}{'FP calls/Mb':>12}{'over bp':>9}")
         for (label, s), g in sorted(agg.items(), key=lambda kv: ([l for l, _ in tools].index(kv[0][0]), kv[0][1])):
             n = g[0]
             fb = flank_bp * (n / len(truth)) / 1e6
-            f.write(f"{label}\t{s}\t{n}\t{g[1]}\t{g[2]}\t{g[5] / n:.3f}\t{g[3] / fb:.1f}\t{g[4] / fb:.2f}\n")
-            print(f"{label:<16}{s:<7}{g[1]:>6}/{n:<5}{g[2]:>6}/{n:<5}{g[5] / n:>9.3f}{g[3] / fb:>10.1f}{g[4] / fb:>12.2f}")
+            ov = g[6] / max(g[1], 1)
+            f.write(f"{label}\t{s}\t{n}\t{g[1]}\t{g[2]}\t{g[5] / n:.3f}\t{g[3] / fb:.1f}\t{g[4] / fb:.2f}\t{ov:.1f}\n")
+            print(f"{label:<16}{s:<7}{g[1]:>6}/{n:<5}{g[2]:>6}/{n:<5}{g[5] / n:>9.3f}{g[3] / fb:>10.1f}{g[4] / fb:>12.2f}{ov:>9.1f}")
 
 
 if __name__ == "__main__":

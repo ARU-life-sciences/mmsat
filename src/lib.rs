@@ -73,6 +73,7 @@
 pub mod align;
 pub mod array;
 pub mod consensus;
+pub mod diverged;
 pub mod engine;
 pub mod family;
 pub mod fx;
@@ -87,6 +88,7 @@ pub mod short;
 pub mod wrap;
 
 pub use array::{AlnStats, Array, Detector, MonomerCopy};
+pub use diverged::DivergedParams;
 pub use engine::{Engine, Params, Report, SeqInfo, Timings, find_arrays};
 pub use family::Family;
 pub use hor::Hor;

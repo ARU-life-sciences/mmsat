@@ -14,7 +14,84 @@ pub enum Op {
 
 /// Global unit-cost alignment of `q` to `r`; returns the operations
 /// (query → reference). Codes above 3 never match.
+///
+/// Computed in a band of half-width k around the diagonal, doubled until
+/// the distance found is at most k. The result is the full DP's: a cell
+/// whose value is at most the distance d has all its optimal paths within
+/// d of the diagonal (each step off it costs 1), so every cell on the
+/// traceback, and every move that could tie there, has its exact value,
+/// while a cell outside the band could only offer d + 2 or more.
 pub fn global_ops(q: &[u8], r: &[u8]) -> Vec<Op> {
+    let (n, m) = (q.len(), r.len());
+    let mut k = (2 * n.abs_diff(m)).max(m / 8).max(8);
+    while 2 * k < m.max(n) {
+        if let Some(ops) = banded_ops(q, r, k) {
+            return ops;
+        }
+        k *= 2;
+    }
+    full_ops(q, r)
+}
+
+/// [`global_ops`] in the band |i − j| <= k; None when the distance
+/// exceeds k (k >= |n − m|).
+fn banded_ops(q: &[u8], r: &[u8], k: usize) -> Option<Vec<Op>> {
+    const INF: u32 = u32::MAX / 2;
+    let (n, m) = (q.len(), r.len());
+    debug_assert!(k >= n.abs_diff(m));
+    let w = m + 1;
+    let mut tb = vec![0u8; (n + 1) * w];
+    let mut prev = vec![INF; w];
+    let mut cur = vec![INF; w];
+    for (j, v) in prev.iter_mut().enumerate().take(k.min(m) + 1) {
+        *v = j as u32;
+    }
+    for t in tb.iter_mut().take(k.min(m) + 1).skip(1) {
+        *t = 2;
+    }
+    for i in 1..=n {
+        let lo = i.saturating_sub(k);
+        let hi = (i + k).min(m);
+        let row = &mut tb[i * w..(i + 1) * w];
+        let j0 = if lo == 0 {
+            cur[0] = i as u32;
+            row[0] = 1;
+            1
+        } else {
+            cur[lo - 1] = INF;
+            lo
+        };
+        let qc = q[i - 1];
+        for j in j0..=hi {
+            let diag = prev[j - 1] + (qc != r[j - 1] || qc > 3) as u32;
+            let up = prev[j] + 1;
+            let left = cur[j - 1] + 1;
+            let (mut b, mut t) = (diag, 0u8);
+            if up < b {
+                b = up;
+                t = 1;
+            }
+            if left < b {
+                b = left;
+                t = 2;
+            }
+            cur[j] = b;
+            row[j] = t;
+        }
+        // the next row reads one cell past this band
+        if hi < m {
+            cur[hi + 1] = INF;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    if prev[m] as usize > k {
+        return None;
+    }
+    Some(traceback(&tb, n, m))
+}
+
+/// [`global_ops`] over the whole matrix.
+fn full_ops(q: &[u8], r: &[u8]) -> Vec<Op> {
     let (n, m) = (q.len(), r.len());
     let w = m + 1;
     let mut tb = vec![0u8; (n + 1) * w];
@@ -46,6 +123,12 @@ pub fn global_ops(q: &[u8], r: &[u8]) -> Vec<Op> {
         }
         std::mem::swap(&mut prev, &mut cur);
     }
+    traceback(&tb, n, m)
+}
+
+/// Operations from the pointer matrix of [`banded_ops`] or [`full_ops`].
+fn traceback(tb: &[u8], n: usize, m: usize) -> Vec<Op> {
+    let w = m + 1;
     let (mut i, mut j) = (n, m);
     let mut ops = Vec::with_capacity(n + m);
     while i > 0 || j > 0 {
@@ -206,6 +289,42 @@ mod tests {
                 }
                 assert_eq!(search(&p, &t).0, brute_search(&p, &t), "m={m}");
             }
+        }
+    }
+
+    /// The banded alignment returns exactly the full DP's operations, at
+    /// every divergence and length difference.
+    #[test]
+    fn banded_global_ops_match_full() {
+        let mut seed = 0x9e37_79b9u64;
+        for case in 0..3000 {
+            let m = 1 + (xs(&mut seed) % 400) as usize;
+            let r: Vec<u8> = (0..m).map(|_| (xs(&mut seed) % 4) as u8).collect();
+            let rate = (case % 10) as u64 * 6; // 0 to 54% edits
+            let mut q = Vec::new();
+            for &b in &r {
+                let x = xs(&mut seed) % 100;
+                if x < rate / 2 {
+                    q.push((xs(&mut seed) % 5) as u8); // N now and then
+                } else if x < rate * 3 / 4 {
+                } else if x < rate {
+                    q.extend([b, (xs(&mut seed) % 4) as u8]);
+                } else {
+                    q.push(b);
+                }
+            }
+            if case % 7 == 0 {
+                q.extend((0..(xs(&mut seed) % 50)).map(|_| (xs(&mut seed) % 4) as u8));
+            }
+            if case % 3 == 1 && q.len() >= 10 {
+                // a block deleted mid-way and made up at the end: the path
+                // leaves the diagonal by the block's length while n ≈ m
+                let l = 1 + (xs(&mut seed) as usize) % (q.len() / 3);
+                let at = q.len() / 3;
+                q.drain(at..at + l);
+                q.extend((0..l).map(|_| (xs(&mut seed) % 4) as u8));
+            }
+            assert_eq!(global_ops(&q, &r), full_ops(&q, &r), "case {case}: n={} m={m}", q.len());
         }
     }
 

@@ -16,6 +16,16 @@ on Lustre (`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench`), not i
   `period_ok` (a call covering ≥ half with the planted period; exact below 10 bp, else within 2%),
   end error, and false-positive bp and calls in the flanks; writes `.cases.tsv` and `.summary.tsv`.
 - `ano2bed.awk`: FasTAN `.1ano` (via `ONEview`) to BED (from cdet).
+- `agree.py OUTPREFIX LABEL=CALLS...`: agreement between call sets on a real genome (no truth): per
+  pair and period class, the share of A's bp inside B's calls and of A's calls at least half covered,
+  and whether B has the same period or a multiple. Agreement is not accuracy.
+- `trf_windows.sh setup|run|merge`: TRF in overlapping 1 Mb windows as an LSF array, for genomes it
+  can't finish whole (Kew-1 stalls for over 12 h on the 3.6 Mb chr3 centromere array, see below). Each
+  element runs a group of windows (`setup FASTA OUTDIR 1000000 10000 20`) to keep the file count
+  down; `merge` stitches arrays cut at window ends back into consecutive pieces and writes
+  `trf.calls.tsv` (run_tools.sh columns) and `windows.time.tsv` (TRF time and peak RSS per window).
+  On Kew-1 chr1 and chr2 it reproduces the whole-chromosome run: chr2 base for base, chr1 99.8%
+  (the rest is where a 2.8 Mb centromere array is cut differently).
 
 ## Typical run
 ```sh

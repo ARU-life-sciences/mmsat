@@ -56,6 +56,20 @@ pub enum Detector {
     Satellite,
     /// The short-period detector ([`crate::short`]).
     Short,
+    /// The neighbour-copy detector ([`crate::diverged`]): diverged arrays
+    /// and arrays too short for the satellite engine.
+    Diverged,
+}
+
+impl Detector {
+    /// Lower-case name, as in the arrays table.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Detector::Satellite => "satellite",
+            Detector::Short => "short",
+            Detector::Diverged => "diverged",
+        }
+    }
 }
 
 /// Alignment counts of an array against its consensus (TRF's statistics).
@@ -472,7 +486,10 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
     let scores: Vec<f64> = copies.iter().map(|c| copy_score(c, p)).collect();
     let mut out = Vec::new();
     for (i0, i1) in max_segments(&scores) {
-        let cs = &copies[i0..i1];
+        let mut cs = copies[i0..i1].to_vec();
+        if p.trim_ends {
+            trim_edges(s, &mut cs, &cons);
+        }
         let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
         if cs.len() < p.min_copies || en - st < p.min_len {
             continue;
@@ -485,8 +502,8 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
             consensus_family: Vec::new(),
             hor_unit: hor_unit.clone(),
             period_est: est,
-            copies: cs.to_vec(),
-            score: scores[i0..i1].iter().sum(),
+            score: cs.iter().map(|c| copy_score(c, p)).sum(),
+            copies: cs,
             family: usize::MAX,
             strand: true,
             hor: None,
@@ -496,6 +513,60 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
         });
     }
     out
+}
+
+/// Trims the first and last copies to where they stop matching the
+/// consensus. Copies are cut at consensus position 0, so the second copy's
+/// start and the last copy's start are anchors: a banded X-drop alignment
+/// (match +2, mismatch and indel −3) runs from each through the edge copy,
+/// backwards and forwards, and the copy ends where it scores best.
+fn trim_edges(s: &[u8], cs: &mut Vec<MonomerCopy>, cons: &[u8]) {
+    let m = cons.len();
+    let half = crate::diverged::half_band(m);
+    if cs.len() < 2 || 2 * half + 1 >= m {
+        return;
+    }
+    let sp = crate::short::ShortParams {
+        match_score: 2,
+        mismatch: crate::short::POLISH_PENALTY,
+        indel: crate::short::POLISH_PENALTY,
+        ..Default::default()
+    };
+    let edits = |steps: &[crate::short::Step], text: &[u8], cons: &[u8]| -> u32 {
+        steps
+            .iter()
+            .filter(|st| match **st {
+                crate::short::Step::Diag(i, j) => text[i as usize] != cons[j as usize],
+                _ => true,
+            })
+            .count() as u32
+    };
+    // first copy: backwards from the second copy's start
+    let (a, b) = (cs[0].start as usize, cs[1].start as usize);
+    if b > a {
+        let rt: Vec<u8> = s[a..b].iter().rev().copied().collect();
+        let rc: Vec<u8> = cons.iter().rev().copied().collect();
+        let (_, steps) = crate::diverged::wrap_extend(&rt, &rc, &sp, half);
+        let ext = steps.iter().filter(|st| !matches!(st, crate::short::Step::Del(..))).count();
+        cs[0].start = (b - ext) as u32;
+        cs[0].cost = edits(&steps, &rt, &rc);
+    }
+    // last copy: forwards from its start
+    let l = cs.len() - 1;
+    let (a, b) = (cs[l].start as usize, cs[l].end as usize);
+    if b > a {
+        let (_, steps) = crate::diverged::wrap_extend(&s[a..b], cons, &sp, half);
+        let ext = steps.iter().filter(|st| !matches!(st, crate::short::Step::Del(..))).count();
+        cs[l].end = (a + ext) as u32;
+        cs[l].cost = edits(&steps, &s[a..b], cons);
+    }
+    // an edge copy with nothing left goes
+    if cs.last().is_some_and(|c| c.end <= c.start) {
+        cs.pop();
+    }
+    if cs.first().is_some_and(|c| c.end <= c.start) {
+        cs.remove(0);
+    }
 }
 
 fn overlaps(o: &BTreeMap<usize, usize>, s: usize, e: usize) -> bool {
