@@ -9,10 +9,10 @@ mmsat is also the engine behind [cdet](https://github.com/ARU-life-sciences/cdet
 ## Install
 
 ```sh
-cargo install mmsat
+cargo install mmsat --locked
 ```
 
-From 0.2.0, each [GitHub release](https://github.com/ARU-life-sciences/mmsat/releases) also has binaries for Linux (x86_64), macOS (arm64 and x86_64) and Windows.
+`--locked` builds with the dependency versions mmsat was tested with. From 0.2.1, each [GitHub release](https://github.com/ARU-life-sciences/mmsat/releases) also has binaries for Linux (x86_64), macOS (arm64 and x86_64) and Windows.
 
 ## Use
 

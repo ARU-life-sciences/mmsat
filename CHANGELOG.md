@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (Hakea)
+
+Release binaries for Linux, macOS and Windows; no change to the code or its output.
+
+- `Cargo.lock` holds libdeflate (used by mmft to read gzip) at 1.26.1. libdeflate-sys 1.27.0 does not compile with MSVC ("C atomics require C11 or later"; [libdeflater#60](https://github.com/libdeflater/libdeflater/issues/60)), so the 0.2.0 Windows build failed and 0.2.0 has no GitHub release. `cargo install mmsat --locked`, which the README now gives, uses the pinned version.
+
 ## 0.2.0 (Kyhosia)
 
 Tandem arrays of every period, 1 bp to 10 kb, and a command to find them.
