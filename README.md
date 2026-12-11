@@ -99,8 +99,11 @@ Planted arrays between random flanks (`bench/planted.py`): 336 long arrays (peri
 | mmsat 0.2 | 293 | 291 | 522 | 518 | 44 |
 | TRF 4.09 (`2 7 7 80 10 50 2000`) | 167 | 164 | 522 | 511 | 64 |
 | FasTAN 0.8 | 230 | 203 | 464 | 404 | 8.5 |
+| TRASH_2 (735bb6e, defaults) | 109 | 107 | 71 | 69 | 23,532 |
 
 Most of the difference on long arrays is at high divergence: at 25% and 30% mmsat has the right period in 36 and 25 of 48 arrays, FasTAN in 1 and 0, TRF in none. FasTAN 0.8 ends every array one unit short (fixed after its 0.8 release), which costs it coverage but not finds.
+
+TRASH_2 looks for satellites: periods 7 to 1,000 bp, in 1,111 bp windows whose 10-mers recur. Its false-positive bases are its array ends, which stop at window edges, 1.5 kb past the planted array on average for long arrays; it makes no call away from a planted array. On the 126 planted arrays it is designed for (periods 7–1,000, at least 2,222 bp long), it has the right period for 49 (65 with `-m 2000`), against 124 for mmsat, 80 for FasTAN and 65 for TRF. Its first pass never flags 70 of the 75 it misses, mostly at 15% divergence and over, or at a 1 kb period, where a window holds about one copy. It took 5 min on 4 cores for the 12.7 Mb planted set, where mmsat takes 6 s on 2 threads (`bench/trash2/run_trash2.sh`).
 
 ## Speed and memory
 

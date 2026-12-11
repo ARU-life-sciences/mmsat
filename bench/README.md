@@ -12,6 +12,11 @@ on Lustre (`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench`), not i
 - `run_tools.sh FASTA OUTDIR THREADS TOOL...`: runs `trf`, `fastan` or `mmsat:LABEL:BIN[:ARGS]` with
   `/usr/bin/time -v`, and writes `LABEL.calls.tsv` (seq, start, end, period, score). TRF gets gzip input
   decompressed to node-local scratch. Run it as an LSF job (`bq`), with `TMPDIR=/tmp`.
+- `trash2/run_trash2.sh FASTA OUT CORES LABEL[=ARGS]...`: TRASH_2 (vlothec/TRASH_2 @735bb6edfd) in a throwaway
+  conda env built in node-local /tmp from cdet's `comparators/trash2/env_explicit.txt`, once per LABEL
+  (e.g. `trash2 'trash2m2000=-m 2000'`); writes TRASH_2's files to `OUT/LABEL/` and `OUT/LABEL.calls.tsv`
+  (its 1-based arrays as BED-style starts, period = `top_N`). The planted runs are in
+  `$B/planted/trash2/` (5 min for the defaults on 4 cores).
 - `evaluate.py TRUTH OUTPREFIX LABEL=CALLS...`: per case `covered`, `found` (≥ half covered),
   `period_ok` (a call covering ≥ half with the planted period; exact below 10 bp, else within 2%),
   end error, and false-positive bp and calls in the flanks; writes `.cases.tsv` and `.summary.tsv`.
