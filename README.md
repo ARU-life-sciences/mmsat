@@ -38,6 +38,14 @@ The options:
 
 Sequences may be up to 4,294,967,295 bp long. Results do not depend on the thread count or the batch size. `mmsat find --help` describes the outputs and the exit status (0 success, 1 error, 2 bad arguments).
 
+### Analyses
+
+Three analyses run once the families are known, each only when asked for. They never change the tables above, and each writes a table of its own. The ideas come from TRASH_2 (MIT licence); the methods are mmsat's own.
+
+- `--family-divergence` writes `out.divergence.tsv`: each array's copies against its family's consensus as well as its own, so arrays that have drifted from the rest of their family stand out (with `--monomers`, each copy's too). In *A. thaliana* Kew-1, the 149 CEN178 arrays' copies are on average 0.920 identical to their own consensus and 0.880 to the family's; 49 arrays differ by more than 0.05.
+- `--templates known.fa` names families after known repeats (`out.templates.tsv`): the template closest to the family consensus by exact circular edit distance, over every rotation and both strands, at identity 0.7 or more. CEN178 (GenBank X04322.1) names all 149 Kew-1 arrays; human alpha satellite (Dfam ALR) names six CHM13 families.
+- `--hor-pairs` finds runs of at least 10 monomers that match another run monomer by monomer (at most 3% differences each): within an array, which gives its HORs, between arrays and between chromosomes, as direct copies (`parallel`, arrays on the same strand) or inversions (`inverted`, opposite strands). `out.hor_pairs.tsv` lists the runs and `out.hor_summary.tsv` gathers them by array pair and shift. In CHM13 the shifts within alpha-satellite arrays are multiples of the known HOR lengths (12 monomers on chrX, 6 on chr7, 16 on chr17, 34 on chrY), and between chromosomes the HORs shared by chr13 and chr21, and by chr14 and chr22, stand out. On CHM13 it adds 2% to the run time and writes 6.4 million runs (83 MB gzipped).
+
 ## Library
 
 ```rust,no_run
