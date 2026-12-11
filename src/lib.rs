@@ -114,6 +114,46 @@
 //! - Results are deterministic, and do not depend on the thread count or on
 //!   how sequences are split into batches.
 //!
+//! # Analyses
+//!
+//! Three analyses run once the families are known, each only when asked for
+//! in [`Params::analyses`] ([`Analyses`]). They never change the arrays or
+//! families, and fill fields of the [`Report`] that are `None` otherwise:
+//! - `family_divergence`: each copy aligned once more, to its family's
+//!   consensus in the array's strand and phase ([`Report::divergence`]: an
+//!   [`ArrayDivergence`] per array, with each copy's edits);
+//! - `templates` ([`TemplateParams`]): each family named after the known
+//!   repeat its consensus is closest to, by exact circular edit distance
+//!   over every rotation and both strands ([`Report::templates`],
+//!   [`Report::template_of`]); [`read_templates`] reads them from a FASTA;
+//! - `hor_pairs` ([`HorPairParams`]): runs of monomers that match another
+//!   run one to one, in the same order on the same strand or in reverse
+//!   order on the other (an inversion), within and between arrays and
+//!   sequences ([`Report::hor_pairs`]: [`HorPairs`], read as [`HorPair`]s,
+//!   or by array pair and shift with [`HorPairs::summary`]).
+//!
+//! ```
+//! use mmsat::{Analyses, HorPairParams, Params, Template, TemplateParams};
+//!
+//! let p = Params {
+//!     analyses: Analyses {
+//!         family_divergence: true,
+//!         templates: Some(TemplateParams {
+//!             // or mmsat::read_templates("templates.fa")?
+//!             templates: vec![Template::from_ascii("sat1", b"ACGTTGCAAGTCCATGGATCCATTGCA")],
+//!             ..TemplateParams::default()
+//!         }),
+//!         hor_pairs: Some(HorPairParams::default()),
+//!     },
+//!     ..Params::default()
+//! };
+//! # let _ = p;
+//! ```
+//!
+//! [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#analyses)
+//! defines what each reports. The idea of all three comes from TRASH_2 (MIT
+//! licence, © 2024 TRASH); the methods are mmsat's own.
+//!
 //! # Recipes
 //!
 //! **The satellite engine alone, as mmsat 0.1** (for cdet, or tables
@@ -121,7 +161,10 @@
 //!
 //! **Tables as the `mmsat` command writes them**: [`report::write_bed`],
 //! [`report::write_arrays`], [`report::write_families`] and
-//! [`report::write_monomers`] take any [`std::io::Write`].
+//! [`report::write_monomers`] take any [`std::io::Write`]; with the
+//! analyses, [`report::write_divergence`], [`report::write_templates`],
+//! [`report::write_hor_pairs`], [`report::write_hor_summary`] and
+//! [`report::write_monomers_family`].
 //!
 //! **Only some arrays**: [`Report::arrays_by`] (one detector),
 //! [`Report::arrays_on`] (one sequence), or filter `arrays` directly, for
@@ -175,8 +218,8 @@
 //! # Stability
 //!
 //! The items re-exported at the crate root, the fields of [`Params`],
-//! [`Array`], [`Family`], [`Hor`] and [`Report`], and the table formats in
-//! [`report`] are the interface: while mmsat is 0.x, they change only in a
+//! [`Array`], [`Family`], [`Hor`], [`Report`] and the analyses' types, and
+//! the table formats in [`report`] are the interface: while mmsat is 0.x, they change only in a
 //! minor release (0.2 → 0.3), with a note in the changelog. New `Params`
 //! fields come with defaults, so build `Params` from a preset with `..`.
 //! The modules below are public as building blocks, and may change in any
@@ -210,18 +253,30 @@
 //!    consensuses, each family named by its least rotation over both
 //!    strands; diverged arrays find their candidate families through a
 //!    k-mer index, short arrays by their canonical unit.
+//! 7. **Analyses**, when asked for ([`analyses`]): copies against their
+//!    family's consensus with a bit-parallel aligner ([`align::Profile`]);
+//!    template names by exact circular edit distance ([`templates`]); HOR
+//!    pairs on monomers packed as bit-planes, compared by XOR and popcount
+//!    among candidates from pigeonhole bands ([`hor_pairs`]).
 //!
 //! # Building blocks
 //!
 //! The smaller pieces are public for reuse:
 //! - [`align::search`], a bit-parallel semi-global edit distance, and
 //!   [`align::search_within`], the same with a cost cut-off;
+//! - [`align::Profile`], bit-parallel global or end-free alignment with a
+//!   traceback, and [`align::circular_start`], an exact circular alignment;
+//! - [`templates::circular_distance`], the exact least edit distance over
+//!   rotations;
+//! - [`hor_pairs::find_runs`], runs of paired monomers in a
+//!   [`hor_pairs::MonomerSet`];
 //! - [`segment::max_segments`], the Ruzzo–Tompa maximal scoring
 //!   subsequences;
 //! - [`kmer::PrevScanner`], previous-occurrence distances of k-mers;
 //! - [`seq`]: encoding, reverse complements and canonical rotations.
 
 pub mod align;
+pub mod analyses;
 pub mod array;
 pub mod consensus;
 pub mod diverged;
@@ -229,26 +284,32 @@ pub mod engine;
 pub mod family;
 pub mod fx;
 pub mod hor;
+pub mod hor_pairs;
 #[cfg(feature = "fasta")]
 pub mod input;
 pub mod kmer;
+pub mod packed;
 pub mod period;
 pub mod report;
 pub mod scan;
 pub mod segment;
 pub mod seq;
 pub mod short;
+pub mod templates;
 pub mod wrap;
 
+pub use analyses::{Analyses, ArrayDivergence, Block, HorPair, HorPairSummary, HorPairs};
 pub use array::{AlnStats, Array, CopySummary, Detector, MonomerCopy};
 pub use diverged::DivergedParams;
 pub use engine::{Engine, Params, Report, SeqInfo, Summary, Timings, find_arrays};
 pub use family::Family;
 pub use hor::Hor;
+pub use hor_pairs::HorPairParams;
 #[cfg(feature = "fasta")]
-pub use input::{ReadOptions, find_file, find_file_with};
+pub use input::{ReadOptions, find_file, find_file_with, read_templates};
 pub use seq::Sequence;
 pub use short::ShortParams;
+pub use templates::{Template, TemplateHit, TemplateParams};
 
 // compile the README's examples as doctests
 #[doc = include_str!("../README.md")]

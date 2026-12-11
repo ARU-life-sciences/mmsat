@@ -197,3 +197,113 @@ fn satellites_only_runs_the_satellite_engine_alone() {
     let rows: Vec<&str> = t[0].lines().skip(1).collect();
     assert!(!rows.is_empty() && rows.iter().all(|l| l.ends_with("\tsatellite")), "{}", t[0]);
 }
+
+/// `mmsat find` with `extra`, `--json` and `-j 2`: (exit code, stdout, stderr).
+fn run(input: &str, out: &Path, extra: &[&str]) -> (Option<i32>, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_mmsat"))
+        .args(["find", input, "--json", "-j", "2", "-o"])
+        .arg(out)
+        .args(extra)
+        .output()
+        .unwrap();
+    (o.status.code(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+}
+
+#[test]
+fn analyses_write_their_tables_and_leave_the_rest() {
+    let d = dir();
+    let input = d.join("an.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    // the 178 bp satellite of `records`, rotated and reverse complemented
+    let mut r = Rng(0xc11);
+    r.seq(10_000);
+    let mono = r.seq(178);
+    let mut t: Vec<u8> = mono[40..].iter().chain(&mono[..40]).rev().copied().collect();
+    for c in t.iter_mut() {
+        *c = match *c {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        };
+    }
+    let tmpl = d.join("an_templates.fa");
+    std::fs::write(&tmpl, [b">sat178 from the test\n".as_slice(), &t, b"\n>unrelated\nACGTTGCAACGT\n"].concat()).unwrap();
+    let path = |x: &Path| x.to_str().unwrap().to_owned();
+    let (code, plain_json, _) = run(&path(&input), &d.join("an_plain"), &[]);
+    assert_eq!(code, Some(0));
+    for key in ["divergence", "templates", "hor_pairs", "named_families", "hor_pair_runs"] {
+        assert!(!plain_json.contains(&format!("\"{key}\"")), "{key} in {plain_json}");
+    }
+    let out = d.join("an_all");
+    let args = ["--family-divergence", "--templates", &path(&tmpl), "--hor-pairs", "--monomers"];
+    let (code, json, err) = run(&path(&input), &out, &args);
+    assert_eq!(code, Some(0), "{err}");
+    let read = |p: &Path, suf: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suf);
+        std::fs::read_to_string(s).unwrap()
+    };
+    let plain = d.join("an_plain");
+    for suf in [".arrays.tsv", ".families.tsv", ".tandem.bed"] {
+        assert_eq!(read(&out, suf), read(&plain, suf), "{suf}");
+    }
+    // the JSON line gains the analyses' keys, and nothing else changes
+    let strip = |j: &str, p: &Path| {
+        let s = j.replace(&path(p), "PREFIX");
+        let cut = s.find(",\"seconds\":").unwrap();
+        s[..cut].to_string()
+    };
+    let (a, b) = (strip(&json, &out), strip(&plain_json, &plain));
+    let removed = a
+        .replace(",\"divergence\":\"PREFIX.divergence.tsv\",\"templates\":\"PREFIX.templates.tsv\",\"hor_pairs\":\"PREFIX.hor_pairs.tsv\",\"hor_summary\":\"PREFIX.hor_summary.tsv\"", "")
+        .replace(&format!(",\"named_families\":{}", json_num(&json, "named_families")), "")
+        .replace(&format!(",\"hor_pair_runs\":{}", json_num(&json, "hor_pair_runs")), "")
+        .replace("\"monomers\":\"PREFIX.monomers.tsv\"", "\"monomers\":null");
+    assert_eq!(removed, b);
+    // templates: the 178 bp family, named, an exact match (on whichever
+    // strand its canonical consensus reads the template)
+    let templates = read(&out, ".templates.tsv");
+    let rows: Vec<Vec<&str>> = templates.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), json_num(&json, "named_families"));
+    assert!(rows.iter().any(|r| r[1] == "sat178" && r[2] == "1.0000" && r[3] == "0" && r[6] == "178"), "{templates}");
+    assert!(rows.iter().all(|r| r[1] != "unrelated"));
+    // divergence: one row per array; monomers: a family_identity column
+    let arrays = read(&out, ".arrays.tsv");
+    assert_eq!(read(&out, ".divergence.tsv").lines().count(), arrays.lines().count());
+    let monomers = read(&out, ".monomers.tsv");
+    assert!(monomers.starts_with("#seq\tstart\tend\tarray\tidentity\tfamily_identity\n"));
+    assert!(monomers.lines().skip(1).all(|l| l.split('\t').count() == 6 && !l.ends_with("NA")));
+    // HOR pairs: as many rows as the JSON says (the test data has no HOR)
+    assert_eq!(read(&out, ".hor_pairs.tsv").lines().count() - 1, json_num(&json, "hor_pair_runs"));
+    assert!(read(&out, ".hor_summary.tsv").starts_with(mmsat::report::HOR_SUMMARY_HEADER));
+}
+
+#[test]
+fn analyses_reject_bad_arguments() {
+    let d = dir();
+    let input = d.join("bad.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let inp = input.to_str().unwrap();
+    for bad in [
+        &["--hor-pairs", "--hor-pairs-div", "1"][..],
+        &["--hor-pairs", "--hor-pairs-div", "-0.1"],
+        &["--hor-pairs", "--hor-pairs-min", "0"],
+        &["--template-identity", "0"],
+        &["--template-identity", "1.5"],
+    ] {
+        let (code, out, _) = run(inp, &d.join("bad"), bad);
+        assert_eq!(code, Some(2), "{bad:?}");
+        assert!(out.is_empty());
+    }
+    // a templates file that cannot be read, or holds nothing: an error
+    // before the genome is read
+    let (code, _, err) = run(inp, &d.join("bad"), &["--templates", "/nonexistent/t.fa"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("/nonexistent/t.fa"), "{err}");
+    let empty = d.join("empty_templates.fa");
+    std::fs::write(&empty, b">nothing\n\n").unwrap();
+    let (code, _, err) = run(inp, &d.join("bad"), &["--templates", empty.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no template sequences"), "{err}");
+}

@@ -131,6 +131,28 @@ pub fn read_into(path: impl AsRef<Path>, engine: &mut Engine, o: &ReadOptions) -
     }
 }
 
+/// Reads known repeat consensuses for [`crate::TemplateParams`]: every
+/// record of a FASTA (or FASTQ, GenBank) file, named by its ID.
+///
+/// # Errors
+/// When the file cannot be read, or holds no sequence that is not empty.
+pub fn read_templates(path: impl AsRef<Path>) -> io::Result<Vec<crate::Template>> {
+    let path = path.as_ref();
+    let mut rd = mmft::open(path).map_err(|e| other(format!("opening {}: {e:#}", path.display())))?;
+    let mut out = Vec::new();
+    while let Some(rec) = rd.next().map_err(|e| other(format!("reading {}: {e:#}", path.display())))? {
+        let name = String::from_utf8_lossy(rec.id()).into_owned();
+        let bases: Vec<u8> = rec.raw.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !bases.is_empty() {
+            out.push(crate::Template::from_ascii(name, &bases));
+        }
+    }
+    if out.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: no template sequences", path.display())));
+    }
+    Ok(out)
+}
+
 fn other(msg: String) -> io::Error {
     io::Error::other(msg)
 }

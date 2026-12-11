@@ -9,6 +9,15 @@
 | `PREFIX.families.tsv` | family | total length, largest first |
 | `PREFIX.monomers.tsv` (`--monomers`) | monomer copy | array, then start |
 
+Three analyses run after the families are known, each only when asked for ([Analyses](#analyses)). They never change the four tables above, and each writes a table of its own:
+
+| File | One row per | Sorted by |
+|---|---|---|
+| `PREFIX.divergence.tsv` (`--family-divergence`) | array | as `arrays.tsv` |
+| `PREFIX.templates.tsv` (`--templates FASTA`) | family named after a template | as `families.tsv` |
+| `PREFIX.hor_pairs.tsv` (`--hor-pairs`) | run of paired monomers | family, then first block, then second |
+| `PREFIX.hor_summary.tsv` (`--hor-pairs`) | array pair, orientation and shift | family, first array, second array, orientation, shift |
+
 With `--json` it also prints a one-line JSON summary on stdout (below).
 
 Conventions shared by every table:
@@ -127,6 +136,110 @@ F1	5	175	1289730	1	53995	chr21	0.8205	0	AATGG
 
 Copies of an array are contiguous and in sequence order. The first and last copies may be partial. An array's rows number its `copies` value in `arrays.tsv`.
 
+With `--family-divergence` a sixth column follows:
+
+| # | Column | Meaning |
+|---|---|---|
+| 6 | `family_identity` | the copy's identity to its family's consensus, 4 decimals ([Family identity](#family-identity-prefixdivergencetsv)) |
+
+## Analyses
+
+`--family-divergence`, `--templates` and `--hor-pairs` each add a table. They run once the families are known, on the arrays as they are, so the arrays, families and BED are byte for byte what a run without them writes. The idea of all three comes from TRASH_2 (MIT licence, © 2024 TRASH); the methods are mmsat's own.
+
+### Family identity (`PREFIX.divergence.tsv`)
+
+Each copy is aligned once more, to its family's consensus: the consensus turned to the array's strand and rotated to where the array's own consensus starts (an exact circular alignment of the two consensuses finds that place). The copy keeps the cut it had, and aligns globally, except that the first copy may start, and the last end, anywhere in the consensus, as partial copies can. The identity is computed as above, against the family consensus. One row per array, in the order of `arrays.tsv`:
+
+| # | Column | Meaning |
+|---|---|---|
+| 1–3 | `seq`, `start`, `end` | the array, as in `arrays.tsv` |
+| 4 | `array` | `A…` |
+| 5 | `family` | `F…` |
+| 6 | `strand` | the array's strand relative to its family's consensus |
+| 7 | `copies` | copies in the array |
+| 8 | `identity` | length-weighted mean copy identity to the array's consensus (as in `arrays.tsv`) |
+| 9 | `identity_median` | median over interior copies, to the array's consensus (as in `arrays.tsv`) |
+| 10 | `cons_identity` | identity of the array's consensus to the family's: 1 − circular edit distance / longer length |
+| 11 | `family_identity` | length-weighted mean copy identity to the family's consensus |
+| 12 | `family_identity_median` | median over interior copies, to the family's consensus |
+
+`family_identity` well below `identity` marks an array that has drifted from its family: its copies agree with each other more than with the family's consensus.
+
+### Template names (`PREFIX.templates.tsv`)
+
+`--templates FASTA` names each family after the known repeat (template) its consensus is closest to, in any rotation and on either strand, so the same satellite gets the same name in every run and every genome. The distance is the exact circular edit distance: the least edit distance of the consensus to any rotation of the template or of its reverse complement. A family takes the template's name when
+
+    identity = 1 − distance / max(consensus length, template length) ≥ --template-identity (default 0.7)
+
+and the consensus length is within ±15% of the template's. Ties go to the higher identity, then the earlier template in the file, then the forward strand, then the smaller rotation. Arrays take their family's name.
+
+The default 0.7 is the identity at which arrays join one family, so a template names the families that would have joined a family it had founded. Unrelated sequence scores well below it: over every rotation and both strands, 2,000 random pairs of 150–200 bp (lengths within 15%) reached at most 0.56 at 50% AT, 0.58 at 64% AT and 0.61 at 75% AT, and human alpha satellite (Dfam DF000000029.4) against *A. thaliana* CEN178 (GenBank X04322.1) scores 0.49. TRASH_2 names arrays at distance up to 0.4 (identity 0.6), within reach of random AT-rich pairs.
+
+The FASTA may be plain or compressed; IUPAC codes other than ACGT count as N, which matches nothing. One row per named family, largest family first (families without a name are left out):
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `F…` |
+| 2 | `template` | the template's name (its FASTA ID) |
+| 3 | `identity` | as above, 4 decimals |
+| 4 | `distance` | circular edit distance |
+| 5 | `strand` | `+`: the consensus matches the template as given; `-`: its reverse complement |
+| 6 | `offset` | the rotation: the consensus's first base aligns to this position of the template (or of its reverse complement, for `-`), 0-based |
+| 7 | `cons_len` | family consensus length |
+| 8 | `template_len` | template length |
+| 9 | `arrays` | arrays in the family |
+| 10 | `total_bp` | their total length |
+
+### HOR pairs (`PREFIX.hor_pairs.tsv`, `PREFIX.hor_summary.tsv`)
+
+`--hor-pairs` finds runs of monomers that match another run monomer by monomer: within an array (higher-order repeats), between arrays of one sequence, and between sequences; a direct copy (`parallel`) or an inverted one (`inverted`). It covers every family whose consensus is 50 to 5,000 bp, and writes the runs (`hor_pairs.tsv`) and the runs gathered by array pair and alignment (`hor_summary.tsv`).
+
+Monomers are compared on their family's coordinates. Each copy's alignment to the family consensus (as for [family identity](#family-identity-prefixdivergencetsv)) puts a base, a deletion or nothing known at each consensus position, in the family's orientation (copies of arrays on the `-` strand are reverse complemented); inserted bases are left out. The copies are then cut again where the *family* consensus starts, so that every array's monomers begin at the same place in the repeat: an array of n copies gives n + 1 monomers, the first and last partial. Positions outside a partial monomer, and Ns, are unknown.
+
+Two monomers **pair** when they differ at no more than t = ⌊`--hor-pairs-div` × L⌋ of the L consensus positions (default 0.03: 5 of 171 bp). A deletion matches a deletion; an unknown position differs from everything, so partial monomers rarely pair. A **run** is a maximal series of pairs between neighbouring monomers of two arrays (or of one), where i and j count monomers in sequence order along each array:
+
+- `parallel`, between arrays on the same strand (or within one array): monomers i, i+1, i+2, … with j, j+1, j+2, …, as a duplication leaves them;
+- `inverted`, between arrays on opposite strands: monomers i, i+1, i+2, … with j, j−1, j−2, …, as an inversion leaves them (order and strand both reversed).
+
+Runs of at least `--hor-pairs-min` pairs (default 10) are reported, each once.
+
+Reversed order on one strand, or the same order on opposite strands, is no duplication or inversion and is not looked for. In an array whose monomers are all alike (no HOR), every monomer pairs with every other, so such runs would turn up along every diagonal of the comparison and mean nothing: in CHM13 they were 6.08 million of 42.7 million runs before this rule (at a minimum of 3), among them 4.97 million within single arrays and 487,432 "inverted" runs between a chr1 and a chr19 alpha-satellite array that are both on the `+` strand.
+
+**Strand convention.** Blocks are given on the forward strand of their sequences, and the order of monomers is their order along the sequence, after every monomer has been put in the family's orientation; `strand1` and `strand2` are the arrays' strands relative to the family consensus. `orientation` is `inverted` exactly when they differ.
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `F…` |
+| 2–4 | `seq1`, `start1`, `end1` | the first block: from the first base of its first monomer to the end of its last (0-based, half-open, forward strand) |
+| 5 | `array1` | `A…` |
+| 6 | `strand1` | its array's strand relative to the family consensus |
+| 7–11 | `seq2` … `strand2` | the second block, likewise |
+| 12 | `orientation` | `parallel` or `inverted` |
+| 13 | `monomers` | monomers in each block: pairs in the run |
+| 14 | `mismatches` | differences summed over the pairs |
+| 15 | `max_mismatches` | the most differences in one pair (at most t) |
+| 16 | `divergence` | mismatches / (monomers × family consensus length), 4 decimals |
+
+The first block comes first in the order of `arrays.tsv` (an earlier array, or earlier in the same array). Blocks are cut at the family consensus's start, so their ends need not match rows of `monomers.tsv`.
+
+Within an HOR array every copy of the HOR pairs with every other copy, so the table grows with the square of the number of HOR copies: CHM13 gives 6.4 million runs at the default minimum of 10 (83 MB gzipped; 42.7 million at a minimum of 3). Raise `--hor-pairs-min`, or lower `--hor-pairs-div`, for fewer; `hor_summary.tsv` is the compact view.
+
+**Summary** (`PREFIX.hor_summary.tsv`). The runs gathered by array pair, orientation and **shift**. Count each array's monomers from its start along the family consensus's orientation (from its last monomer, for an array on the `-` strand); a run whose k-th monomer in the first array pairs with the (k + shift)-th in the second has that shift, and all runs at one shift lie on one alignment of the two arrays. Within one array the shift is the distance between paired monomers: the HOR's length and its multiples. CHM13: 953,629 rows (19 MB gzipped).
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `F…` |
+| 2–4 | `seq1`, `start1`, `end1` | the first array's monomers in the runs: from the start of the first run's block to the end of the last (0-based, half-open, forward strand) |
+| 5–6 | `array1`, `strand1` | as in `hor_pairs.tsv` |
+| 7–11 | `seq2` … `strand2` | the second array's, likewise |
+| 12 | `orientation` | `parallel` or `inverted` |
+| 13 | `shift` | monomers from a monomer of the first array to its partner in the second, counted as above; positive within an array |
+| 14 | `runs` | runs at this shift |
+| 15 | `monomers` | monomer pairs summed over the runs |
+| 16 | `longest` | pairs in the longest run |
+| 17 | `mismatches` | differences summed over the pairs |
+| 18 | `divergence` | mismatches / (monomers × family consensus length), 4 decimals |
+
 ## JSON summary (`--json`)
 
 One object on one line on stdout; the table files are written as usual. Paths are as given on the command line.
@@ -168,6 +281,8 @@ One object on one line on stdout; the table files are written as usual. Paths ar
 | `families` | rows of `families.tsv` |
 | `satellites_only` | whether `--satellites-only` was given |
 | `threads`, `seconds` | threads used and wall-clock time |
+
+The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
 
 ## Exit status and messages
 

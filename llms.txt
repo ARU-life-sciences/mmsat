@@ -12,14 +12,21 @@ Facts to rely on:
 
 ## Command line
 
-`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100]`
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]]`
 
 Writes:
 
 - `PREFIX.tandem.bed`: BED6 (name = family, score 0-1000, strand relative to the family consensus), then period, copies, identity, cons_len.
 - `PREFIX.arrays.tsv`: columns seq, start, end, length, array, family, strand, period, cons_len, copies, identity, identity_median, hor_mult, hor_unit_bp, hor_fraction, hor_identity, gc, consensus, detector. `hor_mult` is 0 when there is no HOR.
 - `PREFIX.families.tsv`: columns family, cons_len, arrays, total_bp, seqs, largest_bp, largest_seq, identity, hor_arrays, consensus; largest family first.
-- `PREFIX.monomers.tsv` (with `--monomers`): columns seq, start, end, array, identity; one row per copy.
+- `PREFIX.monomers.tsv` (with `--monomers`): columns seq, start, end, array, identity; one row per copy. With `--family-divergence`, also family_identity.
+
+Analyses, each only when asked for; they never change the tables above:
+
+- `PREFIX.divergence.tsv` (`--family-divergence`): one row per array: seq, start, end, array, family, strand, copies, identity, identity_median, cons_identity, family_identity, family_identity_median. family_* is each copy's identity to the family consensus (aligned in the array's strand and phase).
+- `PREFIX.templates.tsv` (`--templates FASTA`): one row per family named after a known repeat: family, template, identity, distance, strand, offset, cons_len, template_len, arrays, total_bp. Exact circular edit distance over every rotation and both strands; identity = 1 - distance / longer length >= 0.7 and lengths within 15%.
+- `PREFIX.hor_pairs.tsv` (`--hor-pairs`): runs of >= 10 monomers matching another run monomer by monomer (each pair differs at <= 3% of the family consensus positions), within an array, between arrays and between sequences: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, monomers, mismatches, max_mismatches, divergence. `parallel` (same order) only between arrays on the same strand, `inverted` (reverse order, an inversion) only between arrays on opposite strands. Families with consensus 50-5,000 bp. Large for human: CHM13 gives 6.4 million rows (953,629 in the summary).
+- `PREFIX.hor_summary.tsv` (`--hor-pairs`): the runs by array pair, orientation and shift: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, shift, runs, monomers, longest, mismatches, divergence. Shift: monomers from a monomer of array1 to its partner in array2, each array counted along the family's orientation; within one array, the HOR length and its multiples.
 
 `--json` prints one line on stdout:
 
@@ -27,7 +34,8 @@ Writes:
 - `outputs`: `tandem_bed`, `arrays`, `families`, and `monomers` or null;
 - `sequences`, `bp`, `arrays`, `array_bp`, `covered_bp`;
 - `by_detector`: `satellite`, `short`, `diverged`;
-- `with_hor`, `families`, `satellites_only`, `threads`, `seconds`.
+- `with_hor`, `families`, `satellites_only`, `threads`, `seconds`;
+- only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, and `named_families`, `hor_pair_runs` after `families`.
 
 Every table has one header line starting with `#` (`#seq`, `#family`). `tail -n +2` skips it. `pandas.read_csv(path, sep='\t')` keeps it, so the first column is named `#seq` or `#family`. Don't pass `comment='#'`: that drops the header.
 
@@ -47,12 +55,14 @@ Add `mmsat = { version = "0.2", default-features = false, features = ["fasta"] }
   - `arrays: Vec<Array>`, sorted by seq and start;
   - `families: Vec<Family>`, largest first;
   - `summary() -> Summary` (counts per detector, `covered_bp`);
-  - `seq_name(&Array)`, `family_of(&Array)`, `arrays_by(Detector)`, `arrays_on(name)`.
+  - `seq_name(&Array)`, `family_of(&Array)`, `arrays_by(Detector)`, `arrays_on(name)`;
+  - with `Params::analyses` set: `divergence: Option<Vec<ArrayDivergence>>` (one per array), `templates: Option<Vec<Option<TemplateHit>>>` (one per family; `template_of(&Array)`), `hor_pairs: Option<HorPairs>` (`len()`, `iter()` and `of_family(f)` give `HorPair { family, a: Block, b: Block, monomers, inverted, mismatches, max_mismatches, unit_len }`; `summary()` gives `HorPairSummary { family, a, b, inverted, shift, runs, monomers, longest, mismatches, unit_len }`).
+- `Analyses { family_divergence: bool, templates: Option<TemplateParams>, hor_pairs: Option<HorPairParams> }`, all off by default. `mmsat::read_templates(path)` reads templates from a FASTA.
 - `Array`:
   - fields `seq` (index into `seqs`), `start`, `end`, `family` (index into `families`), `strand`, `detector`, `hor: Option<Hor>` (`mult`, `unit_bp`, `fraction`), `gc`, `score`;
   - methods `period()`, `n_copies()`, `identity()`, `identity_median()`, `consensus_seq()` (bases), `len()`.
 - Consensus fields (`consensus`, `consensus_family`, `Family::consensus`) are codes (A=0, C=1, G=2, T=3, other 4). Use the `*_seq()` methods for bases.
-- `mmsat::report::{write_bed, write_arrays, write_families, write_monomers}(&mut impl Write, &Report)` write the CLI's tables.
+- `mmsat::report::{write_bed, write_arrays, write_families, write_monomers}(&mut impl Write, &Report)` write the CLI's tables; `write_divergence`, `write_templates`, `write_hor_pairs`, `write_monomers_family` the analyses'.
 - Threads: everything runs on rayon's current pool. `rayon::ThreadPoolBuilder::new().num_threads(n).build()?.install(|| ...)` limits them.
 
 - [API documentation](https://docs.rs/mmsat): quick start, data model, recipes, stability policy.

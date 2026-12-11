@@ -359,10 +359,503 @@ pub fn circular(a: &[u8], b: &[u8]) -> (u32, usize) {
     (cost, start)
 }
 
+/// Which ends of the reference are free in [`Profile::cost`]: the query is
+/// always aligned whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    /// all of the reference
+    Global,
+    /// a suffix of the reference (its start is free)
+    FreeStart,
+    /// a prefix of the reference (its end is free)
+    FreeEnd,
+    /// any substring of the reference
+    Infix,
+}
+
+/// A reference prepared for bit-parallel unit-cost alignment of queries to
+/// it (Myers 1999, Hyyrö's multi-word form): O(|query| · ⌈|reference|/64⌉)
+/// a query. Codes above 3 never match.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    r: Vec<u8>,
+    w: usize,
+    peq: Vec<u64>,
+    high: u64,
+}
+
+/// One Myers/Hyyrö column step over `pv.len()` words with the top-row
+/// horizontal delta `hin`; returns the delta out of the last row.
+#[inline(always)]
+fn col_step(pv: &mut [u64], mv: &mut [u64], eq: &[u64], hin: i32, high: u64) -> i32 {
+    let w = pv.len();
+    let mut h = hin;
+    for b in 0..w {
+        let e = eq[b];
+        let (p, mm) = (pv[b], mv[b]);
+        let xv = e | mm;
+        let eh = if h < 0 { e | 1 } else { e };
+        let xh = ((eh & p).wrapping_add(p) ^ p) | eh;
+        let mut ph = mm | !(xh | p);
+        let mut mh = p & xh;
+        let top = if b + 1 == w { high } else { 1u64 << 63 };
+        let hout = if ph & top != 0 {
+            1
+        } else if mh & top != 0 {
+            -1
+        } else {
+            0
+        };
+        ph <<= 1;
+        mh <<= 1;
+        if h > 0 {
+            ph |= 1;
+        } else if h < 0 {
+            mh |= 1;
+        }
+        pv[b] = mh | !(xv | ph);
+        mv[b] = ph & xv;
+        h = hout;
+    }
+    h
+}
+
+/// Sum of the vertical deltas over rows 1..=i of a column.
+#[inline]
+fn col_prefix(pv: &[u64], mv: &[u64], i: usize) -> i64 {
+    let (full, rem) = (i / 64, i % 64);
+    let mut s = 0i64;
+    for b in 0..full {
+        s += pv[b].count_ones() as i64 - mv[b].count_ones() as i64;
+    }
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1;
+        s += (pv[full] & mask).count_ones() as i64 - (mv[full] & mask).count_ones() as i64;
+    }
+    s
+}
+
+/// Vertical delta at row i (1-based) of a column.
+#[inline]
+fn col_dv(pv: &[u64], mv: &[u64], i: usize) -> i64 {
+    let (b, bit) = ((i - 1) / 64, (i - 1) % 64);
+    ((pv[b] >> bit) & 1) as i64 - ((mv[b] >> bit) & 1) as i64
+}
+
+impl Profile {
+    /// The reference `r` (codes).
+    pub fn new(r: &[u8]) -> Self {
+        let m = r.len();
+        let w = m.div_ceil(64).max(1);
+        let mut peq = vec![0u64; 5 * w]; // row 4 (N) stays empty
+        for (i, &c) in r.iter().enumerate() {
+            if c < 4 {
+                peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let high = if m == 0 { 1 } else { 1u64 << ((m - 1) % 64) };
+        Self { r: r.to_vec(), w, peq, high }
+    }
+
+    /// Length of the reference.
+    pub fn len(&self) -> usize {
+        self.r.len()
+    }
+
+    /// True for an empty reference.
+    pub fn is_empty(&self) -> bool {
+        self.r.is_empty()
+    }
+
+    fn eq(&self, c: u8) -> &[u64] {
+        let c = c.min(4) as usize;
+        &self.peq[c * self.w..(c + 1) * self.w]
+    }
+
+    /// Unit-cost edit distance of all of `q` to the reference, with the
+    /// reference's `ends` free.
+    pub fn cost(&self, q: &[u8], ends: Ends) -> u32 {
+        let m = self.r.len();
+        let n = q.len();
+        if m == 0 {
+            return n as u32;
+        }
+        let free_start = matches!(ends, Ends::FreeStart | Ends::Infix);
+        let free_end = matches!(ends, Ends::FreeEnd | Ends::Infix);
+        let w = self.w;
+        // columns of up to 512 rows on the stack (copies are aligned one
+        // by one, millions of them)
+        let mut stack = [0u64; 16];
+        let mut heap = Vec::new();
+        let (pv, mv) = if w <= 8 {
+            stack[..2 * w].split_at_mut(w)
+        } else {
+            heap.resize(2 * w, 0u64);
+            heap.split_at_mut(w)
+        };
+        pv.fill(if free_start { 0 } else { !0u64 });
+        // D[m][0]: m, or 0 when the reference's start is free
+        let mut score: i64 = if free_start { 0 } else { m as i64 };
+        for &c in q {
+            score += col_step(pv, mv, self.eq(c), 1, self.high) as i64;
+        }
+        if !free_end {
+            return score as u32;
+        }
+        // min over rows of the last column: D[0][n] = n, then the deltas
+        let mut acc = n as i64;
+        let mut best = acc;
+        for i in 1..=m {
+            acc += col_dv(pv, mv, i);
+            best = best.min(acc);
+        }
+        best as u32
+    }
+
+    /// Unit-cost alignment of all of `q` to the reference, with the
+    /// reference's `ends` free, and its traceback: `f(i, Some(j))` for
+    /// reference base i aligned to query base j (match or mismatch),
+    /// `f(i, None)` for reference base i deleted, in decreasing i;
+    /// reference bases left out at a free end are not reported, nor are
+    /// query bases inserted. Returns the cost ([`Profile::cost`]). Ties go
+    /// to a match, then a deletion; at a free end, to the longer alignment.
+    /// `cols` is scratch space (two words per 64 reference bases per query
+    /// base).
+    pub fn align(&self, q: &[u8], ends: Ends, cols: &mut Vec<u64>, mut f: impl FnMut(usize, Option<usize>)) -> u32 {
+        let (m, n, w) = (self.r.len(), q.len(), self.w);
+        if m == 0 {
+            return n as u32;
+        }
+        let free_start = matches!(ends, Ends::FreeStart | Ends::Infix);
+        let free_end = matches!(ends, Ends::FreeEnd | Ends::Infix);
+        cols.clear();
+        cols.resize(2 * w * (n + 1), 0);
+        if !free_start {
+            cols[..w].fill(!0u64); // column 0: D[i][0] = i
+        }
+        for j in 1..=n {
+            let (prev, cur) = cols.split_at_mut(2 * w * j);
+            let (pp, pm) = prev[2 * w * (j - 1)..].split_at(w);
+            let (cp, cm) = cur[..2 * w].split_at_mut(w);
+            cp.copy_from_slice(pp);
+            cm.copy_from_slice(pm);
+            col_step(cp, cm, self.eq(q[j - 1]), 1, self.high);
+        }
+        let col = |j: usize| -> (&[u64], &[u64]) { cols[2 * w * j..2 * w * (j + 1)].split_at(w) };
+        // D[i][j] = j + (deltas of column j over rows 1..=i)
+        let d = |i: usize, j: usize| -> i64 {
+            let (p, mm) = col(j);
+            j as i64 + col_prefix(p, mm, i)
+        };
+        let (mut i, mut v) = (m, d(m, n));
+        if free_end {
+            let (p, mm) = col(n);
+            let mut acc = n as i64;
+            let mut best = (acc, 0usize);
+            for r in 1..=m {
+                acc += col_dv(p, mm, r);
+                if acc <= best.0 {
+                    best = (acc, r);
+                }
+            }
+            (v, i) = best;
+        }
+        let cost = v as u32;
+        let mut j = n;
+        while i > 0 {
+            if j == 0 {
+                if free_start {
+                    break;
+                }
+                i -= 1;
+                f(i, None);
+                continue;
+            }
+            let diag = d(i - 1, j - 1);
+            let c = q[j - 1];
+            if diag + (c != self.r[i - 1] || c > 3) as i64 == v {
+                i -= 1;
+                j -= 1;
+                f(i, Some(j));
+                v = diag;
+                continue;
+            }
+            let (cp, cm) = col(j);
+            let up = v - col_dv(cp, cm, i);
+            if up + 1 == v {
+                i -= 1;
+                f(i, None);
+                v = up;
+            } else {
+                // a query base inserted
+                j -= 1;
+                v -= 1;
+            }
+        }
+        cost
+    }
+
+    /// Search: for every end j (1-based) in `text`, the least cost of
+    /// aligning the whole reference to a substring of `text` ending there,
+    /// pushed to `out` in order. With `anchored` the substring must start
+    /// at text position 0 (so `out[j - 1]` is the edit distance to
+    /// `text[..j]`).
+    pub fn scores(&self, text: &[u8], anchored: bool, out: &mut Vec<u32>) {
+        let m = self.r.len();
+        out.clear();
+        if m == 0 {
+            out.extend((1..=text.len()).map(|j| if anchored { j as u32 } else { 0 }));
+            return;
+        }
+        let mut pv = vec![!0u64; self.w];
+        let mut mv = vec![0u64; self.w];
+        let mut score = m as i64;
+        let hin = i32::from(anchored);
+        for &c in text {
+            score += col_step(&mut pv, &mut mv, self.eq(c), hin, self.high) as i64;
+            out.push(score as u32);
+        }
+    }
+}
+
+/// The least-cost alignment of all of `a` to `b` read circularly (a
+/// substring of b repeated): its cost, and the position in `b` where it
+/// starts (where `a[0]` falls, or the base after a leading insertion).
+/// The cost is [`circular`]'s; the start is exact, where `circular` gives
+/// the end minus `a.len()`. Ties go to the earliest end, then to the span
+/// closest to `a.len()`.
+pub fn circular_start(a: &[u8], b: &[u8]) -> (u32, usize) {
+    if b.is_empty() || a.is_empty() {
+        return (a.len() as u32, 0);
+    }
+    let mut bb = Vec::with_capacity(2 * b.len() + a.len());
+    while bb.len() < b.len() + a.len() + a.len() / 4 + 1 {
+        bb.extend_from_slice(b);
+    }
+    let mut sc = Vec::new();
+    Profile::new(a).scores(&bb, false, &mut sc);
+    let (mut cost, mut end) = (u32::MAX, 0);
+    for (j, &s) in sc.iter().enumerate() {
+        if s < cost {
+            (cost, end) = (s, j + 1);
+        }
+    }
+    // the start: the reversed `a` anchored at the end, over spans up to
+    // a.len() + cost (a longer span costs more than `cost`)
+    let ra: Vec<u8> = a.iter().rev().copied().collect();
+    let span = (a.len() + cost as usize).min(end);
+    let rt: Vec<u8> = bb[end - span..end].iter().rev().copied().collect();
+    Profile::new(&ra).scores(&rt, true, &mut sc);
+    let mut best = (u32::MAX, usize::MAX, 0usize);
+    for (j, &s) in sc.iter().enumerate() {
+        let len = j + 1;
+        let key = (s, len.abs_diff(a.len()));
+        if key < (best.0, best.1) {
+            best = (s, key.1, len);
+        }
+    }
+    debug_assert_eq!(best.0, cost);
+    (cost, (end - best.2) % b.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seq::encode;
+    use crate::seq::{encode, rotate};
+
+    /// Unit-cost DP of all of `q` against `r` with the reference's ends
+    /// free as `ends` says.
+    fn dp_cost(q: &[u8], r: &[u8], ends: Ends) -> u32 {
+        let (n, m) = (q.len(), r.len());
+        let free_start = matches!(ends, Ends::FreeStart | Ends::Infix);
+        let free_end = matches!(ends, Ends::FreeEnd | Ends::Infix);
+        // rows: reference, columns: query
+        let mut d = vec![vec![0u32; n + 1]; m + 1];
+        for (j, x) in d[0].iter_mut().enumerate() {
+            *x = j as u32;
+        }
+        for i in 1..=m {
+            d[i][0] = if free_start { 0 } else { i as u32 };
+            for j in 1..=n {
+                let mis = (q[j - 1] != r[i - 1] || q[j - 1] > 3) as u32;
+                d[i][j] = (d[i - 1][j - 1] + mis).min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+            }
+        }
+        if free_end { (0..=m).map(|i| d[i][n]).min().unwrap() } else { d[m][n] }
+    }
+
+    #[test]
+    fn profile_costs_match_dp() {
+        let mut x = 0xa11_9e5u64;
+        for case in 0..3000 {
+            let m = (xs(&mut x) % 200) as usize;
+            let r: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let mut q: Vec<u8> = Vec::new();
+            let rate = case % 40;
+            for &b in &r {
+                match xs(&mut x) % 100 {
+                    v if v < rate / 2 => q.push((xs(&mut x) % 5) as u8),
+                    v if v < rate * 3 / 4 => {}
+                    v if v < rate => q.extend([b, (xs(&mut x) % 4) as u8]),
+                    _ => q.push(b),
+                }
+            }
+            match case % 4 {
+                1 => q.drain(..q.len() / 3).for_each(drop),
+                2 => q.truncate(q.len() * 2 / 3),
+                _ => {}
+            }
+            let p = Profile::new(&r);
+            let mut cols = Vec::new();
+            for ends in [Ends::Global, Ends::FreeStart, Ends::FreeEnd, Ends::Infix] {
+                let want = dp_cost(&q, &r, ends);
+                assert_eq!(p.cost(&q, ends), want, "case {case}, {ends:?}, m {m}, n {}", q.len());
+                // the traceback has the same cost, every query base once in
+                // order, and reference rows in one block that reaches the
+                // ends that are not free
+                let (mut cost, mut aligned) = (0u32, 0usize);
+                let mut rows: Vec<usize> = Vec::new();
+                let mut last_j: Option<usize> = None;
+                let got = p.align(&q, ends, &mut cols, |i, j| {
+                    rows.push(i);
+                    match j {
+                        Some(j) => {
+                            assert!(last_j.is_none_or(|l| j < l), "case {case}");
+                            last_j = Some(j);
+                            aligned += 1;
+                            cost += (q[j] != r[i] || q[j] > 3) as u32;
+                        }
+                        None => cost += 1,
+                    }
+                });
+                assert_eq!(got, want, "case {case}, {ends:?}");
+                assert_eq!(got, cost + (q.len() - aligned) as u32, "case {case}, {ends:?}");
+                assert!(rows.windows(2).all(|w| w[1] + 1 == w[0]), "case {case}, {ends:?}");
+                if let (Some(&hi), Some(&lo)) = (rows.first(), rows.last()) {
+                    if !matches!(ends, Ends::FreeEnd | Ends::Infix) {
+                        assert_eq!(hi + 1, m, "case {case}, {ends:?}");
+                    }
+                    if !matches!(ends, Ends::FreeStart | Ends::Infix) {
+                        assert_eq!(lo, 0, "case {case}, {ends:?}");
+                    }
+                } else {
+                    assert!(m == 0 || ends != Ends::Global);
+                }
+            }
+            // column scores: free start is search, anchored is prefix distance
+            let mut sc = Vec::new();
+            p.scores(&q, true, &mut sc);
+            for (j, &s) in sc.iter().enumerate() {
+                assert_eq!(s, edit_distance(&q[..=j], &r), "case {case}");
+            }
+            p.scores(&q, false, &mut sc);
+            for (j, &s) in sc.iter().enumerate().step_by(7).filter(|_| case % 16 == 0) {
+                let best = (0..=j + 1).map(|i| edit_distance(&q[i..=j], &r)).min().unwrap();
+                assert_eq!(s, best, "case {case}");
+            }
+        }
+    }
+
+    /// The traceback of a full DP matrix with [`Profile::align`]'s rules:
+    /// the end row (last, or the last of the least at a free end), then a
+    /// match first, a deletion next, an insertion last.
+    fn dp_path(q: &[u8], r: &[u8], ends: Ends) -> Vec<(usize, Option<usize>)> {
+        let (n, m) = (q.len(), r.len());
+        let free_start = matches!(ends, Ends::FreeStart | Ends::Infix);
+        let free_end = matches!(ends, Ends::FreeEnd | Ends::Infix);
+        let mut d = vec![vec![0i64; n + 1]; m + 1];
+        for (j, x) in d[0].iter_mut().enumerate() {
+            *x = j as i64;
+        }
+        for i in 1..=m {
+            d[i][0] = if free_start { 0 } else { i as i64 };
+            for j in 1..=n {
+                let mis = (q[j - 1] != r[i - 1] || q[j - 1] > 3) as i64;
+                d[i][j] = (d[i - 1][j - 1] + mis).min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+            }
+        }
+        let mut i = m;
+        if free_end {
+            for r in 0..=m {
+                if d[r][n] <= d[i][n] {
+                    i = r;
+                }
+            }
+        }
+        let (mut j, mut path) = (n, Vec::new());
+        while i > 0 {
+            if j == 0 {
+                if free_start {
+                    break;
+                }
+                i -= 1;
+                path.push((i, None));
+            } else if d[i - 1][j - 1] + (q[j - 1] != r[i - 1] || q[j - 1] > 3) as i64 == d[i][j] {
+                i -= 1;
+                j -= 1;
+                path.push((i, Some(j)));
+            } else if d[i - 1][j] + 1 == d[i][j] {
+                i -= 1;
+                path.push((i, None));
+            } else {
+                j -= 1;
+            }
+        }
+        path
+    }
+
+    #[test]
+    fn traceback_follows_the_dp_path() {
+        let mut x = 0x7ace_bac4u64;
+        let mut cols = Vec::new();
+        for case in 0..2000 {
+            let m = (xs(&mut x) % 150) as usize;
+            let r: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let mut q: Vec<u8> = Vec::new();
+            let rate = case % 30;
+            for &b in &r {
+                match xs(&mut x) % 100 {
+                    v if v < rate / 2 => q.push((xs(&mut x) % 5) as u8),
+                    v if v < rate * 3 / 4 => {}
+                    v if v < rate => q.extend([b, (xs(&mut x) % 4) as u8]),
+                    _ => q.push(b),
+                }
+            }
+            if case % 3 == 1 {
+                q.drain(..q.len() / 4);
+            }
+            let p = Profile::new(&r);
+            for ends in [Ends::Global, Ends::FreeStart, Ends::FreeEnd, Ends::Infix] {
+                let mut got = Vec::new();
+                p.align(&q, ends, &mut cols, |i, j| got.push((i, j)));
+                assert_eq!(got, dp_path(&q, &r, ends), "case {case}, {ends:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn circular_start_is_exact() {
+        let mut x = 0x5eed_c1c5u64;
+        for case in 0..400 {
+            let m = 5 + (xs(&mut x) % 120) as usize;
+            let b: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let rot = (xs(&mut x) % m as u64) as usize;
+            let mut a = rotate(&b, rot);
+            for _ in 0..case % 6 {
+                let p = (xs(&mut x) as usize) % a.len();
+                a[p] = (xs(&mut x) % 4) as u8;
+            }
+            let (cost, start) = circular_start(&a, &b);
+            assert_eq!(cost, circular(&a, &b).0, "case {case}");
+            // the alignment from `start` over the doubled text costs `cost`
+            let bb: Vec<u8> = b.iter().chain(&b).chain(&b).copied().collect();
+            let best = (start..bb.len()).map(|e| edit_distance(&a, &bb[start..e.max(start)])).min().unwrap();
+            assert_eq!(best, cost, "case {case}: start {start}, rot {rot}");
+            if case % 6 == 0 {
+                assert_eq!((cost, start), (0, rot), "case {case}");
+            }
+        }
+    }
 
     fn xs(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;

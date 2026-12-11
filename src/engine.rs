@@ -1,12 +1,15 @@
 //! The whole pipeline: scan, regions, arrays, overlaps, HORs, families.
 
+use crate::analyses::{self, Analyses, ArrayDivergence, HorPairs};
 use crate::array::{self, Array};
 use crate::diverged::{self, DivergedParams};
 use crate::family::{self, Family};
 use crate::hor;
+use crate::packed::Packed;
 use crate::scan;
 use crate::seq::Sequence;
 use crate::short::{self, ShortParams};
+use crate::templates::TemplateHit;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -56,6 +59,10 @@ pub struct Params {
     /// a batch's last stages leave idle start on the next batch, at the
     /// cost of holding two batches and their work (results never change)
     pub batches_in_flight: usize,
+    /// analyses run once families are known (family identity of every
+    /// copy, names from known repeats, HOR pairs); none by default, and
+    /// none changes the arrays or families
+    pub analyses: Analyses,
 }
 
 impl Default for Params {
@@ -78,6 +85,7 @@ impl Default for Params {
             diverged: Some(DivergedParams::default()),
             keep_copies: true,
             batches_in_flight: 1,
+            analyses: Analyses::default(),
         }
     }
 }
@@ -145,6 +153,13 @@ pub struct Timings {
     pub region_bp: usize,
     /// rough arrays given consensus and decomposition
     pub rough: usize,
+    /// [`Analyses`]: copies aligned to their family consensus (family
+    /// identity, and the projection for HOR pairs).
+    pub divergence_s: f64,
+    /// [`Analyses`]: families named after templates.
+    pub templates_s: f64,
+    /// [`Analyses`]: HOR pairs.
+    pub hor_pairs_s: f64,
 }
 
 /// Name and length of a sequence the engine has seen (its codes may be gone).
@@ -167,6 +182,15 @@ pub struct Report {
     pub families: Vec<Family>,
     /// Wall-clock time per stage.
     pub timings: Timings,
+    /// With [`Analyses::family_divergence`]: each array's copies against its
+    /// family's consensus, parallel to `arrays`.
+    pub divergence: Option<Vec<ArrayDivergence>>,
+    /// With [`Analyses::templates`]: each family's best template, parallel
+    /// to `families` (None where none matches).
+    pub templates: Option<Vec<Option<TemplateHit>>>,
+    /// With [`Analyses::hor_pairs`]: runs of monomers that pair with another
+    /// run, by family, then in order of the first block.
+    pub hor_pairs: Option<HorPairs>,
 }
 
 impl Report {
@@ -178,6 +202,11 @@ impl Report {
     /// The family an array belongs to.
     pub fn family_of(&self, a: &Array) -> &Family {
         &self.families[a.family]
+    }
+
+    /// The template an array's family is named after ([`Analyses::templates`]).
+    pub fn template_of(&self, a: &Array) -> Option<&TemplateHit> {
+        self.templates.as_ref()?.get(a.family)?.as_ref()
     }
 
     /// The arrays a detector found, in sequence order.
@@ -460,6 +489,8 @@ pub struct Engine {
     p: Params,
     seqs: Vec<SeqInfo>,
     arrays: Vec<Array>,
+    /// with [`Analyses::needs_bases`]: each array's bases, parallel to `arrays`
+    bases: Vec<Packed>,
     timings: Timings,
     /// batches pushed by [`Engine::push_owned`] and not yet taken in
     done_tx: std::sync::mpsc::Sender<Done>,
@@ -467,15 +498,34 @@ pub struct Engine {
     in_flight: usize,
 }
 
-/// A batch's results: its arrays, timings, sequence count and length.
-type Done = (Vec<Array>, Timings, usize, usize);
+/// A batch's results: its arrays, timings, sequence count and length, and
+/// the arrays' bases when the analyses need them.
+type Done = (Vec<Array>, Timings, usize, usize, Vec<Packed>);
+
+/// The bases of every array (sequence indices offset by `offset`), packed,
+/// when `p`'s analyses need them; else nothing.
+fn pack_bases(arrays: &[Array], seqs: &[Sequence], offset: usize, p: &Params) -> Vec<Packed> {
+    if !p.analyses.needs_bases() {
+        return Vec::new();
+    }
+    arrays.par_iter().map(|a| Packed::new(&seqs[a.seq - offset].codes[a.start..a.end])).collect()
+}
 
 impl Engine {
     /// An engine with these settings and nothing pushed yet.
     pub fn new(p: Params) -> Self {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         since_start();
-        Self { p, seqs: Vec::new(), arrays: Vec::new(), timings: Timings::default(), done_tx, done_rx, in_flight: 0 }
+        Self {
+            p,
+            seqs: Vec::new(),
+            arrays: Vec::new(),
+            bases: Vec::new(),
+            timings: Timings::default(),
+            done_tx,
+            done_rx,
+            in_flight: 0,
+        }
     }
 
     /// Records a batch's sequences; returns the index of its first one.
@@ -499,7 +549,8 @@ impl Engine {
         let offset = self.register(batch_seqs);
         let (arrays, t) = batch(batch_seqs, offset, &self.p);
         let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
-        self.take_in((arrays, t, batch_seqs.len(), bp));
+        let bases = pack_bases(&arrays, batch_seqs, offset, &self.p);
+        self.take_in((arrays, t, batch_seqs.len(), bp, bases));
     }
 
     /// [`Engine::push`] for a batch handed over: it runs as a task on
@@ -526,10 +577,11 @@ impl Engine {
             arrays.shrink_to_fit();
             let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
             let n = batch_seqs.len();
+            let bases = pack_bases(&arrays, &batch_seqs, offset, &p);
             drop(batch_seqs);
             // the receiver lives as long as the engine, which waits for
             // every batch in flight
-            let _ = tx.send((arrays, t, n, bp));
+            let _ = tx.send((arrays, t, n, bp, bases));
         });
     }
 
@@ -539,7 +591,7 @@ impl Engine {
         self.take_in(done);
     }
 
-    fn take_in(&mut self, (mut arrays, t, n, bp): Done) {
+    fn take_in(&mut self, (mut arrays, t, n, bp, bases): Done) {
         if std::env::var_os("MMSAT_TIMING").is_some() {
             eprintln!(
                 "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
@@ -551,14 +603,17 @@ impl Engine {
                 t.short_s
             );
         }
+        // the analyses need the copies until finish
+        let keep = self.p.keep_copies || self.p.analyses.needs_bases();
         for a in arrays.iter_mut() {
-            if self.p.keep_copies {
+            if keep {
                 a.copies.shrink_to_fit();
             } else {
                 a.drop_copies();
             }
         }
         self.arrays.extend(arrays);
+        self.bases.extend(bases);
         self.timings.add(&t);
     }
 
@@ -571,12 +626,36 @@ impl Engine {
             eprintln!("families_start\t{:.1}s", since_start());
         }
         let mut arrays = self.arrays;
-        arrays.sort_by_key(|a| (a.seq, a.start));
+        let mut bases = self.bases;
+        if bases.is_empty() {
+            arrays.sort_by_key(|a| (a.seq, a.start));
+        } else {
+            // the same stable order, bases alongside
+            let mut idx: Vec<usize> = (0..arrays.len()).collect();
+            idx.sort_by_key(|&i| (arrays[i].seq, arrays[i].start));
+            let mut a: Vec<Option<Array>> = arrays.into_iter().map(Some).collect();
+            let mut b: Vec<Option<Packed>> = bases.into_iter().map(Some).collect();
+            arrays = idx.iter().map(|&i| a[i].take().expect("each array once")).collect();
+            bases = idx.iter().map(|&i| b[i].take().expect("each array once")).collect();
+        }
         let mut t = self.timings;
         let t3 = Instant::now();
         let families = family::cluster_all(&mut arrays, self.p.family_identity);
         t.families_s = t3.elapsed().as_secs_f64();
-        Report { seqs: self.seqs, arrays, families, timings: t }
+        let mut r = Report { seqs: self.seqs, arrays, families, timings: t, divergence: None, templates: None, hor_pairs: None };
+        if self.p.analyses.any() {
+            if std::env::var_os("MMSAT_TIMING").is_some() {
+                eprintln!("analyses_start\t{:.1}s", since_start());
+            }
+            let x = analyses::run(&r.arrays, &r.families, &bases, &self.p.analyses, self.p.keep_copies);
+            drop(bases);
+            (r.divergence, r.templates, r.hor_pairs) = (x.divergence, x.templates, x.hor_pairs);
+            (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s) = (x.divergence_s, x.templates_s, x.hor_pairs_s);
+            if !self.p.keep_copies {
+                r.arrays.par_iter_mut().for_each(|a| a.drop_copies());
+            }
+        }
+        r
     }
 }
 
