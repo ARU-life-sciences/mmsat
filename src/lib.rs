@@ -212,7 +212,7 @@
 //! - `cli` (default; implies `fasta`): the `mmsat` command (adds clap).
 //!
 //! A library user who reads files wants
-//! `mmsat = { version = "0.2", default-features = false, features = ["fasta"] }`,
+//! `mmsat = { version = "0.3", default-features = false, features = ["fasta"] }`,
 //! and one who has sequences in memory `default-features = false` alone.
 //!
 //! # Stability
@@ -220,7 +220,7 @@
 //! The items re-exported at the crate root, the fields of [`Params`],
 //! [`Array`], [`Family`], [`Hor`], [`Report`] and the analyses' types, and
 //! the table formats in [`report`] are the interface: while mmsat is 0.x, they change only in a
-//! minor release (0.2 → 0.3), with a note in the changelog. New `Params`
+//! minor release (0.3 → 0.4), with a note in the changelog. New `Params`
 //! fields come with defaults, so build `Params` from a preset with `..`.
 //! The modules below are public as building blocks, and may change in any
 //! release.

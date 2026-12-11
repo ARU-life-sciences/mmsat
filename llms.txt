@@ -44,7 +44,7 @@ Every table has one header line starting with `#` (`#seq`, `#family`). `tail -n 
 
 ## Rust library
 
-Add `mmsat = { version = "0.2", default-features = false, features = ["fasta"] }`. Drop `features` if the sequences are already in memory: the library then depends only on rayon.
+Add `mmsat = { version = "0.3", default-features = false, features = ["fasta"] }`. Drop `features` if the sequences are already in memory: the library then depends only on rayon.
 
 - `mmsat::find_file(path, &Params::default()) -> std::io::Result<Report>`: reads a file in 100 Mb batches and runs everything.
 - `mmsat::find_arrays(&[Sequence], &Params) -> Report`: for sequences in memory. `Sequence::from_ascii(name, bytes)` builds one.

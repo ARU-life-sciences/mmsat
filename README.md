@@ -84,7 +84,7 @@ mmsat::report::write_arrays(&mut std::io::stdout(), &report)?;
 `Params` holds every threshold and turns detectors off (`short: None`, `diverged: None`). `Params::satellites_only()` gives mmsat 0.1's satellite engine. Consensuses are held as codes; `Array::consensus_seq()` and `Family::consensus_seq()` give bases. The `mmsat` command is behind the default `cli` feature. A library that reads files needs only `fasta`:
 
 ```toml
-mmsat = { version = "0.2", default-features = false, features = ["fasta"] }
+mmsat = { version = "0.3", default-features = false, features = ["fasta"] }
 ```
 
 With `default-features = false` alone, the library depends only on rayon. The [API documentation](https://docs.rs/mmsat) has the data model, recipes (fewer threads, less memory, one detector) and what counts as a breaking change.

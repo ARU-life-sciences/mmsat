@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (Pteropepon)
 
 Three analyses after the families, each off unless asked for. They never change `arrays.tsv`, `families.tsv`, `tandem.bed` or the `--json` line, which stay byte for byte as 0.2.1 writes them (checked on *A. thaliana* Kew-1 and human CHM13). The ideas come from TRASH_2 (MIT licence, © 2024 TRASH); the methods and code are mmsat's own. [docs/output.md](docs/output.md#analyses) defines every new column.
 
@@ -9,6 +9,7 @@ Three analyses after the families, each off unless asked for. They never change 
 - `--hor-pairs` writes `PREFIX.hor_pairs.tsv`: runs of at least 10 monomers (`--hor-pairs-min`) that match another run one to one, each pair differing at no more than 3% of the family consensus (`--hor-pairs-div`), within arrays, between arrays and between sequences: in the same order between arrays on the same strand (a duplication), or in reverse order between arrays on opposite strands (an inversion). Reversed order on one strand is not reported: in homogeneous arrays it turns up everywhere and means nothing. It also writes `PREFIX.hor_summary.tsv`, the runs gathered by array pair, orientation and shift in monomers (within an array, the HOR's length and its multiples). Monomers are put on their family's coordinates, cut where the family consensus starts and packed as bit-planes; pairs are compared by XOR and popcount (AVX2 where present) among candidates from pigeonhole bands, from anchor rows only (1 in `--hor-pairs-min`), and no n × n matrix is built.
 - `--json` gains the new files under `outputs`, and `named_families` and `hor_pair_runs`, only when the analyses run.
 - Library: `Params::analyses` (`Analyses`, default off); `Report::divergence`, `Report::templates` (and `Report::template_of`), `Report::hor_pairs` (`HorPairs`); `Timings::divergence_s`, `templates_s` and `hor_pairs_s`; `read_templates`; `HorPairs::summary` (`HorPairSummary`); `report::write_divergence`, `write_templates`, `write_hor_pairs`, `write_hor_summary` and `write_monomers_family`; building blocks `align::Profile`, `align::circular_start`, `templates::circular_distance` and `hor_pairs::find_runs`. New fields in `Params`, `Report` and `Timings` make this a minor release (0.3.0).
+- README: TRASH_2 (735bb6e) joins TRF and FasTAN on the planted set; `bench/trash2/run_trash2.sh` runs it.
 
 ## 0.2.1 (Hakea)
 
