@@ -20,6 +20,22 @@ fn fastq() -> Vec<u8> {
     out
 }
 
+/// A table without its provenance line (`#mm {json}`, which names the command line and so
+/// differs between runs).
+fn body(text: String) -> String {
+    match text.strip_prefix("#mm ") {
+        Some(rest) => rest.split_once('\n').map_or(String::new(), |(_, b)| b.to_string()),
+        None => text,
+    }
+}
+
+/// PREFIX + suffix, read, without its provenance line.
+fn read_table(prefix: &Path, suffix: &str) -> String {
+    let mut p = prefix.as_os_str().to_owned();
+    p.push(suffix);
+    body(std::fs::read_to_string(p).unwrap())
+}
+
 fn dir() -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli");
     std::fs::create_dir_all(&d).unwrap();
@@ -38,12 +54,7 @@ fn find(input: &str, out: &Path, extra: &[&str], stdin: Option<&[u8]>) -> [Strin
     }
     let o = ch.wait_with_output().unwrap();
     assert!(o.status.success(), "mmsat find {input} failed: {}", String::from_utf8_lossy(&o.stderr));
-    let read = |suf: &str| {
-        let mut p = out.as_os_str().to_owned();
-        p.push(suf);
-        std::fs::read_to_string(p).unwrap()
-    };
-    [read(".arrays.tsv"), read(".tandem.bed"), read(".families.tsv")]
+    [read_table(out, ".arrays.tsv"), read_table(out, ".tandem.bed"), read_table(out, ".families.tsv")]
 }
 
 #[test]
@@ -80,7 +91,7 @@ fn monomers_have_one_row_per_copy() {
     std::fs::write(d.join("m.fa"), fasta(60, "\n")).unwrap();
     let t = find(d.join("m.fa").to_str().unwrap(), &d.join("m"), &["--monomers"], None);
     let copies: usize = t[0].lines().skip(1).map(|l| l.split('\t').nth(9).unwrap().parse::<usize>().unwrap()).sum();
-    let rows = std::fs::read_to_string(d.join("m.monomers.tsv")).unwrap().lines().skip(1).count();
+    let rows = read_table(&d.join("m"), ".monomers.tsv").lines().skip(1).count();
     assert!(copies > 0);
     assert_eq!(rows, copies);
 }
@@ -168,11 +179,7 @@ fn json_summary_matches_the_tables() {
     assert!(json.starts_with('{') && json.ends_with("}\n") && json.lines().count() == 1, "{json}");
     // the output path's quotes are escaped
     assert!(json.contains("j \\\"quoted\\\".arrays.tsv"), "{json}");
-    let read = |suf: &str| {
-        let mut p = out.as_os_str().to_owned();
-        p.push(suf);
-        std::fs::read_to_string(p).unwrap()
-    };
+    let read = |suf: &str| read_table(&out, suf);
     let arrays = read(".arrays.tsv");
     let rows: Vec<Vec<&str>> = arrays.lines().skip(1).map(|l| l.split('\t').collect()).collect();
     let count = |det: &str| rows.iter().filter(|r| r[18] == det).count();
@@ -239,11 +246,7 @@ fn analyses_write_their_tables_and_leave_the_rest() {
     let args = ["--family-divergence", "--templates", &path(&tmpl), "--hor-pairs", "--monomers"];
     let (code, json, err) = run(&path(&input), &out, &args);
     assert_eq!(code, Some(0), "{err}");
-    let read = |p: &Path, suf: &str| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(suf);
-        std::fs::read_to_string(s).unwrap()
-    };
+    let read = |p: &Path, suf: &str| read_table(p, suf);
     let plain = d.join("an_plain");
     for suf in [".arrays.tsv", ".families.tsv", ".tandem.bed"] {
         assert_eq!(read(&out, suf), read(&plain, suf), "{suf}");
@@ -306,4 +309,56 @@ fn analyses_reject_bad_arguments() {
     let (code, _, err) = run(inp, &d.join("bad"), &["--templates", empty.to_str().unwrap()]);
     assert_eq!(code, Some(1));
     assert!(err.contains("no template sequences"), "{err}");
+}
+
+/// Every table starts with mm-io's provenance line (`#mm {json}`) unless `--no-provenance` or
+/// `MM_NO_PROVENANCE=1` is given, and is otherwise unchanged; the `--json` line never has one;
+/// stderr is mm-io's run log (`-q` silent on success, `--log FILE` everything).
+#[test]
+fn tables_carry_a_provenance_line_and_stderr_is_the_run_log() {
+    let d = dir();
+    let input = d.join("p.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let inp = input.to_str().unwrap();
+    let raw = |prefix: &str, suf: &str| std::fs::read_to_string(d.join(format!("{prefix}{suf}"))).unwrap();
+    let suffixes = [".tandem.bed", ".arrays.tsv", ".families.tsv", ".monomers.tsv"];
+    let (code, json, err) = run(inp, &d.join("p_on"), &["--monomers"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(json.starts_with('{') && json.lines().count() == 1, "{json}");
+    for suf in suffixes {
+        let t = raw("p_on", suf);
+        let first = t.lines().next().unwrap();
+        assert!(first.starts_with("#mm {\"tool\":\"mmsat\",\"version\":\""), "{suf}: {first}");
+        assert!(first.contains("\"cmd\":[\"find\",") && first.contains(inp) && first.contains("\"fp\":\"xxh3:"), "{first}");
+        assert!(t.lines().nth(1).unwrap().starts_with('#'), "{suf}: no header after the provenance line");
+    }
+    let (code, _, _) = run(inp, &d.join("p_off"), &["--monomers", "--no-provenance"]);
+    assert_eq!(code, Some(0));
+    let o = Command::new(env!("CARGO_BIN_EXE_mmsat"))
+        .args(["find", inp, "-j", "2", "--monomers", "-o"])
+        .arg(d.join("p_env"))
+        .env("MM_NO_PROVENANCE", "1")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    for suf in suffixes {
+        let off = raw("p_off", suf);
+        assert!(!off.starts_with("#mm"), "{suf}");
+        assert_eq!(off, body(raw("p_on", suf)), "{suf}");
+        assert_eq!(raw("p_env", suf), off, "{suf} under MM_NO_PROVENANCE");
+    }
+    // the run log: a start line, steps and a summary
+    assert!(err.starts_with("mmsat ") && err.contains(" find · started ") && err.contains("\nmmsat done in "), "{err}");
+    assert!(err.contains(" arrays ("), "the counts of 0.3's summary line: {err}");
+    let (code, _, err) = run(inp, &d.join("p_q"), &["-q"]);
+    assert_eq!(code, Some(0));
+    assert!(err.is_empty(), "{err}");
+    let log = d.join("p.log");
+    let (code, _, err) = run(inp, &d.join("p_log"), &["-q", "--log", log.to_str().unwrap()]);
+    assert_eq!(code, Some(0));
+    assert!(err.is_empty(), "{err}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.starts_with("#mm {\"tool\":\"mmsat\""), "{text}");
+    // timing lines (MMSAT_TIMING's) are debug lines, which the run log file always has
+    assert!(text.contains("short_timing\t") && text.contains("mmsat done in "), "{text}");
 }

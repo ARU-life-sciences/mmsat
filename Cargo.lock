@@ -262,6 +262,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae336933c20c187189c3236e42646b3ba224e36b144144b6045466fcde2cebf"
 dependencies = [
+ "clap",
  "libc",
  "libdeflater",
  "xxhash-rust",
@@ -288,6 +289,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
+ "mm-io",
  "mmft",
  "rayon",
 ]

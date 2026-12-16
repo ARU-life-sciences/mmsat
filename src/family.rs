@@ -386,7 +386,7 @@ fn assign_blocks(
         index.add(fi, &f.consensus);
     }
     index.crossed.clear();
-    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let timing = crate::timing::on();
     let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
     let (mut t_ser, mut t_new, mut t_found, mut n_newfits) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
     let (mut t_ahead, mut n_ahead, mut n_missed) = (std::time::Duration::ZERO, 0usize, 0usize);
@@ -504,14 +504,14 @@ fn assign_blocks(
         }
     }
     if timing {
-        eprintln!("families: candidates and fits on all threads {:.2}s; {n_merge} merged, {n_redo} redone", t_par.as_secs_f64());
-        eprintln!(
+        crate::timing::line(format_args!("families: candidates and fits on all threads {:.2}s; {n_merge} merged, {n_redo} redone", t_par.as_secs_f64()));
+        crate::timing::line(format_args!(
             "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits); {n_blocks} blocks",
             t_ser.as_secs_f64(),
             t_new.as_secs_f64(),
             t_found.as_secs_f64(),
             t_ahead.as_secs_f64()
-        );
+        ));
     }
     (n_merge, n_redo)
 }
@@ -528,11 +528,11 @@ pub fn cluster_all(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
     let short_idx: Vec<usize> = (0..arrays.len()).filter(|&i| arrays[i].detector == Detector::Short).collect();
     // satellite families on a compact copy, then mapped back
     let mut sat: Vec<Array> = sat_idx.iter().map(|&i| arrays[i].clone()).collect();
-    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let timing = crate::timing::on();
     let t0 = std::time::Instant::now();
     let mut fams = cluster(&mut sat, min_identity);
     if timing {
-        eprintln!("families: {} satellite arrays into {} families in {:.2}s", sat.len(), fams.len(), t0.elapsed().as_secs_f64());
+        crate::timing::line(format_args!("families: {} satellite arrays into {} families in {:.2}s", sat.len(), fams.len(), t0.elapsed().as_secs_f64()));
     }
     let t1 = std::time::Instant::now();
     for (k, a) in sat.into_iter().enumerate() {
@@ -546,7 +546,7 @@ pub fn cluster_all(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
     let nf = fams.len();
     assign_indexed(arrays, &div_idx, &mut fams, min_identity);
     if timing {
-        eprintln!("families: {} diverged arrays, {} new families in {:.2}s", div_idx.len(), fams.len() - nf, t1.elapsed().as_secs_f64());
+        crate::timing::line(format_args!("families: {} diverged arrays, {} new families in {:.2}s", div_idx.len(), fams.len() - nf, t1.elapsed().as_secs_f64()));
     }
     let mut by_unit: HashMap<Vec<u8>, usize> = HashMap::new();
     for &i in &short_idx {

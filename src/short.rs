@@ -1379,7 +1379,7 @@ pub(crate) fn to_array(x: ShortArray, seq: usize, s: &[u8], detector: Detector) 
 /// its index. Runs on rayon's current pool.
 pub fn find(s: &[u8], seq: usize, p: &ShortParams) -> Vec<Array> {
     let debug = std::env::var_os("MMSAT_DEBUG").is_some();
-    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let timing = crate::timing::on();
     let t0 = std::time::Instant::now();
     let raw = candidates(s, p);
     let t1 = t0.elapsed().as_secs_f64();
@@ -1423,7 +1423,7 @@ pub fn find(s: &[u8], seq: usize, p: &ShortParams) -> Vec<Array> {
     found.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.cons == b.cons);
     let out: Vec<Array> = resolve(found, p).into_iter().map(|x| to_array(x, seq, s, Detector::Short)).collect();
     if timing {
-        eprintln!(
+        crate::timing::line(format_args!(
             "short_timing\tseq {seq}\t{} bp\tfilter {t1:.2}s ({n_raw} intervals)\tprune {:.2}s ({} kept)\talign {:.2}s ({n_found} arrays)\tresolve {:.2}s ({} kept)",
             s.len(),
             t2 - t1,
@@ -1431,7 +1431,7 @@ pub fn find(s: &[u8], seq: usize, p: &ShortParams) -> Vec<Array> {
             t3 - t2,
             t0.elapsed().as_secs_f64() - t3,
             out.len()
-        );
+        ));
     }
     out
 }

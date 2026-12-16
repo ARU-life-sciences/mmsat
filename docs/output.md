@@ -22,7 +22,7 @@ With `--json` it also prints a one-line JSON summary on stdout (below).
 
 Conventions shared by every table:
 
-- **Text format.** Tab-separated, with one header line starting with `#`. Sequence names are the FASTA IDs (the header up to the first space).
+- **Text format.** Tab-separated. The first line is the provenance line, `#mm {json}` ([below](#provenance-line)), then one header line starting with `#`. Sequence names are the FASTA IDs (the header up to the first space).
 - **Coordinates** are 0-based and half-open, as in BED: an array at `start = 100`, `end = 250` covers bases 101 to 250 in 1-based terms and is 150 bp long.
 - **IDs.** Arrays are numbered `A1`, `A2`, … in table order and families `F1`, `F2`, … in table order. These IDs link the tables to each other within one run. They are not stable between runs or genomes: to compare families across genomes, compare their consensuses (each family's consensus is canonical, see below).
 - **Overlaps.** Arrays from one detector never overlap. Arrays from different detectors can:
@@ -34,6 +34,25 @@ Conventions shared by every table:
   - `satellite` (the satellite engine): k-mer recurrence, any period up to 10 kb, long arrays (at least 1 kb and 3 copies by default). Only these arrays get higher-order-repeat (HOR) columns.
   - `short` (the short-period detector): periods 1 to 50 bp, aligned with TRF's scores (match +2, mismatch and indel −7).
   - `diverged` (the diverged-array detector): periods 20 bp to 10 kb, arrays of a few copies, or of copies too diverged for the k-mer scan (down to 60% identity), found by aligning the sequence with itself one period along (each copy only has to resemble its neighbour). It follows FasTAN's plan.
+
+## Provenance line
+
+Every table mmsat writes to a file starts with one line that says how it was made, the record every mm\* tool (mmft, mmhm, mmst, …) writes ([mm-io](https://crates.io/crates/mm-io)):
+
+```
+#mm {"tool":"mmsat","version":"0.4.0","git":"a1b2c3d4e5f6","cmd":["find","chm13.fa.gz","-o","chm13","-j","16"],"inputs":[{"path":"chm13.fa.gz","size":935099249,"fp":"xxh3:9f3c…"}]}
+```
+
+| Key | Meaning |
+|---|---|
+| `tool`, `version` | `mmsat` and its version |
+| `git` | the commit mmsat was built from (12 characters), with `-dirty` if the build had uncommitted changes; absent in a build from a plain tarball |
+| `cmd` | the arguments after the program name, as a JSON array |
+| `inputs` | the genome, and the `--templates` file when given: `path` as given, `abs` when that differs from the path as given, `size` in bytes and `fp`, an xxh3-64 fingerprint of the size and the first and last MiB (`xxh3full:`, the whole file, with `--provenance-full`); stdin is `{"path":"-"}` |
+
+It has no date, host or thread count, so the same build, arguments and inputs give the same bytes. `--no-provenance`, or `MM_NO_PROVENANCE=1` in the environment, leaves it out, and the tables are then byte for byte those of mmsat 0.3.
+
+Readers: bedtools (`sort`, `merge`, `maskfasta`, `intersect`), `sort -k1,1 -k2,2n`, `mmft mask -b`, tabix and DuckDB's `read_csv` take the line as they take the header line. pandas does not: use `pd.read_csv(path, sep="\t", skiprows=1)` (the header then names the first column `#seq` or `#family`), or `skiprows=0` for a table written with `--no-provenance`. `grep -v '^#'` drops both lines.
 
 ## Copy identity
 
@@ -242,7 +261,7 @@ Within an HOR array every copy of the HOR pairs with every other copy, so the ta
 
 ## JSON summary (`--json`)
 
-One object on one line on stdout; the table files are written as usual. Paths are as given on the command line.
+One object on one line on stdout, with no provenance line, so any JSON reader takes it as it is; the table files are written as usual. Paths are as given on the command line.
 
 ```json
 {
@@ -292,4 +311,24 @@ The analyses add keys only when they run, so without them the line is exactly as
 | 1 | an error: the input cannot be read or parsed, a sequence is longer than 4,294,967,295 bp, or an output cannot be written. The message on stderr names the file. |
 | 2 | bad command-line arguments |
 
-On success, stderr carries one summary line (sequences, arrays, families, time per stage). With `MMSAT_TIMING=1` it also gets per-batch and per-stage timing lines.
+stderr is the run log, in the form every mm\* tool writes:
+
+```
+mmsat 0.4.0 find · started 2026-12-16 10:03:15 UTC · 16 threads · chm13.fa.gz (935.1 MB)
+mmsat [0:00:00] finding tandem arrays in chm13.fa.gz, 100 Mb at a time
+mmsat [0:01:05] read 25 sequences, 3117292070 bp; grouping arrays into families
+mmsat [0:01:12] writing tables to chm13.*
+mmsat [0:01:13] 25 sequences, 3117292070 bp; 470866 arrays (…), … families; scan …s, arrays …s, HOR …s, diverged …s (… arrays), short …s (… arrays), families …s
+mmsat done in 73.2s · CPU 1101.4s · peak memory 9.8 GB
+```
+
+The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
+
+| Flag | Environment | Shows |
+|---|---|---|
+| `-q` | `MM_LOG=quiet` | warnings and errors only |
+| (none) | `MM_LOG=normal` | the lines above |
+| `-v` | `MM_LOG=verbose` | also each file written |
+| `-vv` | `MM_LOG=debug` | also timing lines: per batch, per stage, per sequence for the slow ones, and every 2 s the cores in use |
+
+`MMSAT_TIMING=1`, which printed the timing lines in 0.3, now sets `-vv`. `--log FILE` writes everything at the debug level, with clock times and the provenance line at the top, whatever stderr shows. Flags come before or after `find`: `mmsat -q find …` and `mmsat find … -q` are the same.

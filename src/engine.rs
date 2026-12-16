@@ -571,9 +571,7 @@ impl Engine {
         rayon::spawn(move || {
             let t0 = since_start();
             let (mut arrays, t) = batch(&batch_seqs, offset, &p);
-            if std::env::var_os("MMSAT_TIMING").is_some() {
-                eprintln!("batch_span\t{t0:.1}s\t{:.1}s\tseq {offset}", since_start());
-            }
+            crate::timing::timing!("batch_span\t{t0:.1}s\t{:.1}s\tseq {offset}", since_start());
             arrays.shrink_to_fit();
             let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
             let n = batch_seqs.len();
@@ -592,17 +590,15 @@ impl Engine {
     }
 
     fn take_in(&mut self, (mut arrays, t, n, bp, bases): Done) {
-        if std::env::var_os("MMSAT_TIMING").is_some() {
-            eprintln!(
-                "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
-                arrays.len(),
-                t.scan_s,
-                t.arrays_s,
-                t.hor_s,
-                t.diverged_s,
-                t.short_s
-            );
-        }
+        crate::timing::timing!(
+            "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
+            arrays.len(),
+            t.scan_s,
+            t.arrays_s,
+            t.hor_s,
+            t.diverged_s,
+            t.short_s
+        );
         // the analyses need the copies until finish
         let keep = self.p.keep_copies || self.p.analyses.needs_bases();
         for a in arrays.iter_mut() {
@@ -622,9 +618,7 @@ impl Engine {
         while self.in_flight > 0 {
             self.wait_one();
         }
-        if std::env::var_os("MMSAT_TIMING").is_some() {
-            eprintln!("families_start\t{:.1}s", since_start());
-        }
+        crate::timing::timing!("families_start\t{:.1}s", since_start());
         let mut arrays = self.arrays;
         let mut bases = self.bases;
         if bases.is_empty() {
@@ -644,9 +638,7 @@ impl Engine {
         t.families_s = t3.elapsed().as_secs_f64();
         let mut r = Report { seqs: self.seqs, arrays, families, timings: t, divergence: None, templates: None, hor_pairs: None };
         if self.p.analyses.any() {
-            if std::env::var_os("MMSAT_TIMING").is_some() {
-                eprintln!("analyses_start\t{:.1}s", since_start());
-            }
+            crate::timing::timing!("analyses_start\t{:.1}s", since_start());
             let x = analyses::run(&r.arrays, &r.families, &bases, &self.p.analyses, self.p.keep_copies);
             drop(bases);
             (r.divergence, r.templates, r.hor_pairs) = (x.divergence, x.templates, x.hor_pairs);

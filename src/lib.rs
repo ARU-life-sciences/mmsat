@@ -296,6 +296,7 @@ pub mod segment;
 pub mod seq;
 pub mod short;
 pub mod templates;
+mod timing;
 pub mod wrap;
 
 pub use analyses::{Analyses, ArrayDivergence, Block, HorPair, HorPairSummary, HorPairs};

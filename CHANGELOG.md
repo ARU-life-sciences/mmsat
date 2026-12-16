@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+An output change: every table now starts with a provenance line, so the next release is 0.4.0.
+
+- Every table and BED that `mmsat find` writes starts with `#mm {json}`, the provenance line of every mm\* tool (mm-io 0.2.1): tool, version, git commit, the command line, and each input's path, size and xxh3 fingerprint ([docs/output.md](docs/output.md#provenance-line)). The header line follows it. `--no-provenance` or `MM_NO_PROVENANCE=1` leaves it out, and the tables are then byte for byte those of 0.3.1; `--provenance-full` fingerprints whole input files. bedtools `sort`, `merge` and `maskfasta`, `sort -k1,1 -k2,2n` and `mmft mask -b` read the BED with the line in place. pandas needs `skiprows=1`. The `--json` line on stdout stays a bare JSON object, with no provenance line.
+- stderr is mm-io's run log: a start line, the steps, a line with what 0.3's one summary line held (sequences, arrays, families, time per stage), then wall time, CPU time and peak memory. `-q`, `-v`, `-vv`, `MM_LOG` and `--log FILE` set what it shows. The timing lines `MMSAT_TIMING=1` printed are debug lines (`-vv`, and always in `--log FILE`); `MMSAT_TIMING=1` still shows them. An error ends the log with `mmsat: error: …`, and the exit status is 1 as before.
+- Library: timing lines go to the program's mm-io run log when it has started one, else to stderr under `MMSAT_TIMING` as before. The `fasta` feature now depends on mm-io (which mmft already brought).
+
 ## 0.3.1 (Athalamia)
 
 A crash fix; output is otherwise unchanged.

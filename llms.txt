@@ -9,10 +9,11 @@ Facts to rely on:
 - Arrays from one detector never overlap, but arrays from different detectors can: a short array may be nested in a satellite array. Use `covered_bp` (JSON) or `bedtools merge` for the bases covered, not the sum of lengths.
 - Input: FASTA, FASTQ or GenBank, plain, gzip or BGZF; `-` reads stdin. zstd is not read. Sequences may be up to 4,294,967,295 bp long.
 - Exit status: 0 success; 1 error (message on stderr names the file); 2 bad arguments.
+- stderr is the run log (start line, steps, a line with the counts and time per stage, then wall time, CPU time and peak memory). `-q` quiet, `-v` details, `-vv` timing lines (also `MMSAT_TIMING=1`), `MM_LOG=quiet|normal|verbose|debug`, `--log FILE` everything to a file.
 
 ## Command line
 
-`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]]`
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--no-provenance] [-q | -v | -vv] [--log FILE]`
 
 Writes:
 
@@ -37,7 +38,7 @@ Analyses, each only when asked for; they never change the tables above:
 - `with_hor`, `families`, `satellites_only`, `threads`, `seconds`;
 - only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, and `named_families`, `hor_pair_runs` after `families`.
 
-Every table has one header line starting with `#` (`#seq`, `#family`). `tail -n +2` skips it. `pandas.read_csv(path, sep='\t')` keeps it, so the first column is named `#seq` or `#family`. Don't pass `comment='#'`: that drops the header.
+Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command line, input path, size and fingerprint), then one header line starting with `#` (`#seq`, `#family`). `--no-provenance` or `MM_NO_PROVENANCE=1` leaves the provenance line out (the tables are then byte for byte as mmsat 0.3 writes them). `grep -v '^#'` or `tail -n +3` skips both lines. Read with `pandas.read_csv(path, sep='\t', skiprows=1)` (`skiprows=0` without the provenance line), which keeps the header, so the first column is named `#seq` or `#family`. Don't pass `comment='#'`: that drops the header. bedtools, `sort -k1,1 -k2,2n` and `mmft mask -b` read the BED as it is. The `--json` line has no provenance line.
 
 - [Output reference](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md): every column, the identity and score definitions, the JSON keys, examples.
 - [README](https://github.com/ARU-life-sciences/mmsat/blob/main/README.md): install, method, accuracy and speed against TRF and FasTAN.

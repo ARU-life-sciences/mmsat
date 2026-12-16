@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use mmio::log::{self, Level, LogArgs, debug, detail, step};
 use mmsat::{Engine, Params};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -18,6 +19,8 @@ mmsat finds tandem arrays of periods 1 bp to 10 kb in genome assemblies, describ
 across sequences. `mmsat find --help` lists the outputs and their columns."
 )]
 struct Cli {
+    #[command(flatten)]
+    log: LogArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -46,8 +49,10 @@ PREFIX.templates.tsv  families named after known repeats (--templates FASTA)\n  
 PREFIX.hor_pairs.tsv  runs of monomers matching another run, parallel (same strand) or inverted\n                        \
 (opposite strands), within and between arrays and sequences (--hor-pairs)\n  \
 PREFIX.hor_summary.tsv the runs by array pair, orientation and shift in monomers (--hor-pairs)\n\n\
-Coordinates are 0-based and half-open, as in BED. Every column is described at \
-https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md";
+Coordinates are 0-based and half-open, as in BED. Every table starts with a provenance line, \
+`#mm {json}` (tool, version, git commit, command line, input fingerprints), then its header \
+line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. The --json line on stdout has none. \
+Every column is described at https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md";
 
 const FIND_AFTER: &str = "Examples:\n  \
 mmsat find genome.fa.gz -o out/genome -j 8\n  \
@@ -55,8 +60,12 @@ mmsat find genome.fa -o sat --satellites-only       # the satellite engine alone
 zcat genome.fa.gz | mmsat find - -o genome --json  # read stdin; a JSON summary on stdout\n  \
 mmsat find chm13.fa.gz -o chm13 --templates known.fa --hor-pairs --family-divergence\n\n\
 Exit status: 0 on success; 1 on an error (unreadable input, a sequence over 4,294,967,295 bp, an \
-output that cannot be written); 2 on bad arguments. A one-line summary goes to stderr; with \
---json, stdout holds only the JSON summary.";
+output that cannot be written); 2 on bad arguments. stderr is the run log: a start line, the \
+steps with their times (counts and time per stage once the arrays are found), then wall time, \
+CPU time and peak memory. -q leaves only warnings and errors, -v adds details, -vv timing lines \
+(as MMSAT_TIMING=1 does); MM_LOG=quiet|normal|verbose|debug sets the level for a whole \
+pipeline, and --log FILE keeps everything, with clock times. With --json, stdout holds only the \
+JSON summary.";
 
 #[derive(Args)]
 struct FindArgs {
@@ -119,6 +128,13 @@ struct FindArgs {
     /// Fewest consecutive monomer pairs in a reported run
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Analyses")]
     hor_pairs_min: u64,
+    /// Leave out the provenance line (#mm {json}) at the top of every table (also
+    /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3
+    #[arg(long, help_heading = "Provenance")]
+    no_provenance: bool,
+    /// Fingerprint whole input files in the provenance line, not just their first and last MiB
+    #[arg(long, help_heading = "Provenance")]
+    provenance_full: bool,
 }
 
 /// A number in (0, 1].
@@ -145,13 +161,33 @@ fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn create(prefix: &Path, suffix: &str) -> Result<BufWriter<File>> {
-    let p = with_suffix(prefix, suffix);
-    Ok(BufWriter::new(File::create(&p).with_context(|| format!("creating {}", p.display()))?))
+/// An output file: PREFIX + suffix, created, with the provenance line first when it is wanted
+/// (on, and a file: mm-io's rule).
+struct Out {
+    path: PathBuf,
+    w: BufWriter<File>,
 }
 
-/// With MMSAT_TIMING: every 2 s, the cores the process used since the
-/// last line (from /proc/self/stat), to see where threads sit idle.
+impl Out {
+    fn create(prefix: &Path, suffix: &str, prov: &mmio::Provenance) -> Result<Out> {
+        let path = with_suffix(prefix, suffix);
+        let mut w = BufWriter::new(File::create(&path).with_context(|| format!("creating {}", path.display()))?);
+        if prov.wanted(Some(&path)) {
+            prov.write_table(&mut w).with_context(|| format!("writing {}", path.display()))?;
+        }
+        Ok(Out { path, w })
+    }
+
+    /// Writes with `f` and flushes, naming the file in an error; a detail line names it.
+    fn write(mut self, f: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>) -> Result<()> {
+        f(&mut self.w).and_then(|()| self.w.flush()).with_context(|| format!("writing {}", self.path.display()))?;
+        detail!("wrote {}", self.path.display());
+        Ok(())
+    }
+}
+
+/// With timing lines on (-vv, --log, MMSAT_TIMING): every 2 s, the cores the process used since
+/// the last line (from /proc/self/stat), to see where threads sit idle.
 fn util_sampler() {
     fn ticks() -> Option<u64> {
         let st = std::fs::read_to_string("/proc/self/stat").ok()?;
@@ -167,17 +203,16 @@ fn util_sampler() {
             let Some(now) = ticks() else { return };
             let t = mmsat::engine::since_start();
             // clock ticks are 1/100 s on Linux
-            eprintln!("util\t{t:.0}s\t{:.1} cores", (now - last) as f64 / 100.0 / (t - prev));
+            debug!("util\t{t:.0}s\t{:.1} cores", (now - last) as f64 / 100.0 / (t - prev));
             (last, prev) = (now, t);
         }
     });
 }
 
-fn find(a: &FindArgs) -> Result<()> {
+fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     let t0 = Instant::now();
-    let nt = threads(a.threads);
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
-    if std::env::var_os("MMSAT_TIMING").is_some() {
+    if log::enabled(Level::Debug) {
         util_sampler();
     }
     let base = if a.satellites_only { Params::satellites_only() } else { Params::default() };
@@ -211,44 +246,29 @@ fn find(a: &FindArgs) -> Result<()> {
     };
     let mut e = Engine::new(p);
     let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
-    let (_, total) = mmsat::input::read_into(&a.fasta, &mut e, &opts)?;
+    step!("finding tandem arrays in {}, {} Mb at a time", a.fasta.display(), a.batch_mb.max(1));
+    let (nseq, total) = mmsat::input::read_into(&a.fasta, &mut e, &opts)?;
+    step!("read {nseq} sequences, {total} bp; grouping arrays into families");
     let r = e.finish();
     let t = &r.timings;
-    let mut bed = create(&a.out, ".tandem.bed")?;
-    mmsat::report::write_bed(&mut bed, &r)?;
-    bed.flush()?;
-    let mut w = create(&a.out, ".arrays.tsv")?;
-    mmsat::report::write_arrays(&mut w, &r)?;
-    w.flush()?;
-    let mut w = create(&a.out, ".families.tsv")?;
-    mmsat::report::write_families(&mut w, &r)?;
-    w.flush()?;
+    step!("writing tables to {}.*", a.out.display());
+    Out::create(&a.out, ".tandem.bed", prov)?.write(|w| mmsat::report::write_bed(w, &r))?;
+    Out::create(&a.out, ".arrays.tsv", prov)?.write(|w| mmsat::report::write_arrays(w, &r))?;
+    Out::create(&a.out, ".families.tsv", prov)?.write(|w| mmsat::report::write_families(w, &r))?;
     if a.monomers {
-        let mut w = create(&a.out, ".monomers.tsv")?;
-        if a.family_divergence {
-            mmsat::report::write_monomers_family(&mut w, &r)?;
-        } else {
-            mmsat::report::write_monomers(&mut w, &r)?;
-        }
-        w.flush()?;
+        Out::create(&a.out, ".monomers.tsv", prov)?.write(|w| {
+            if a.family_divergence { mmsat::report::write_monomers_family(w, &r) } else { mmsat::report::write_monomers(w, &r) }
+        })?;
     }
     if a.family_divergence {
-        let mut w = create(&a.out, ".divergence.tsv")?;
-        mmsat::report::write_divergence(&mut w, &r)?;
-        w.flush()?;
+        Out::create(&a.out, ".divergence.tsv", prov)?.write(|w| mmsat::report::write_divergence(w, &r))?;
     }
     if a.templates.is_some() {
-        let mut w = create(&a.out, ".templates.tsv")?;
-        mmsat::report::write_templates(&mut w, &r)?;
-        w.flush()?;
+        Out::create(&a.out, ".templates.tsv", prov)?.write(|w| mmsat::report::write_templates(w, &r))?;
     }
     if a.hor_pairs {
-        let mut w = create(&a.out, ".hor_pairs.tsv")?;
-        mmsat::report::write_hor_pairs(&mut w, &r)?;
-        w.flush()?;
-        let mut w = create(&a.out, ".hor_summary.tsv")?;
-        mmsat::report::write_hor_summary(&mut w, &r)?;
-        w.flush()?;
+        Out::create(&a.out, ".hor_pairs.tsv", prov)?.write(|w| mmsat::report::write_hor_pairs(w, &r))?;
+        Out::create(&a.out, ".hor_summary.tsv", prov)?.write(|w| mmsat::report::write_hor_summary(w, &r))?;
     }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());
@@ -263,8 +283,10 @@ fn find(a: &FindArgs) -> Result<()> {
         extra += &format!(", HOR pairs {:.1}s ({n_pairs} runs)", t.hor_pairs_s);
     }
     let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
-    eprintln!(
-        "mmsat find: {} sequences, {total} bp; {} arrays ({arr_bp} bp), {} families; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s ({} arrays), short {:.1}s ({} arrays), families {:.1}s{extra}; {:.1}s on {nt} threads",
+    // what 0.3's one summary line said, less the time and threads, which the run log's start
+    // line and summary give
+    step!(
+        "{} sequences, {total} bp; {} arrays ({arr_bp} bp), {} families; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s ({} arrays), short {:.1}s ({} arrays), families {:.1}s{extra}",
         r.seqs.len(),
         r.arrays.len(),
         r.families.len(),
@@ -276,10 +298,9 @@ fn find(a: &FindArgs) -> Result<()> {
         t.short_s,
         t.short_arrays,
         t.families_s,
-        t0.elapsed().as_secs_f64()
     );
-    if std::env::var_os("MMSAT_TIMING").is_some() {
-        eprintln!("{}", mmsat::diverged::timing_summary());
+    if log::enabled(Level::Debug) {
+        debug!("{}", mmsat::diverged::timing_summary());
     }
     if a.json {
         let s = r.summary();
@@ -299,7 +320,9 @@ fn find(a: &FindArgs) -> Result<()> {
             more_out += &format!(",\"hor_pairs\":{},\"hor_summary\":{}", path(".hor_pairs.tsv"), path(".hor_summary.tsv"));
             more += &format!(",\"hor_pair_runs\":{n_pairs}");
         }
-        println!(
+        // a bare JSON object, with no provenance line, so JSON readers take it as it is
+        writeln!(
+            std::io::stdout().lock(),
             "{{\"mmsat\":{},\"input\":{},\"outputs\":{{\"tandem_bed\":{},\"arrays\":{},\"families\":{},\"monomers\":{monomers}{more_out}}},\
 \"sequences\":{},\"bp\":{},\"arrays\":{},\"array_bp\":{},\"covered_bp\":{},\"by_detector\":{{\"satellite\":{},\"short\":{},\"diverged\":{}}},\
 \"with_hor\":{},\"families\":{}{more},\"satellites_only\":{},\"threads\":{nt},\"seconds\":{:.1}}}",
@@ -320,7 +343,7 @@ fn find(a: &FindArgs) -> Result<()> {
             s.families,
             a.satellites_only,
             t0.elapsed().as_secs_f64()
-        );
+        )?;
     }
     Ok(())
 }
@@ -344,8 +367,39 @@ fn json_str(s: &str) -> String {
     o
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().cmd {
-        Cmd::Find(a) => find(&a),
+fn main() {
+    let cli = Cli::parse();
+    match &cli.cmd {
+        Cmd::Find(a) => run_find(&cli.log, a),
     }
+}
+
+/// `mmsat find` under mm-io's run log: the start line now, the summary at the end (or the
+/// error, and exit status 1).
+fn run_find(la: &LogArgs, a: &FindArgs) {
+    let nt = threads(a.threads);
+    // MMSAT_TIMING, which printed timing lines before the run log, still does: as -vv
+    let mut level = la.level();
+    if std::env::var_os("MMSAT_TIMING").is_some() && level != Level::Quiet {
+        level = Level::Debug;
+    }
+    let mut inputs = vec![a.fasta.clone()];
+    inputs.extend(a.templates.clone());
+    // the inputs are fingerprinted now, before anything is written
+    let prov = mmio::provenance!().args(std::env::args_os().skip(1)).off(a.no_provenance).full(a.provenance_full).inputs(&inputs);
+    let run = log::init(log::config!().command("find").level(level).log_file(la.file()).threads(nt).provenance(&prov).inputs(&inputs))
+        .unwrap_or_else(|e| {
+            eprintln!("mmsat: error: --log: {e}");
+            std::process::exit(1)
+        });
+    match find(a, nt, &prov) {
+        Ok(()) => drop(run),
+        // the reader of the --json line went away (`| head`): status 0, as every mm* tool
+        Err(e) if is_broken_pipe(&e) => run.exit(0),
+        Err(e) => run.fail(e),
+    }
+}
+
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe))
 }

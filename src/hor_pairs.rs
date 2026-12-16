@@ -683,8 +683,8 @@ fn find_runs_with(set: &MonomerSet, p: &HorPairParams, simd: bool, strategy: Str
         runs.par_extend(part.par_iter().flat_map_iter(|&u| unit(&c, simd, &work, u)));
     }
     runs.sort_unstable();
-    if n >= 10_000 && std::env::var_os("MMSAT_TIMING").is_some() {
-        eprintln!("hor_pairs: unit {l} bp, {n} monomers, t {t}, {} runs in {:.2}s", runs.len(), t0.elapsed().as_secs_f64());
+    if n >= 10_000 {
+        crate::timing::timing!("hor_pairs: unit {l} bp, {n} monomers, t {t}, {} runs in {:.2}s", runs.len(), t0.elapsed().as_secs_f64());
     }
     runs
 }

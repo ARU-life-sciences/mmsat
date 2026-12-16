@@ -1133,7 +1133,7 @@ fn chunk(s: &[u8], from: usize, to: usize, p: &DivergedParams, sp: &ShortParams,
 /// on rayon's current pool.
 pub fn find(s: &[u8], seq: usize, p: &DivergedParams, mask: &[(usize, usize)]) -> Vec<Array> {
     let debug = std::env::var_os("MMSAT_DEBUG").is_some().then_some(seq);
-    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let timing = crate::timing::on();
     let t0 = std::time::Instant::now();
     let sp = p.aln();
     let dmax = p.max_period.min(s.len() / 2);
@@ -1155,17 +1155,18 @@ pub fn find(s: &[u8], seq: usize, p: &DivergedParams, mask: &[(usize, usize)]) -
         .map(|x| short::to_array(x, seq, s, Detector::Diverged))
         .collect();
     if timing && seq == usize::MAX {
-        eprintln!(
+        crate::timing::line(format_args!(
             "diverged_timing\tseq {seq}\t{} bp\t{:.2}s\t{n_found} arrays\t{} kept",
             s.len(),
             t0.elapsed().as_secs_f64(),
             out.len()
-        );
+        ));
     }
     out
 }
 
-/// Totals of the stage timers since the start (for MMSAT_TIMING).
+/// Totals of the stage timers since the start (a timing line: `MMSAT_TIMING`, or `-vv` in the
+/// command).
 pub fn timing_summary() -> String {
     let f = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e9;
     format!(
