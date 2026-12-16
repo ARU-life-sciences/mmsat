@@ -312,7 +312,7 @@ Each input goes through `mmsat find` in turn, with the same detectors and the sa
 - `fst` = 1 − mean(π₁, π₂) / d_xy, from sums over positions (Hudson, Slatkin & Maddison 1992, Genetics 132:583; the estimator Bhatia et al. 2013, Genome Res 23:1514, recommend): about 0 for one pool, towards 1 for groups apart, and below 0 when the groups hold the same chromosomes (two haplotypes or accessions) and arrays are closer to their orthologue in the other group than to the arrays of other chromosomes at home;
 - `net_divergence` = d_xy − mean(π₁, π₂) (Nei & Li 1979).
 
-**Nearest relatives.** Up to `--sample` monomers of each group (500, evenly spaced, among those with known bases at 90% of positions or more) are compared with every such monomer of the family, one XOR and popcount per pair: their fewest differences to the other group (`nn_between`), and to their own group on another sequence (`nn_within`). A monomer is **private** to its group when its nearest relative in the other group has at least `--private-ratio` (1.25) times the differences of its nearest at home, plus `--private-add` (3). `mixing` is the share of a group's monomers nearer the other group than home (ties a half), over the share expected if both groups' monomers were one pool (the other group's share of the monomers, leaving out the monomer's own sequence): about 1 for one pool, 0 for groups apart (after Hudson's 2000 nearest-neighbour statistic, Genetics 155:2011).
+**Nearest relatives.** Up to `--sample` monomers of each group (500, evenly spaced, among those with known bases at 90% of positions or more) are compared with every such monomer of the family, one XOR and popcount per pair: their fewest differences to the other group (`nn_between`), and to their own group on another sequence (`nn_within`). Differences are counted only at positions known in both monomers: a position unknown in either (a partial copy) is left out rather than counted as a difference at home and away alike. A monomer is **private** to its group when its nearest relative in the other group has at least `--private-ratio` (1.25) times the differences of its nearest at home, plus `--private-add` (3). `mixing` is the share of a group's monomers nearer the other group than home (ties a half), over the share expected if both groups' monomers were one pool (the other group's share of the monomers, leaving out the monomer's own sequence): about 1 for one pool, 0 for groups apart (after Hudson's 2000 nearest-neighbour statistic, Genetics 155:2011).
 
 **Call**, from the two groups' private shares, in order:
 
@@ -396,8 +396,8 @@ One row per analysed family and pair of groups that both have it. Columns ending
 | 12 | `fst` | Hudson's F_ST |
 | 13 | `cons_identity` | positions where the two groups' consensuses agree, over those both know |
 | 14–15 | `sampled1`, `sampled2` | monomers whose nearest relatives were looked for |
-| 16–17 | `nn_within1`, `nn_within2` | median differences per position to the nearest monomer of the same group on another sequence |
-| 18–19 | `nn_between1`, `nn_between2` | median differences per position to the nearest monomer of the other group |
+| 16–17 | `nn_within1`, `nn_within2` | median differences per consensus position (at positions known in both) to the nearest monomer of the same group on another sequence |
+| 18–19 | `nn_between1`, `nn_between2` | median differences per consensus position (at positions known in both) to the nearest monomer of the other group |
 | 20–21 | `mixing1`, `mixing2` | above |
 | 22–23 | `private1`, `private2` | share of sampled monomers private to their group |
 | 24 | `call` | `homogenised`, `separate`, `takeover`, `partial` or `few` |

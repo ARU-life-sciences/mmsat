@@ -277,7 +277,9 @@
 //! - [`templates::circular_distance`], the exact least edit distance over
 //!   rotations;
 //! - [`hor_pairs::MonomerSet::nearest`], the nearest of many bit-plane
-//!   monomers to one, and [`hor_pairs::find_runs_between`], runs of paired
+//!   monomers to one, counting differences at positions known in both
+//!   ([`hor_pairs::MonomerSet::mismatches_known`]), and
+//!   [`hor_pairs::find_runs_between`], runs of paired
 //!   monomers between blocks of a set only;
 //! - [`hor_pairs::find_runs`], runs of paired monomers in a
 //!   [`hor_pairs::MonomerSet`];

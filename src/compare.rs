@@ -57,7 +57,11 @@
 //! **Nearest neighbours.** For up to [`CompareParams::sample`] monomers of
 //! each group (evenly spaced), the fewest differences to any monomer of
 //! each other group (`between`), and to any monomer of their own group on
-//! another sequence (`within`): again, its own sequence is left out. A
+//! another sequence (`within`): again, its own sequence is left out.
+//! Differences are counted at the positions known in both monomers
+//! ([`MonomerSet::mismatches_known`]): a position unknown in either (a
+//! partial copy, at most [`CompareParams::max_unknown`] of them) is left
+//! out, not counted against home and away alike. A
 //! monomer is *private* to its group when its nearest relative in the
 //! other group is clearly farther than at home: at least
 //! [`CompareParams::private_ratio`] (1.25) times the differences, plus
@@ -391,18 +395,20 @@ pub struct PairStats {
     pub consensus_identity: f64,
     /// Monomers sampled for nearest neighbours.
     pub sampled: [usize; 2],
-    /// Median differences per position from a sampled monomer to the
-    /// nearest of its own group on another sequence.
+    /// Median differences per consensus position from a sampled monomer
+    /// to the nearest of its own group on another sequence (differences at
+    /// positions known in both monomers).
     pub nn_within: [f64; 2],
-    /// Median differences per position from a sampled monomer to the
-    /// nearest of the other group.
+    /// Median differences per consensus position from a sampled monomer
+    /// to the nearest of the other group (as `nn_within`).
     pub nn_between: [f64; 2],
     /// The share of sampled monomers nearer the other group than their own
     /// (ties count a half), over that expected of one pool.
     pub mixing: [f64; 2],
     /// The share of sampled monomers private to their group: their nearest
-    /// in the other group has more than 1.5 times the differences of their
-    /// nearest at home, plus 2.
+    /// in the other group has at least [`CompareParams::private_ratio`]
+    /// times the differences of their nearest at home, plus
+    /// [`CompareParams::private_add`].
     pub private: [f64; 2],
     /// The reading.
     pub call: Call,
@@ -1994,6 +2000,44 @@ mod tests {
         let one = seqs[0].iter().fold(Sites::new(l), |acc, &r| acc.add_seq(&set, r, &mut Vec::new()));
         let two = Sites::new(l).add_seq(&set, seqs[0][0], &mut Vec::new()).add(seqs[0][1..].iter().fold(Sites::new(l), |acc, &r| acc.add_seq(&set, r, &mut Vec::new())));
         assert!(one.counts == two.counts && one.wpairs == two.wpairs && one.wagree == two.wagree);
+    }
+
+    /// MS-12: nearest neighbours counted a position unknown in either
+    /// monomer as a difference, so a partial monomer (17 of 171 positions
+    /// unknown, still eligible) had 17 more differences at home and away
+    /// alike: 4 against 9, private, read as 21 against 26, not private.
+    /// Unknown positions are now left out of the counts.
+    #[test]
+    fn a_partial_monomer_is_private_on_its_known_positions() {
+        let mut g = 0x5eed_u64;
+        let mut next = || {
+            g ^= g << 13;
+            g ^= g >> 7;
+            g ^= g << 17;
+            g
+        };
+        let m: Vec<u8> = (0..171).map(|_| (next() % 4) as u8).collect();
+        let changed = |at: std::ops::Range<usize>| {
+            let mut s = m.clone();
+            for p in at {
+                s[p] = (s[p] + 1) % 4;
+            }
+            s
+        };
+        let mut q = m.clone();
+        q[..17].fill(UNKNOWN);
+        let mut set = MonomerSet::new(171);
+        set.push(&q, 0, true);
+        set.push(&changed(20..24), 1, true);
+        set.push(&changed(40..49), 2, true);
+        let cp = CompareParams::default();
+        assert!(set.unknown(0) <= (cp.max_unknown * 171.0 + 1e-9).floor() as u32, "eligible");
+        let (own, oth) = (set.nearest(0, &[1], 0..0), set.nearest(0, &[2], 0..0));
+        assert_eq!((own, oth), (4, 9));
+        assert!(is_private(own, oth, cp.private_ratio, cp.private_add));
+        // counted with the unknown positions, as before
+        assert_eq!((set.mismatches(0, 1), set.mismatches(0, 2)), (21, 26));
+        assert!(!is_private(21, 26, cp.private_ratio, cp.private_add));
     }
 
     #[test]

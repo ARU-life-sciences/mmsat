@@ -213,10 +213,18 @@ impl MonomerSet {
         self.unknown[i]
     }
 
-    /// The fewest differences ([`MonomerSet::mismatches`]) between monomer
-    /// `q` and any of the monomers `targets`, leaving out those whose index
-    /// is in `skip`; `u32::MAX` when none is left. One XOR/popcount pass
-    /// per target (AVX2 where the CPU has it).
+    /// Positions known in both monomers i and j where they differ (a
+    /// deletion against a base counts; an unknown position in either does
+    /// not, where [`MonomerSet::mismatches`] counts it).
+    pub fn mismatches_known(&self, i: usize, j: usize) -> u32 {
+        ham_known::<false>(self.planes(i), self.planes(j), self.w, u32::MAX)
+    }
+
+    /// The fewest differences at positions known in both
+    /// ([`MonomerSet::mismatches_known`]) between monomer `q` and any of
+    /// the monomers `targets`, leaving out those whose index is in `skip`;
+    /// `u32::MAX` when none is left. One XOR/popcount pass per target (AVX2
+    /// where the CPU has it).
     pub fn nearest(&self, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
         #[cfg(target_arch = "x86_64")]
         if simd_ok() {
@@ -254,6 +262,66 @@ fn ham<const SIMD: bool>(a: &[u64], b: &[u64], w: usize, t: u32) -> u32 {
     s
 }
 
+/// [`ham`] at positions known in both monomers only: an unknown position
+/// in either is left out instead of counted.
+#[inline(always)]
+fn ham_known<const SIMD: bool>(a: &[u64], b: &[u64], w: usize, t: u32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if SIMD {
+        // SAFETY: as in `ham`
+        return unsafe { ham_known_avx2(a, b, w, t) };
+    }
+    let mut s = 0;
+    let (a, b) = (&a[..4 * w], &b[..4 * w]);
+    for k in 0..w {
+        let d = (a[k] ^ b[k]) | (a[w + k] ^ b[w + k]) | (a[2 * w + k] ^ b[2 * w + k]);
+        s += (d & !(a[3 * w + k] | b[3 * w + k])).count_ones();
+        if s > t {
+            break;
+        }
+    }
+    s
+}
+
+/// [`ham_known`] four words at a time.
+///
+/// # Safety
+/// As [`ham_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline]
+unsafe fn ham_known_avx2(a: &[u64], b: &[u64], w: usize, t: u32) -> u32 {
+    use std::arch::x86_64::*;
+    assert!(a.len() >= 4 * w && b.len() >= 4 * w && w.is_multiple_of(4));
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut s = 0u32;
+    let mut k = 0;
+    while k < w {
+        // SAFETY: k + 4 <= w, and every plane offset plus k + 4 is within 4w
+        let d = unsafe {
+            let ld = |p: *const u64, off: usize| _mm256_loadu_si256(p.add(off) as *const __m256i);
+            let lo = _mm256_xor_si256(ld(pa, k), ld(pb, k));
+            let hi = _mm256_xor_si256(ld(pa, w + k), ld(pb, w + k));
+            let de = _mm256_xor_si256(ld(pa, 2 * w + k), ld(pb, 2 * w + k));
+            let un = _mm256_or_si256(ld(pa, 3 * w + k), ld(pb, 3 * w + k));
+            // differing positions, and not unknown in either
+            _mm256_andnot_si256(un, _mm256_or_si256(_mm256_or_si256(lo, hi), de))
+        };
+        let x = [
+            _mm256_extract_epi64::<0>(d),
+            _mm256_extract_epi64::<1>(d),
+            _mm256_extract_epi64::<2>(d),
+            _mm256_extract_epi64::<3>(d),
+        ];
+        s += x.iter().map(|&v| _popcnt64(v) as u32).sum::<u32>();
+        if s > t {
+            break;
+        }
+        k += 4;
+    }
+    s
+}
+
 /// [`MonomerSet::nearest`] on kernel `SIMD`.
 #[inline(always)]
 fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
@@ -265,7 +333,7 @@ fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], s
             continue;
         }
         // stops once over `best`: only a smaller count, exact, matters
-        let d = ham::<SIMD>(pq, set.planes(j), set.w, best);
+        let d = ham_known::<SIMD>(pq, set.planes(j), set.w, best);
         if d < best {
             best = d;
         }
@@ -999,13 +1067,61 @@ pub(crate) mod tests {
                     .iter()
                     .map(|&j| j as usize)
                     .filter(|j| !skip.contains(j))
-                    .map(|j| set.mismatches(q, j))
+                    .map(|j| set.mismatches_known(q, j))
                     .min()
                     .unwrap_or(u32::MAX);
                 assert_eq!(set.nearest(q, &targets, skip.clone()), want, "l {l}, q {q}");
                 assert_eq!(nearest_with::<false>(&set, q, &targets, skip), want);
             }
             assert_eq!(set.nearest(0, &[], 0..0), u32::MAX);
+        }
+    }
+
+    /// The masked kernel ([`ham_known`]) counts, scalar and AVX2 alike,
+    /// the positions known in both monomers where they differ, and stops
+    /// past its threshold the same way; the unmasked one ([`ham`]) still
+    /// counts unknown positions.
+    #[test]
+    fn masked_kernels_agree_and_leave_out_unknown_positions() {
+        let mut g = Rng(0x0ea8);
+        for l in [20usize, 64, 171, 300, 1000] {
+            // a fifth of positions unknown, a tenth deleted
+            let syms: Vec<Vec<u8>> = (0..60)
+                .map(|_| {
+                    (0..l)
+                        .map(|_| match g.next() % 10 {
+                            0 | 1 => UNKNOWN,
+                            2 => DELETED,
+                            _ => (g.next() % 4) as u8,
+                        })
+                        .collect()
+                })
+                .collect();
+            let set = set_of(&syms, &vec![0; syms.len()], &vec![true; syms.len()]);
+            for i in 0..set.len() {
+                for j in 0..set.len() {
+                    let known = (0..l)
+                        .filter(|&p| {
+                            let (a, b) = (syms[i][p], syms[j][p]);
+                            a != UNKNOWN && b != UNKNOWN && a != b
+                        })
+                        .count() as u32;
+                    let any = (0..l).filter(|&p| syms[i][p] == UNKNOWN || syms[j][p] == UNKNOWN || syms[i][p] != syms[j][p]).count() as u32;
+                    assert_eq!(set.mismatches_known(i, j), known, "l {l}");
+                    assert_eq!(set.mismatches(i, j), any, "l {l}");
+                    let (pi, pj) = (set.planes(i), set.planes(j));
+                    for t in [u32::MAX, 0, 3, known.saturating_sub(1), known, known + 1, (g.next() % (l as u64)) as u32] {
+                        let s = ham_known::<false>(pi, pj, set.w, t);
+                        assert!(if known <= t { s == known } else { s > t }, "l {l}, t {t}: {s} for {known}");
+                        #[cfg(target_arch = "x86_64")]
+                        if simd_ok() {
+                            // SAFETY: the CPU has AVX2 and POPCNT
+                            let v = unsafe { ham_known_avx2(pi, pj, set.w, t) };
+                            assert!(if known <= t { v == known } else { v > t }, "l {l}, t {t}: avx2 {v} for {known}");
+                        }
+                    }
+                }
+            }
         }
     }
 
