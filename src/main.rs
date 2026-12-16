@@ -8,6 +8,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod compare_cmd;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -27,6 +29,10 @@ enum Cmd {
     /// Find tandem arrays: writes PREFIX.tandem.bed, PREFIX.arrays.tsv and PREFIX.families.tsv
     #[command(long_about = FIND_LONG, after_long_help = FIND_AFTER)]
     Find(FindArgs),
+    /// Compare tandem repeats across genomes, haplotypes or subgenomes: shared and missing
+    /// families, divergence within and between groups, and recent exchange
+    #[command(long_about = compare_cmd::COMPARE_LONG, after_long_help = compare_cmd::COMPARE_AFTER)]
+    Compare(compare_cmd::CompareArgs),
 }
 
 const FIND_LONG: &str = "Find tandem arrays of every period (1 bp to 10 kb) and group them into families.\n\n\
@@ -347,5 +353,6 @@ fn json_str(s: &str) -> String {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Find(a) => find(&a),
+        Cmd::Compare(a) => compare_cmd::compare(&a),
     }
 }

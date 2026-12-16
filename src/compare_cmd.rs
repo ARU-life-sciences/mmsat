@@ -1,0 +1,282 @@
+//! `mmsat compare`: tandem repeats compared across genomes, haplotypes or
+//! subgenomes ([`mmsat::compare`]).
+
+use crate::{create, json_str, threads, with_suffix};
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use mmsat::compare::{Call, CompareParams, Comparer};
+use mmsat::{HorPairParams, Params};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const COMPARE_LONG: &str = "Compare tandem repeats across genomes, haplotypes or subgenomes.\n\n\
+Runs `mmsat find` on each input in turn (same detectors and settings), matches families across \
+inputs (circular identity over every rotation and both strands, at least 0.7, lengths within 15%), \
+then, for every family of 50 to 5,000 bp found in two groups or more, aligns every copy to the \
+shared consensus and compares the groups: diversity within each (between sequences), divergence \
+between them (d_xy, net divergence, F_ST), each group's consensus, nearest relatives at home and in \
+the other group, a call (homogenised, separate, takeover, partial or few) and runs of monomers \
+copied between the groups recently (exchange).\n\n\
+Groups: each input is one group, named after its file (or --names); or, with --groups, a TSV maps \
+sequences to groups (sequence<TAB>group, or input<TAB>sequence<TAB>group) and sequences not in it \
+are left out.\n\n\
+Writes, for the output prefix PREFIX:\n  \
+PREFIX.compare_families.tsv  one row per family across inputs: arrays, copies and bp per group\n  \
+PREFIX.compare_members.tsv   one row per input family: the family across inputs it joined\n  \
+PREFIX.compare_groups.tsv    one row per analysed family and group: diversity, consensus\n  \
+PREFIX.compare_pairs.tsv     one row per analysed family and pair of groups: divergence, call\n  \
+PREFIX.compare_arrays.tsv    one row per array of an analysed family, on the shared consensus\n  \
+PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n\n\
+Every column is described at \
+https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#mmsat-compare";
+
+pub const COMPARE_AFTER: &str = "Examples:\n  \
+mmsat compare chm13.fa.gz chimp.fa.gz gorilla.fa.gz -o apes -j 16\n  \
+mmsat compare hap1.fa hap2.fa --names mat,pat -o trio\n  \
+mmsat compare wheat.fa --groups subgenomes.tsv -o wheat --json\n\n\
+Exit status: 0 on success; 1 on an error; 2 on bad arguments. A one-line summary goes to stderr; \
+with --json, stdout holds only the JSON summary.";
+
+#[derive(Args)]
+pub struct CompareArgs {
+    /// FASTA, FASTQ or GenBank files: plain, gzip or BGZF
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// Output prefix
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Names of the inputs, comma-separated (default: file names without extensions); without
+    /// --groups, also the group names
+    #[arg(long, value_delimiter = ',')]
+    names: Option<Vec<String>>,
+    /// TSV of sequence<TAB>group, or input<TAB>sequence<TAB>group; sequences not in it are left out
+    #[arg(long, value_name = "TSV")]
+    groups: Option<PathBuf>,
+    /// Threads (default: $LSB_DJOB_NUMPROC, else all cores)
+    #[arg(short = 'j', long)]
+    threads: Option<usize>,
+    /// Sequence held in memory at once (Mb); a longer sequence is taken whole
+    #[arg(long, default_value_t = 100)]
+    batch_mb: usize,
+    /// Print a JSON summary on stdout: output files, counts, calls, time per stage
+    #[arg(long)]
+    json: bool,
+    /// The satellite engine alone, as `mmsat find --satellites-only`
+    #[arg(long, help_heading = "Finding")]
+    satellites_only: bool,
+    /// Shortest satellite array reported (bp)
+    #[arg(long, default_value_t = 1_000, help_heading = "Finding")]
+    min_len: usize,
+    /// Fewest copies in a satellite array
+    #[arg(long, default_value_t = 3, help_heading = "Finding")]
+    min_copies: usize,
+    /// Longest satellite period looked for (bp)
+    #[arg(long, default_value_t = 10_000, help_heading = "Finding")]
+    max_period: u32,
+    /// Copies less alike than this to the consensus count against a satellite array
+    #[arg(long, default_value_t = 0.65, help_heading = "Finding")]
+    min_identity: f64,
+    /// Lowest identity (1 - circular edit distance / longer length) for two inputs' families to
+    /// be one
+    #[arg(long, default_value_t = 0.7, value_parser = crate::unit_interval, help_heading = "Comparing")]
+    match_identity: f64,
+    /// Largest difference in consensus length for two inputs' families to be one (fraction)
+    #[arg(long, default_value_t = 0.15, value_parser = crate::below_one, help_heading = "Comparing")]
+    match_len_diff: f64,
+    /// Families with shorter consensuses match by identical unit only and are not analysed (bp)
+    #[arg(long, default_value_t = 50, help_heading = "Comparing")]
+    min_unit: usize,
+    /// Families with longer consensuses are not analysed (bp)
+    #[arg(long, default_value_t = 5_000, help_heading = "Comparing")]
+    max_unit: usize,
+    /// Monomers per group and family whose nearest relatives are looked for
+    #[arg(long, default_value_t = 500, help_heading = "Comparing")]
+    sample: usize,
+    /// A monomer is private to its group when its nearest relative in the other group has at
+    /// least this many times the differences of its nearest at home, plus --private-add
+    #[arg(long, default_value_t = 1.25, help_heading = "Comparing")]
+    private_ratio: f64,
+    /// See --private-ratio
+    #[arg(long, default_value_t = 3, help_heading = "Comparing")]
+    private_add: u32,
+    /// Skip the runs of monomers copied between groups
+    #[arg(long, help_heading = "Comparing")]
+    no_exchange: bool,
+    /// Most differences between two paired monomers in a run, as a fraction of the consensus length
+    #[arg(long, default_value_t = 0.03, value_parser = crate::below_one, help_heading = "Comparing")]
+    exchange_div: f64,
+    /// Fewest consecutive monomer pairs in a run
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Comparing")]
+    exchange_min: u64,
+}
+
+/// A file's name without directories and FASTA/compression extensions.
+fn stem(p: &Path) -> String {
+    let mut s = p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |f| f.to_string_lossy().into_owned());
+    for ext in [".gz", ".bgz", ".zst"] {
+        if let Some(x) = s.strip_suffix(ext) {
+            s = x.to_string();
+        }
+    }
+    for ext in [".fasta", ".fa", ".fna", ".fas", ".fastq", ".fq", ".gbk", ".gb", ".embl"] {
+        if let Some(x) = s.strip_suffix(ext) {
+            return x.to_string();
+        }
+    }
+    s
+}
+
+/// Groups by (input or "", sequence).
+fn read_groups(path: &Path) -> Result<HashMap<(String, String), String>> {
+    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut m = HashMap::new();
+    for (i, line) in BufReader::new(f).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let (input, seq, group) = match f.as_slice() {
+            [s, g] => ("", *s, *g),
+            [i, s, g] => (*i, *s, *g),
+            _ => bail!("{} line {}: expected sequence<TAB>group or input<TAB>sequence<TAB>group", path.display(), i + 1),
+        };
+        if seq.is_empty() || group.is_empty() {
+            bail!("{} line {}: empty sequence or group", path.display(), i + 1);
+        }
+        if m.insert((input.to_string(), seq.to_string()), group.to_string()).is_some() {
+            bail!("{} line {}: {seq} listed twice", path.display(), i + 1);
+        }
+    }
+    Ok(m)
+}
+
+pub fn compare(a: &CompareArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let nt = threads(a.threads);
+    rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
+    let names: Vec<String> = match &a.names {
+        Some(n) if n.len() != a.inputs.len() => bail!("--names gives {} names for {} inputs", n.len(), a.inputs.len()),
+        Some(n) => n.clone(),
+        None => a.inputs.iter().map(|p| stem(p)).collect(),
+    };
+    for (i, n) in names.iter().enumerate() {
+        if names[..i].contains(n) {
+            bail!("two inputs are named {n}; give --names");
+        }
+    }
+    let groups = a.groups.as_deref().map(read_groups).transpose()?;
+    if groups.is_none() && a.inputs.len() < 2 {
+        bail!("one input: give --groups to split it into groups");
+    }
+    let base = if a.satellites_only { Params::satellites_only() } else { Params::default() };
+    let p = Params { min_len: a.min_len, min_copies: a.min_copies, max_period: a.max_period, min_identity: a.min_identity, ..base };
+    let cp = CompareParams {
+        min_identity: a.match_identity,
+        max_len_diff: a.match_len_diff,
+        min_unit: a.min_unit,
+        max_unit: a.max_unit,
+        sample: a.sample,
+        private_ratio: a.private_ratio,
+        private_add: a.private_add,
+        exchange: (!a.no_exchange).then(|| HorPairParams {
+            max_div: a.exchange_div,
+            min_run: a.exchange_min as usize,
+            ..HorPairParams::default()
+        }),
+        ..CompareParams::default()
+    };
+    let mut c = Comparer::new(p, cp);
+    let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
+    for (path, name) in a.inputs.iter().zip(&names) {
+        let t = Instant::now();
+        let group = |seq: &str| match &groups {
+            Some(m) => m.get(&(name.clone(), seq.to_string())).or_else(|| m.get(&(String::new(), seq.to_string()))).cloned(),
+            None => Some(name.clone()),
+        };
+        c.add_file(name, path, &opts, group).with_context(|| format!("reading {}", path.display()))?;
+        eprintln!("mmsat compare: {name}: found in {:.1}s", t.elapsed().as_secs_f64());
+    }
+    if c.groups().len() < 2 {
+        bail!("{} group(s) with sequences: nothing to compare", c.groups().len());
+    }
+    let r = c.finish();
+    type Writer = fn(&mut std::io::BufWriter<std::fs::File>, &mmsat::compare::Comparison) -> std::io::Result<()>;
+    let files: [(&str, Writer); 6] = [
+        (".compare_families.tsv", mmsat::compare::write_families),
+        (".compare_members.tsv", mmsat::compare::write_members),
+        (".compare_groups.tsv", mmsat::compare::write_groups),
+        (".compare_pairs.tsv", mmsat::compare::write_pairs),
+        (".compare_arrays.tsv", mmsat::compare::write_arrays),
+        (".compare_exchange.tsv", mmsat::compare::write_exchange),
+    ];
+    for (suffix, write) in files {
+        let mut w = create(&a.out, suffix)?;
+        write(&mut w, &r)?;
+        w.flush()?;
+    }
+    let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
+    let analysed = r.families.iter().filter(|f| f.analysed).count();
+    let calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
+        .map(|k| (k.as_str(), r.pairs.iter().filter(|p| p.call == k).count()));
+    let t = &r.timings;
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "mmsat compare: {} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s; {secs:.1}s on {nt} threads",
+        r.inputs.len(),
+        r.groups.len(),
+        r.families.len(),
+        r.pairs.len(),
+        calls.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "),
+        r.exchange.len(),
+        t.find_s,
+        t.match_s,
+        t.project_s,
+        t.stats_s,
+        t.nearest_s,
+        t.exchange_s,
+    );
+    if a.json {
+        let path = |suffix: &str| json_str(&with_suffix(&a.out, suffix).to_string_lossy());
+        let list = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(",");
+        let inputs = list(&mut r.inputs.iter().zip(&a.inputs).map(|(x, p)| {
+            format!(
+                "{{\"name\":{},\"path\":{},\"sequences\":{},\"bp\":{},\"grouped_bp\":{},\"arrays\":{},\"families\":{},\"seconds\":{:.1}}}",
+                json_str(&x.name),
+                json_str(&p.to_string_lossy()),
+                x.seq_names.len(),
+                x.bp,
+                x.grouped_bp,
+                x.arrays,
+                x.families,
+                x.seconds
+            )
+        }));
+        let groups = list(&mut r.groups.iter().map(|g| json_str(g)));
+        let calls = list(&mut calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
+        println!(
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+            json_str(env!("CARGO_PKG_VERSION")),
+            path(".compare_families.tsv"),
+            path(".compare_members.tsv"),
+            path(".compare_groups.tsv"),
+            path(".compare_pairs.tsv"),
+            path(".compare_arrays.tsv"),
+            path(".compare_exchange.tsv"),
+            r.families.len(),
+            r.pairs.len(),
+            r.exchange.len(),
+            t.find_s,
+            t.match_s,
+            t.project_s,
+            t.stats_s,
+            t.nearest_s,
+            t.exchange_s,
+        );
+    }
+    Ok(())
+}

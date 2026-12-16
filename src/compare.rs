@@ -36,48 +36,57 @@
 //! the monomers cut where the shared consensus starts. Every array's copies
 //! then read in the same coordinates, whatever genome they come from.
 //!
-//! **Within and between groups** ([`PairStats`]). From each group's symbol
-//! counts at each position, without comparing any two monomers:
+//! **Within and between groups** ([`PairStats`]). From symbol counts at
+//! each position, per sequence and per group, without comparing any two
+//! monomers. A satellite array is a clonal expansion: copies of one array,
+//! or of arrays on one sequence, are near-copies of each other whatever the
+//! groups. So diversity within a group is measured between monomers on
+//! *different* sequences, as between groups:
 //! - diversity π, the mean differences per position between two monomers of
-//!   one group (Nei's nucleotide diversity; a deletion is a sixth state);
-//! - d_xy, the same between a monomer of each group;
+//!   one group on different sequences (Nei's nucleotide diversity; a
+//!   deletion is a fifth state, unknown positions are left out); and,
+//!   apart, the same between two monomers of one sequence;
+//! - d_xy, the mean differences per position between a monomer of each
+//!   group;
 //! - F_ST = 1 − mean(π₁, π₂) / d_xy, summed over positions first (Hudson,
-//!   Slatkin & Maddison 1992, as recommended by Bhatia et al. 2013);
+//!   Slatkin & Maddison 1992, as recommended by Bhatia et al. 2013): about
+//!   0 for one pool, towards 1 for groups apart;
 //! - each group's consensus (the most common symbol at each position) and
 //!   the identity of two groups' consensuses.
 //!
 //! **Nearest neighbours.** For up to [`CompareParams::sample`] monomers of
-//! each group (evenly spaced), the fewest differences to any monomer of each
-//! other group, and to any monomer of their own group on another sequence:
-//! a satellite array is a clonal expansion, so its own copies, and those of
-//! its own sequence, are left out of the comparison. `mixing` is the share
-//! of a group's monomers whose nearest relative lies in the other group
-//! rather than on another of its own sequences, over the share expected if
-//! the two groups' monomers were one pool (the other group's share of the
-//! monomers); about 1 for one pool, 0 for groups apart (after Hudson's 2000
-//! nearest-neighbour statistic S_nn). The cost is the sampled monomers times
-//! all monomers of the family, one XOR/popcount each.
+//! each group (evenly spaced), the fewest differences to any monomer of
+//! each other group (`between`), and to any monomer of their own group on
+//! another sequence (`within`): again, its own sequence is left out. A
+//! monomer is *private* to its group when its nearest relative in the
+//! other group is clearly farther than at home: at least
+//! [`CompareParams::private_ratio`] (1.25) times the differences, plus
+//! [`CompareParams::private_add`] (3). `private` is that share of a group's
+//! monomers. (The margin was chosen on simulations, 50 replicates each of
+//! one pool, two groups apart and a takeover, with 4 or 8 chromosomes per
+//! group and chromosomes 3% or 6% apart within a type, types 12% apart:
+//! the call was right in 1,380 of 1,400; 1.5 times plus 2 gave 1,371,
+//! 1 times plus 4 gave 1,351. The wrong calls were nearly all groups of 4
+//! chromosomes drawn at random from two types, where one group happened
+//! to draw a single type.)
+//! `mixing` is the share of a group's monomers nearer the other group than
+//! their own, over the share expected if the two groups' monomers were one
+//! pool (the other group's share of the monomers): about 1 for one pool, 0
+//! for groups apart (after Hudson's 2000 nearest-neighbour statistic
+//! S_nn). The cost is the sampled monomers times all monomers of the
+//! family, one XOR/popcount each.
 //!
-//! **Types.** The two groups' monomers (up to
-//! [`CompareParams::type_sample`] each, evenly spaced) are split into two
-//! types by Lloyd's algorithm in Hamming space, seeded with their consensus
-//! and that of the tenth farthest from it. The split is *distinct* when the
-//! two types' consensuses differ at 3 positions or more, and at least twice
-//! as many as a monomer differs from its type's consensus on average. Each
-//! group's share of the minority type follows.
-//!
-//! **Call** ([`Call`]), in order:
+//! **Call** ([`Call`]), in order, from the two groups' private shares:
 //! 1. `few`: a group has fewer than 20 monomers with a known base at
-//!    90% of positions or more;
-//! 2. `separate`: both groups' `mixing` is under 0.5 (their monomers find
-//!    their nearest relatives at home), or the types follow the groups (the
-//!    shares of the minority type differ by 0.8 or more);
-//! 3. `homogenised`: the types are not distinct, or the groups hold them in
-//!    like shares (within 0.2): one pool;
-//! 4. `takeover`: both groups are mostly of one type and one group (the
-//!    other, the `donor`'s, partner) also keeps some of the other type: the
-//!    donor's type is found in both;
-//! 5. `partial`: anything else (the types mostly follow the groups).
+//!    90% of positions or more, or has them all on one sequence;
+//! 2. `separate`: both private shares are 0.5 or more: most monomers of
+//!    each group have their nearest relatives at home;
+//! 3. `homogenised`: both are under 0.2: one pool;
+//! 4. `takeover`: one group's share is under 0.2 and the other's 0.2 to
+//!    0.5: the first group's type (the `donor`'s) is found throughout the
+//!    second, which keeps a remnant of its own;
+//! 5. `partial`: anything else (each keeps much of its own, or one has
+//!    taken in some of the other's type but is mostly its own).
 //!
 //! A takeover that left nothing of the replaced type is one pool, and reads
 //! as `homogenised`: only a third group (the replaced type's source, say a
@@ -120,13 +129,17 @@ pub struct CompareParams {
     /// (default 5,000 bp).
     pub max_unit: usize,
     /// Monomers with a larger fraction of unknown positions are left out of
-    /// the nearest neighbours and types (default 0.1).
+    /// the nearest neighbours (default 0.1).
     pub max_unknown: f64,
     /// Monomers of each group and family whose nearest neighbours are
     /// looked for (default 500).
     pub sample: usize,
-    /// Monomers of each group and family split into types (default 4,000).
-    pub type_sample: usize,
+    /// A monomer is private to its group when its nearest relative in the
+    /// other group has at least this many times the differences of its
+    /// nearest at home on another sequence ...
+    pub private_ratio: f64,
+    /// ... plus this many (defaults 1.25 and 3).
+    pub private_add: u32,
     /// Runs of paired monomers between groups; `None` skips them. Families
     /// outside its `min_unit..=max_unit` are skipped too.
     pub exchange: Option<HorPairParams>,
@@ -141,7 +154,8 @@ impl Default for CompareParams {
             max_unit: 5_000,
             max_unknown: 0.1,
             sample: 500,
-            type_sample: 4_000,
+            private_ratio: 1.25,
+            private_add: 3,
             exchange: Some(HorPairParams::default()),
         }
     }
@@ -286,13 +300,18 @@ pub struct GroupStats {
     /// starts).
     pub monomers: usize,
     /// Monomers with known bases at 1 − [`CompareParams::max_unknown`] of
-    /// the positions or more (used for nearest neighbours and types).
+    /// the positions or more (used for nearest neighbours).
     pub eligible: usize,
+    /// Sequences with arrays of the family.
+    pub sequences: usize,
     /// Bases in the arrays.
     pub bp: usize,
     /// π: mean differences per position between two of the group's
-    /// monomers, over positions known in two or more.
+    /// monomers on different sequences, over positions where there are such
+    /// pairs; NaN when all are on one sequence.
     pub diversity: f64,
+    /// The same between two monomers of one sequence.
+    pub array_diversity: f64,
     /// Length-weighted mean copy identity to the shared consensus.
     pub family_identity: f64,
     /// The group's consensus on the shared consensus's positions: the most
@@ -316,17 +335,17 @@ impl GroupStats {
 /// rules are in the [module notes](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
-    /// One pool: the groups' monomers mix, their types in like shares.
+    /// One pool: few monomers of either group are private to it.
     Homogenised,
-    /// Apart: each group's monomers find their nearest relatives at home,
-    /// or the types follow the groups.
+    /// Apart: most monomers of each group are private to it.
     Separate,
-    /// One group's type (the donor's) is found in both; the other keeps
-    /// some of a type of its own.
+    /// One group's type (the donor's) is found throughout the other, which
+    /// keeps a remnant of its own (a fifth to a half of its monomers
+    /// private).
     Takeover,
-    /// The types mostly follow the groups, with some exchange.
+    /// Anything between.
     Partial,
-    /// Too few monomers to say.
+    /// Too few monomers, or sequences, to say.
     Few,
 }
 
@@ -355,9 +374,10 @@ pub struct PairStats {
     pub unit_len: usize,
     /// Eligible monomers ([`GroupStats::eligible`]).
     pub monomers: [usize; 2],
-    /// Positions known in two monomers or more of each group.
+    /// Positions with pairs of monomers on different sequences in each
+    /// group.
     pub sites: usize,
-    /// π of each group over those positions.
+    /// π of each group over those positions ([`GroupStats::diversity`]).
     pub diversity: [f64; 2],
     /// Mean differences per position between a monomer of each group.
     pub dxy: f64,
@@ -377,15 +397,14 @@ pub struct PairStats {
     /// The share of sampled monomers nearer the other group than their own
     /// (ties count a half), over that expected of one pool.
     pub mixing: [f64; 2],
-    /// The two types differ enough to count ([module notes](self)).
-    pub types_distinct: bool,
-    /// Differences per position between the two types' consensuses.
-    pub type_divergence: f64,
-    /// Each group's share of the minority type.
-    pub minority_share: [f64; 2],
+    /// The share of sampled monomers private to their group: their nearest
+    /// in the other group has more than 1.5 times the differences of their
+    /// nearest at home, plus 2.
+    pub private: [f64; 2],
     /// The reading.
     pub call: Call,
-    /// For [`Call::Takeover`]: the group whose type is found in both.
+    /// For [`Call::Takeover`]: the group whose type is found in both (the
+    /// one with fewer private monomers).
     pub donor: Option<usize>,
     /// Runs of paired monomers between the groups.
     pub runs: usize,
@@ -425,16 +444,24 @@ pub struct Exchange {
     pub monomers: usize,
     /// Pairs in the longest.
     pub longest: usize,
-    /// Differences summed over the pairs.
+    /// Differences summed over the pairs of the longest (the fewest among
+    /// runs as long).
+    pub longest_mismatches: u64,
+    /// Differences summed over all the pairs.
     pub mismatches: u64,
     /// The shared consensus's length.
     pub unit_len: usize,
 }
 
 impl Exchange {
-    /// Differences per position compared.
+    /// Differences per position compared, over all runs.
     pub fn divergence(&self) -> f64 {
         self.mismatches as f64 / (self.monomers * self.unit_len).max(1) as f64
+    }
+
+    /// Differences per position in the longest run.
+    pub fn longest_divergence(&self) -> f64 {
+        self.longest_mismatches as f64 / (self.longest * self.unit_len).max(1) as f64
     }
 }
 
@@ -451,8 +478,6 @@ pub struct CompareTimings {
     pub stats_s: f64,
     /// Nearest neighbours.
     pub nearest_s: f64,
-    /// Types.
-    pub types_s: f64,
     /// Runs between groups.
     pub exchange_s: f64,
 }
@@ -708,9 +733,6 @@ impl Comparer {
         let t3 = Instant::now();
         works.par_iter_mut().with_max_len(1).for_each(|w| w.nearest(&cp));
         t.nearest_s = t3.elapsed().as_secs_f64();
-        let t4 = Instant::now();
-        works.par_iter_mut().with_max_len(1).for_each(|w| w.types(&cp));
-        t.types_s = t4.elapsed().as_secs_f64();
         let t5 = Instant::now();
         if let Some(hp) = &cp.exchange {
             works.par_iter_mut().with_max_len(1).for_each(|w| w.exchange(hp));
@@ -718,10 +740,9 @@ impl Comparer {
         t.exchange_s = t5.elapsed().as_secs_f64();
         if timing {
             eprintln!(
-                "compare: stats {:.2}s, nearest {:.2}s, types {:.2}s, exchange {:.2}s{}",
+                "compare: stats {:.2}s, nearest {:.2}s, exchange {:.2}s{}",
                 t.stats_s,
                 t.nearest_s,
-                t.types_s,
                 t.exchange_s,
                 mem()
             );
@@ -746,8 +767,8 @@ impl Comparer {
             for p in w.pairs.iter_mut() {
                 p.call = call(p);
                 if p.call == Call::Takeover {
-                    // the donor keeps less of the minority type
-                    p.donor = Some(if p.minority_share[0] <= p.minority_share[1] { p.groups[0] } else { p.groups[1] });
+                    // the donor's monomers all have relatives in the other group
+                    p.donor = Some(if p.private[0] <= p.private[1] { p.groups[0] } else { p.groups[1] });
                 }
             }
             out.arrays.append(&mut w.arrays);
@@ -1018,14 +1039,16 @@ fn best_of(cands: &[Cand]) -> Option<(usize, f64, bool)> {
 /// Cross-input families: input families with arrays in a group, matched
 /// greedily, largest first; numbered by bases in groups.
 fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossFamily> {
-    let mut order: Vec<(usize, usize)> = inputs
+    // (input, family of its run)
+    type Key = (usize, usize);
+    let mut order: Vec<Key> = inputs
         .iter()
         .enumerate()
         .flat_map(|(ii, inp)| inp.fams.iter().enumerate().filter(|x| x.1.bp > 0).map(move |(fi, _)| (ii, fi)))
         .collect();
-    let fam = |x: &(usize, usize)| &inputs[x.0].fams[x.1];
+    let fam = |x: &Key| &inputs[x.0].fams[x.1];
     order.sort_by(|a, b| fam(b).bp.cmp(&fam(a).bp).then(a.cmp(b)));
-    let (long, short): (Vec<(usize, usize)>, Vec<(usize, usize)>) = order.into_iter().partition(|x| fam(x).consensus.len() >= cp.min_unit);
+    let (long, short): (Vec<Key>, Vec<Key>) = order.into_iter().partition(|x| fam(x).consensus.len() >= cp.min_unit);
 
     let mut cross: Vec<CrossFamily> = Vec::new();
     let new_family = |cons: &[u8], m: Member| CrossFamily { consensus: cons.to_vec(), members: vec![m], groups: vec![GroupCount::default(); ng], analysed: false };
@@ -1083,8 +1106,8 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
                 }
             }
         }
-        for r in nr0..reps.len() {
-            index.add(r, &reps[r]);
+        for (r, rep) in reps.iter().enumerate().skip(nr0) {
+            index.add(r, rep);
         }
     }
     // short units: identical canonical consensus
@@ -1134,8 +1157,10 @@ struct FamWork {
     present: Vec<(usize, usize, usize)>,
     divs: Vec<ArrayDivergence>,
     arrays: Vec<CrossArray>,
+    /// per present group: its sequences' monomers, as ranges of `set`
+    seqs: Vec<Vec<(usize, usize)>>,
     /// per present group: counts at each position
-    counts: Vec<Vec<Counts>>,
+    sites: Vec<Sites>,
     /// per present group: its eligible monomers
     eligible: Vec<Vec<u32>>,
     gstats: Vec<GroupStats>,
@@ -1194,6 +1219,16 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
             _ => present.push((x.0, mono[k].0, mono[k].1)),
         }
     }
+    let mut seqs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); present.len()];
+    let mut gi = 0;
+    for (k, x) in arr.iter().enumerate() {
+        while present[gi].0 != x.0 {
+            gi += 1;
+        }
+        if seqs[gi].last() != Some(&seq_mono[k]) {
+            seqs[gi].push(seq_mono[k]);
+        }
+    }
     let arrays: Vec<CrossArray> = arr
         .iter()
         .zip(&divs)
@@ -1227,7 +1262,8 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         present,
         divs,
         arrays,
-        counts: Vec::new(),
+        seqs,
+        sites: Vec::new(),
         eligible,
         gstats: Vec::new(),
         pairs: Vec::new(),
@@ -1235,22 +1271,87 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
     }
 }
 
-/// Mean differences per position between two monomers drawn from counts
-/// `a` and `b` (the same counts: two different monomers of one group).
-fn differ(a: &Counts, b: &Counts, same: bool) -> Option<f64> {
+/// Ordered pairs of distinct monomers with a symbol in counts `c`, and how
+/// many of them agree.
+fn pairs(c: &Counts) -> (u64, u64) {
+    let n: u64 = c.iter().map(|&x| x as u64).sum();
+    (n * n.saturating_sub(1), c.iter().map(|&x| x as u64 * (x as u64).saturating_sub(1)).sum())
+}
+
+/// Mean differences between a monomer of counts `a` and one of `b`.
+fn dxy(a: &Counts, b: &Counts) -> Option<f64> {
     let (na, nb): (u64, u64) = (a.iter().map(|&x| x as u64).sum(), b.iter().map(|&x| x as u64).sum());
-    if same {
-        if na < 2 {
-            return None;
+    if na == 0 || nb == 0 {
+        return None;
+    }
+    let agree: u64 = a.iter().zip(b).map(|(&x, &y)| x as u64 * y as u64).sum();
+    Some(1.0 - agree as f64 / (na * nb) as f64)
+}
+
+/// A group's symbol counts at each position, and its pairs of monomers of
+/// one sequence: all and agreeing (exact integers, so sums in any order
+/// agree).
+struct Sites {
+    counts: Vec<Counts>,
+    wpairs: Vec<u64>,
+    wagree: Vec<u64>,
+}
+
+impl Sites {
+    fn new(l: usize) -> Self {
+        Self { counts: vec![[0; 5]; l], wpairs: vec![0; l], wagree: vec![0; l] }
+    }
+
+    fn add(mut self, o: Sites) -> Self {
+        for (x, y) in self.counts.iter_mut().zip(&o.counts) {
+            for k in 0..5 {
+                x[k] += y[k];
+            }
         }
-        let agree: u64 = a.iter().map(|&x| x as u64 * (x as u64).saturating_sub(1)).sum();
-        Some(1.0 - agree as f64 / (na * (na - 1)) as f64)
-    } else {
-        if na == 0 || nb == 0 {
-            return None;
+        for (x, y) in self.wpairs.iter_mut().zip(&o.wpairs) {
+            *x += y;
         }
-        let agree: u64 = a.iter().zip(b).map(|(&x, &y)| x as u64 * y as u64).sum();
-        Some(1.0 - agree as f64 / (na * nb) as f64)
+        for (x, y) in self.wagree.iter_mut().zip(&o.wagree) {
+            *x += y;
+        }
+        self
+    }
+
+    /// Adds the monomers `r` of one sequence; `buf` is scratch.
+    fn add_seq(mut self, set: &MonomerSet, r: (usize, usize), buf: &mut Vec<Counts>) -> Self {
+        buf.clear();
+        buf.resize(self.counts.len(), [0; 5]);
+        for i in r.0..r.1 {
+            for (p, x) in buf.iter_mut().enumerate() {
+                match set.symbol(i, p) {
+                    s @ 0..=3 => x[s as usize] += 1,
+                    DELETED => x[4] += 1,
+                    _ => {}
+                }
+            }
+        }
+        for (p, c) in buf.iter().enumerate() {
+            let (n, a) = pairs(c);
+            self.wpairs[p] += n;
+            self.wagree[p] += a;
+            for k in 0..5 {
+                self.counts[p][k] += c[k];
+            }
+        }
+        self
+    }
+
+    /// Mean differences at position p between two monomers on different
+    /// sequences.
+    fn between(&self, p: usize) -> Option<f64> {
+        let (n, a) = pairs(&self.counts[p]);
+        let (n, a) = (n - self.wpairs[p], a - self.wagree[p]);
+        (n > 0).then(|| 1.0 - a as f64 / n as f64)
+    }
+
+    /// The same between two monomers of one sequence.
+    fn within(&self, p: usize) -> Option<f64> {
+        (self.wpairs[p] > 0).then(|| 1.0 - self.wagree[p] as f64 / self.wpairs[p] as f64)
     }
 }
 
@@ -1272,12 +1373,29 @@ fn median(mut v: Vec<f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
+/// Mean (NaN for none), summed in order.
+fn mean(v: impl Iterator<Item = f64>) -> f64 {
+    let (mut s, mut n) = (0f64, 0usize);
+    for x in v {
+        s += x;
+        n += 1;
+    }
+    if n == 0 { f64::NAN } else { s / n as f64 }
+}
+
 /// `n` items of `v`, evenly spaced (all when there are fewer).
 fn spaced(v: &[u32], n: usize) -> Vec<u32> {
     if v.len() <= n {
         return v.to_vec();
     }
     (0..n).map(|k| v[k * v.len() / n]).collect()
+}
+
+/// A monomer is private to its group when its nearest in the other group
+/// (`oth` differences) is at least `ratio` times as far as its nearest at
+/// home (`own`), plus `add`.
+fn is_private(own: u32, oth: u32, ratio: f64, add: u32) -> bool {
+    oth as f64 >= ratio * own as f64 + add as f64
 }
 
 impl FamWork {
@@ -1289,43 +1407,19 @@ impl FamWork {
     fn site_stats(&mut self) {
         let l = self.unit();
         let set = &self.set;
-        self.counts = self
-            .present
+        self.sites = self
+            .seqs
             .iter()
-            .map(|&(_, s, e)| {
-                // in chunks of monomers, summed in order (exact integers)
-                let parts: Vec<Vec<Counts>> = (s..e)
-                    .collect::<Vec<usize>>()
-                    .par_chunks(4096)
-                    .map(|ch| {
-                        let mut c = vec![[0u32; 5]; l];
-                        for &i in ch {
-                            for (p, x) in c.iter_mut().enumerate() {
-                                match set.symbol(i, p) {
-                                    s @ 0..=3 => x[s as usize] += 1,
-                                    DELETED => x[4] += 1,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        c
-                    })
-                    .collect();
-                let mut c = vec![[0u32; 5]; l];
-                for part in parts {
-                    for (x, y) in c.iter_mut().zip(part) {
-                        for k in 0..5 {
-                            x[k] += y[k];
-                        }
-                    }
-                }
-                c
+            .map(|ss| {
+                ss.par_iter()
+                    .fold(|| (Sites::new(l), Vec::new()), |(acc, mut buf), &r| (acc.add_seq(set, r, &mut buf), buf))
+                    .map(|x| x.0)
+                    .reduce(|| Sites::new(l), Sites::add)
             })
             .collect();
         for (k, &(g, s, e)) in self.present.iter().enumerate() {
-            let c = &self.counts[k];
-            let pis: Vec<f64> = c.iter().filter_map(|x| differ(x, x, true)).collect();
-            let consensus: Vec<u8> = c.iter().map(top).collect();
+            let st = &self.sites[k];
+            let consensus: Vec<u8> = st.counts.iter().map(top).collect();
             let known: Vec<(u8, u8)> = consensus.iter().zip(&self.cons).filter(|x| *x.0 != UNKNOWN).map(|(&a, &b)| (a, b)).collect();
             let arrays: Vec<usize> = (0..self.arrays.len()).filter(|&i| self.mono[i].0 >= s && self.mono[i].1 <= e && self.arrays[i].group == g).collect();
             let (mut w, mut fid) = (0f64, 0f64);
@@ -1340,8 +1434,10 @@ impl FamWork {
                 arrays: arrays.len(),
                 monomers: e - s,
                 eligible: self.eligible[k].len(),
+                sequences: self.seqs[k].len(),
                 bp: arrays.iter().map(|&i| self.arrays[i].end - self.arrays[i].start).sum(),
-                diversity: if pis.is_empty() { f64::NAN } else { pis.iter().sum::<f64>() / pis.len() as f64 },
+                diversity: mean((0..l).filter_map(|p| st.between(p))),
+                array_diversity: mean((0..l).filter_map(|p| st.within(p))),
                 family_identity: if w > 0.0 { fid / w } else { f64::NAN },
                 consensus_identity: if known.is_empty() {
                     f64::NAN
@@ -1354,11 +1450,10 @@ impl FamWork {
         let np = self.present.len();
         for a in 0..np {
             for b in a + 1..np {
-                let (ca, cb) = (&self.counts[a], &self.counts[b]);
+                let (sa, sb) = (&self.sites[a], &self.sites[b]);
                 let (mut sites, mut pa, mut pb, mut d) = (0usize, 0f64, 0f64, 0f64);
                 for p in 0..l {
-                    let (Some(x), Some(y), Some(z)) = (differ(&ca[p], &ca[p], true), differ(&cb[p], &cb[p], true), differ(&ca[p], &cb[p], false))
-                    else {
+                    let (Some(x), Some(y), Some(z)) = (sa.between(p), sb.between(p), dxy(&sa.counts[p], &sb.counts[p])) else {
                         continue;
                     };
                     sites += 1;
@@ -1387,9 +1482,7 @@ impl FamWork {
                     nn_within: [f64::NAN; 2],
                     nn_between: [f64::NAN; 2],
                     mixing: [f64::NAN; 2],
-                    types_distinct: false,
-                    type_divergence: f64::NAN,
-                    minority_share: [f64::NAN; 2],
+                    private: [f64::NAN; 2],
                     call: Call::Few,
                     donor: None,
                     runs: 0,
@@ -1409,11 +1502,11 @@ impl FamWork {
         a * np - a * (a + 1) / 2 + (b - a - 1)
     }
 
-    /// Nearest neighbours of sampled monomers, and the pairs' mixing.
+    /// Nearest neighbours of sampled monomers, and the pairs' mixing and
+    /// private shares.
     fn nearest(&mut self, cp: &CompareParams) {
         let np = self.present.len();
         let l = self.unit() as f64;
-        // array of each monomer: tracks are array indices
         let set = &self.set;
         let samples: Vec<(usize, u32)> =
             self.eligible.iter().enumerate().flat_map(|(k, v)| spaced(v, cp.sample).into_iter().map(move |i| (k, i))).collect();
@@ -1427,16 +1520,15 @@ impl FamWork {
         for i in 0..set.len() {
             pre[i + 1] += pre[i];
         }
-        // per sample: (own group, distance to own other sequences, to each
-        // group, eligible monomers on its sequence)
+        // per sample: (own group, fewest differences to each group, its own
+        // leaving out its sequence; eligible monomers on its sequence);
+        // tracks are array indices
         let res: Vec<(usize, Vec<u32>, u32)> = samples
             .par_iter()
             .map(|&(k, q)| {
                 let q = q as usize;
                 let (s0, s1) = self.seq_mono[set.track(q) as usize];
-                let d: Vec<u32> = (0..np)
-                    .map(|h| if h == k { set.nearest(q, &self.eligible[h], s0..s1) } else { set.nearest(q, &self.eligible[h], 0..0) })
-                    .collect();
+                let d: Vec<u32> = (0..np).map(|h| set.nearest(q, &self.eligible[h], if h == k { s0..s1 } else { 0..0 })).collect();
                 (k, d, pre[s1] - pre[s0])
             })
             .collect();
@@ -1448,50 +1540,29 @@ impl FamWork {
                     let (nx, ny) = (self.eligible[x].len() as f64, self.eligible[y].len() as f64);
                     let within: Vec<f64> = mine.iter().filter(|r| r.1[x] != u32::MAX).map(|r| r.1[x] as f64 / l).collect();
                     let between: Vec<f64> = mine.iter().filter(|r| r.1[y] != u32::MAX).map(|r| r.1[y] as f64 / l).collect();
-                    let (mut obs, mut exp, mut n) = (0f64, 0f64, 0usize);
+                    let (mut obs, mut exp, mut n, mut private) = (0f64, 0f64, 0usize, 0usize);
                     for r in &mine {
                         let (own, oth) = (r.1[x], r.1[y]);
                         if own == u32::MAX || oth == u32::MAX {
                             continue;
                         }
-                        obs += if oth < own {
-                            1.0
-                        } else if oth == own {
-                            0.5
-                        } else {
-                            0.0
+                        obs += match oth.cmp(&own) {
+                            std::cmp::Ordering::Less => 1.0,
+                            std::cmp::Ordering::Equal => 0.5,
+                            std::cmp::Ordering::Greater => 0.0,
                         };
                         exp += ny / (ny + nx - r.2 as f64);
                         n += 1;
+                        private += usize::from(is_private(own, oth, cp.private_ratio, cp.private_add));
                     }
                     let p = &mut self.pairs[pi];
                     p.sampled[side] = mine.len();
                     p.nn_within[side] = median(within);
                     p.nn_between[side] = median(between);
                     p.mixing[side] = if n > 0 && exp > 0.0 { obs / exp } else { f64::NAN };
+                    p.private[side] = if n > 0 { private as f64 / n as f64 } else { f64::NAN };
                 }
             }
-        }
-    }
-
-    /// Two types for every pair of groups.
-    fn types(&mut self, cp: &CompareParams) {
-        let np = self.present.len();
-        let l = self.unit();
-        // sampled monomers' symbols, per group
-        let syms: Vec<Vec<Vec<u8>>> = self
-            .eligible
-            .iter()
-            .map(|v| spaced(v, cp.type_sample).into_iter().map(|i| (0..l).map(|p| self.set.symbol(i as usize, p)).collect()).collect())
-            .collect();
-        let pairs: Vec<(usize, usize)> = (0..np).flat_map(|a| (a + 1..np).map(move |b| (a, b))).collect();
-        let res: Vec<(bool, f64, [f64; 2])> = pairs.par_iter().map(|&(a, b)| split(&syms[a], &syms[b], l)).collect();
-        for (&(a, b), (distinct, div, share)) in pairs.iter().zip(res) {
-            let pi = self.pair_index(a, b);
-            let p = &mut self.pairs[pi];
-            p.types_distinct = distinct;
-            p.type_divergence = div;
-            p.minority_share = share;
         }
     }
 
@@ -1521,13 +1592,17 @@ impl FamWork {
                 inverted: 0,
                 monomers: 0,
                 longest: 0,
+                longest_mismatches: 0,
                 mismatches: 0,
                 unit_len: l,
             });
             e.runs += 1;
             e.inverted += usize::from(r.inverted);
             e.monomers += r.len as usize;
-            e.longest = e.longest.max(r.len as usize);
+            let len = r.len as usize;
+            if len > e.longest || (len == e.longest && r.mismatches < e.longest_mismatches) {
+                (e.longest, e.longest_mismatches) = (len, r.mismatches);
+            }
             e.mismatches += r.mismatches;
         }
         let mut v: Vec<Exchange> = by_arrays.into_values().collect();
@@ -1536,89 +1611,22 @@ impl FamWork {
     }
 }
 
-/// Positions where both `a` and `b` know a symbol and they differ.
-fn sym_dist(a: &[u8], b: &[u8]) -> u32 {
-    a.iter().zip(b).filter(|&(&x, &y)| x != UNKNOWN && y != UNKNOWN && x != y).count() as u32
-}
-
-/// The most common symbol at each position of `ms` (by index).
-fn centroid(all: &[&[u8]], which: impl Iterator<Item = usize>, l: usize) -> Vec<u8> {
-    let mut c = vec![[0u32; 5]; l];
-    for i in which {
-        for (x, &s) in c.iter_mut().zip(all[i]) {
-            match s {
-                0..=3 => x[s as usize] += 1,
-                DELETED => x[4] += 1,
-                _ => {}
-            }
-        }
-    }
-    c.iter().map(top).collect()
-}
-
-/// Two types of the monomers of two groups: whether they are distinct,
-/// their consensuses' differences per position, and each group's share of
-/// the minority type ([module notes](self)).
-fn split(a: &[Vec<u8>], b: &[Vec<u8>], l: usize) -> (bool, f64, [f64; 2]) {
-    let all: Vec<&[u8]> = a.iter().chain(b).map(|x| x.as_slice()).collect();
-    let n = all.len();
-    let none = (false, f64::NAN, [f64::NAN; 2]);
-    if a.is_empty() || b.is_empty() {
-        return none;
-    }
-    let c1 = centroid(&all, 0..n, l);
-    // the tenth farthest from the whole consensus seed the second type
-    let mut far: Vec<(u32, usize)> = (0..n).map(|i| (sym_dist(all[i], &c1), i)).collect();
-    far.sort_unstable_by(|x, y| y.cmp(x));
-    let take = (n / 10).max(1);
-    let mut cs = [c1, centroid(&all, far[..take].iter().map(|x| x.1), l)];
-    let mut assign = vec![0u8; n];
-    for _ in 0..20 {
-        let next: Vec<u8> = all.iter().map(|m| u8::from(sym_dist(m, &cs[1]) < sym_dist(m, &cs[0]))).collect();
-        let changed = next != assign;
-        assign = next;
-        let n1 = assign.iter().filter(|&&x| x == 1).count();
-        if n1 == 0 || n1 == n {
-            return (false, 0.0, [0.0; 2]);
-        }
-        if !changed {
-            break;
-        }
-        cs = [centroid(&all, (0..n).filter(|&i| assign[i] == 0), l), centroid(&all, (0..n).filter(|&i| assign[i] == 1), l)];
-    }
-    let d = sym_dist(&cs[0], &cs[1]);
-    let w = all.iter().zip(&assign).map(|(m, &t)| sym_dist(m, &cs[t as usize]) as f64).sum::<f64>() / n as f64;
-    let n1 = assign.iter().filter(|&&x| x == 1).count();
-    let minority = u8::from(n1 <= n - n1);
-    let share = |r: std::ops::Range<usize>| r.clone().filter(|&i| assign[i] == minority).count() as f64 / r.len() as f64;
-    let distinct = d >= 3 && d as f64 >= 2.0 * w;
-    (distinct, d as f64 / l as f64, [share(0..a.len()), share(a.len()..n)])
-}
-
-/// Thresholds of [`call`].
+/// Thresholds of [`call`] ([module notes](self)).
 const MIN_MONOMERS: usize = 20;
-const MIXED: f64 = 0.5;
-const LIKE: f64 = 0.2;
-const APART: f64 = 0.8;
+const HOMOGENISED: f64 = 0.2;
+const SEPARATE: f64 = 0.5;
 
-/// The reading of a pair ([module notes](self)).
+/// The reading of a pair, from its private shares ([module notes](self)).
 fn call(p: &PairStats) -> Call {
-    if p.monomers[0] < MIN_MONOMERS || p.monomers[1] < MIN_MONOMERS {
+    if p.monomers.iter().any(|&m| m < MIN_MONOMERS) || !p.private.iter().all(|x| x.is_finite()) {
         return Call::Few;
     }
-    if p.mixing.iter().all(|m| m.is_finite() && *m < MIXED) {
-        return Call::Separate;
-    }
-    if !p.types_distinct {
-        return Call::Homogenised;
-    }
-    let (qa, qb) = (p.minority_share[0], p.minority_share[1]);
-    let diff = (qa - qb).abs();
-    if diff >= APART {
+    let (lo, hi) = (p.private[0].min(p.private[1]), p.private[0].max(p.private[1]));
+    if lo >= SEPARATE {
         Call::Separate
-    } else if diff < LIKE {
+    } else if hi < HOMOGENISED {
         Call::Homogenised
-    } else if (qa > 0.5) == (qb > 0.5) {
+    } else if lo < HOMOGENISED && hi < SEPARATE {
         Call::Takeover
     } else {
         Call::Partial
@@ -1697,7 +1705,8 @@ pub fn write_members<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
 }
 
 /// Header of [`write_groups`].
-pub const GROUPS_HEADER: &str = "#family\tgroup\tarrays\tmonomers\teligible\tbp\tdiversity\tfamily_identity\tcons_identity\tconsensus";
+pub const GROUPS_HEADER: &str =
+    "#family\tgroup\tarrays\tsequences\tmonomers\teligible\tbp\tdiversity\tarray_diversity\tfamily_identity\tcons_identity\tconsensus";
 
 /// One row per analysed family and group that has it.
 pub fn write_groups<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
@@ -1705,14 +1714,16 @@ pub fn write_groups<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
     for s in &c.group_stats {
         writeln!(
             w,
-            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.family + 1,
             c.groups[s.group],
             s.arrays,
+            s.sequences,
             s.monomers,
             s.eligible,
             s.bp,
             num(s.diversity),
+            num(s.array_diversity),
             num(s.family_identity),
             num(s.consensus_identity),
             s.consensus_seq()
@@ -1722,7 +1733,7 @@ pub fn write_groups<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
 }
 
 /// Header of [`write_pairs`].
-pub const PAIRS_HEADER: &str = "#family\tcons_len\tgroup1\tgroup2\tmonomers1\tmonomers2\tsites\tdiversity1\tdiversity2\tdxy\tnet_divergence\tfst\tcons_identity\tsampled1\tsampled2\tnn_within1\tnn_within2\tnn_between1\tnn_between2\tmixing1\tmixing2\ttypes\ttype_divergence\tminority1\tminority2\tcall\tdonor\truns\trun_monomers\tlongest\trun_divergence";
+pub const PAIRS_HEADER: &str = "#family\tcons_len\tgroup1\tgroup2\tmonomers1\tmonomers2\tsites\tdiversity1\tdiversity2\tdxy\tnet_divergence\tfst\tcons_identity\tsampled1\tsampled2\tnn_within1\tnn_within2\tnn_between1\tnn_between2\tmixing1\tmixing2\tprivate1\tprivate2\tcall\tdonor\truns\trun_monomers\tlongest\trun_divergence";
 
 /// One row per analysed family and pair of groups that both have it.
 pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
@@ -1731,7 +1742,7 @@ pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
         let [a, b] = p.groups;
         writeln!(
             w,
-            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             p.family + 1,
             p.unit_len,
             c.groups[a],
@@ -1753,10 +1764,8 @@ pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
             num(p.nn_between[1]),
             num(p.mixing[0]),
             num(p.mixing[1]),
-            if p.types_distinct { "distinct" } else { "one" },
-            num(p.type_divergence),
-            num(p.minority_share[0]),
-            num(p.minority_share[1]),
+            num(p.private[0]),
+            num(p.private[1]),
             p.call.as_str(),
             p.donor.map_or("-", |g| c.groups[g].as_str()),
             p.runs,
@@ -1799,7 +1808,7 @@ pub fn write_arrays<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
 }
 
 /// Header of [`write_exchange`].
-pub const EXCHANGE_HEADER: &str = "#family\tarray1\tgroup1\tseq1\tstart1\tend1\tarray2\tgroup2\tseq2\tstart2\tend2\truns\tinverted\tmonomers\tlongest\tmismatches\tdivergence";
+pub const EXCHANGE_HEADER: &str = "#family\tarray1\tgroup1\tseq1\tstart1\tend1\tarray2\tgroup2\tseq2\tstart2\tend2\truns\tinverted\tmonomers\tlongest\tlongest_divergence\tmismatches\tdivergence";
 
 /// One row per pair of arrays, of different groups, with runs between
 /// them.
@@ -1810,7 +1819,7 @@ pub fn write_exchange<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
         let seq = |a: &CrossArray| c.inputs[a.input].seq_names[a.seq].as_str();
         writeln!(
             w,
-            "X{}\tC{}\t{}\t{}\t{}\t{}\tC{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}",
+            "X{}\tC{}\t{}\t{}\t{}\t{}\tC{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}",
             x.family + 1,
             x.arrays[0] + 1,
             c.groups[a.group],
@@ -1826,6 +1835,7 @@ pub fn write_exchange<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
             x.inverted,
             x.monomers,
             x.longest,
+            x.longest_divergence(),
             x.mismatches,
             x.divergence()
         )?;
@@ -1845,71 +1855,90 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
-        fn seq(&mut self, n: usize) -> Vec<u8> {
-            (0..n).map(|_| (self.next() % 4) as u8).collect()
-        }
-        fn subst(&mut self, s: &[u8], pct: u64) -> Vec<u8> {
-            s.iter().map(|&b| if self.next() % 100 < pct { (b + 1 + (self.next() % 3) as u8) % 4 } else { b }).collect()
+        /// a symbol from `base`, changed at `pct`% (to another base, a
+        /// deletion or unknown)
+        fn sym(&mut self, b: u8, pct: u64) -> u8 {
+            if self.next() % 100 >= pct {
+                return b;
+            }
+            match self.next() % 6 {
+                0..=3 => (b + 1 + (self.next() % 3) as u8) % 4,
+                4 => DELETED,
+                _ => UNKNOWN,
+            }
         }
     }
 
     #[test]
     fn site_statistics_match_pairwise_counts() {
-        // π and d_xy from counts equal the mean over all pairs of monomers
+        // diversity between and within sequences, and d_xy, from counts
+        // equal the means over pairs of monomers
         let mut g = Rng(0x5173);
         let l = 40;
-        let base = g.seq(l);
-        let a: Vec<Vec<u8>> = (0..30).map(|_| g.subst(&base, 10)).collect();
-        let b: Vec<Vec<u8>> = (0..20).map(|_| g.subst(&base, 25)).collect();
-        let counts = |ms: &[Vec<u8>]| -> Vec<Counts> {
-            let mut c = vec![[0u32; 5]; l];
-            for m in ms {
-                for (p, &s) in m.iter().enumerate() {
-                    c[p][s as usize] += 1;
+        let base: Vec<u8> = (0..l).map(|_| (g.next() % 4) as u8).collect();
+        // two groups: sequences of 1 to 12 monomers
+        let mut set = MonomerSet::new(l);
+        let mut seqs: Vec<Vec<(usize, usize)>> = vec![Vec::new(), Vec::new()];
+        let mut seq_of = Vec::new();
+        for (k, (n_seq, pct)) in [(5, 10), (3, 25)].into_iter().enumerate() {
+            for s in 0..n_seq {
+                let fam: Vec<u8> = base.iter().map(|&b| g.sym(b, pct).min(3)).collect();
+                let at = set.len();
+                for _ in 0..1 + g.next() % 12 {
+                    let m: Vec<u8> = fam.iter().map(|&b| g.sym(b, 8)).collect();
+                    set.push(&m, (k * 100 + s) as u32, true);
+                    seq_of.push((k, s));
                 }
+                seqs[k].push((at, set.len()));
             }
-            c
-        };
-        let (ca, cb) = (counts(&a), counts(&b));
-        let mean_pairs = |x: &[Vec<u8>], y: &[Vec<u8>], same: bool| -> f64 {
-            let (mut s, mut n) = (0f64, 0f64);
-            for (i, m) in x.iter().enumerate() {
-                for (j, o) in y.iter().enumerate() {
-                    if same && i == j {
+        }
+        let sites: Vec<Sites> =
+            seqs.iter().map(|ss| ss.iter().fold(Sites::new(l), |acc, &r| acc.add_seq(&set, r, &mut Vec::new()))).collect();
+        let known = |s: u8| s != UNKNOWN;
+        for p in 0..l {
+            // (differing, pairs) by kind
+            let (mut bt, mut wi, mut xy) = ([[0u64; 2]; 2], [[0u64; 2]; 2], [0u64; 2]);
+            for i in 0..set.len() {
+                for j in 0..set.len() {
+                    let (si, sj) = (set.symbol(i, p), set.symbol(j, p));
+                    if i == j || !known(si) || !known(sj) {
                         continue;
                     }
-                    s += m.iter().zip(o).filter(|(p, q)| p != q).count() as f64 / l as f64;
-                    n += 1.0;
+                    let (gi, gj) = (seq_of[i], seq_of[j]);
+                    let d = u64::from(si != sj);
+                    let c = if gi.0 != gj.0 {
+                        &mut xy
+                    } else if gi.1 != gj.1 {
+                        &mut bt[gi.0]
+                    } else {
+                        &mut wi[gi.0]
+                    };
+                    c[0] += d;
+                    c[1] += 1;
                 }
             }
-            s / n
-        };
-        let pi_a: f64 = ca.iter().map(|c| differ(c, c, true).unwrap()).sum::<f64>() / l as f64;
-        let dxy: f64 = ca.iter().zip(&cb).map(|(x, y)| differ(x, y, false).unwrap()).sum::<f64>() / l as f64;
-        assert!((pi_a - mean_pairs(&a, &a, true)).abs() < 1e-12);
-        assert!((dxy - mean_pairs(&a, &b, false)).abs() < 1e-12);
+            let f = |c: [u64; 2]| (c[1] > 0).then(|| c[0] as f64 / c[1] as f64);
+            let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (Some(a), Some(b)) => (a - b).abs() < 1e-12,
+                (None, None) => true,
+                _ => false,
+            };
+            for k in 0..2 {
+                assert!(close(sites[k].between(p), f(bt[k])), "{p} {k}");
+                assert!(close(sites[k].within(p), f(wi[k])), "{p} {k}");
+            }
+            // ordered pairs both ways: half are (a, b)
+            assert!(close(dxy(&sites[0].counts[p], &sites[1].counts[p]), f(xy)), "{p}");
+        }
+        // sums in any grouping agree
+        let one = seqs[0].iter().fold(Sites::new(l), |acc, &r| acc.add_seq(&set, r, &mut Vec::new()));
+        let two = Sites::new(l).add_seq(&set, seqs[0][0], &mut Vec::new()).add(seqs[0][1..].iter().fold(Sites::new(l), |acc, &r| acc.add_seq(&set, r, &mut Vec::new())));
+        assert!(one.counts == two.counts && one.wpairs == two.wpairs && one.wagree == two.wagree);
     }
 
     #[test]
-    fn split_finds_planted_types() {
-        let mut g = Rng(0x7e9e);
-        let l = 171;
-        let ta = g.seq(l);
-        let tb = g.subst(&ta, 12);
-        let draw = |g: &mut Rng, t: &[u8], n: usize| -> Vec<Vec<u8>> { (0..n).map(|_| g.subst(t, 2)).collect() };
-        // apart
-        let (a, b) = (draw(&mut g, &ta, 300), draw(&mut g, &tb, 200));
-        let (d, div, q) = split(&a, &b, l);
-        assert!(d && div > 0.08, "{div}");
-        assert!((q[0] - q[1]).abs() > 0.95, "{q:?}");
-        // one type: no distinct split
-        let (a, b) = (draw(&mut g, &ta, 300), draw(&mut g, &ta, 300));
-        assert!(!split(&a, &b, l).0);
-        // a takeover: b holds a's type and a quarter of its own
-        let a = draw(&mut g, &ta, 300);
-        let mut b = draw(&mut g, &ta, 225);
-        b.extend(draw(&mut g, &tb, 75));
-        let (d, _, q) = split(&a, &b, l);
-        assert!(d && q[0] < 0.05 && (q[1] - 0.25).abs() < 0.05, "{q:?}");
+    fn private_needs_a_quarter_as_far_again_plus_three() {
+        assert!(!is_private(0, 2, 1.25, 3) && is_private(0, 3, 1.25, 3));
+        assert!(!is_private(10, 15, 1.25, 3) && is_private(10, 16, 1.25, 3));
     }
 }

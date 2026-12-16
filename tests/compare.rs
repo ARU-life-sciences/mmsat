@@ -102,7 +102,8 @@ fn pair<'a>(c: &'a Comparison, a: &str, b: &str) -> &'a mmsat::compare::PairStat
 
 fn tables(c: &Comparison) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let writers: [fn(&mut Vec<u8>, &Comparison) -> std::io::Result<()>; 6] = [
+    type Writer = fn(&mut Vec<u8>, &Comparison) -> std::io::Result<()>;
+    let writers: [Writer; 6] = [
         mmsat::compare::write_families,
         mmsat::compare::write_members,
         mmsat::compare::write_groups,
@@ -168,15 +169,18 @@ fn takeover_when_one_type_is_in_both_and_a_remnant_in_one() {
     let p = pair(&c, "A", "B");
     assert_eq!(p.call, Call::Takeover, "{p:#?}");
     assert_eq!(p.donor.map(|g| c.groups[g].as_str()), Some("A"), "{p:#?}");
-    assert!(p.minority_share[0] < 0.05 && (p.minority_share[1] - 0.4).abs() < 0.08, "{p:#?}");
-    // the copied array: runs between A's chr1 and B's chr1
+    // none of A's monomers is private; B's own type (2 of its 5
+    // chromosomes) is
+    assert!(p.private[0] < 0.05 && (p.private[1] - 0.4).abs() < 0.08, "{p:#?}");
+    // the copied array: runs between A's chr1 and B's chr1, the longest
+    // as near-identical as the copy
     assert!(p.runs > 0 && p.longest >= 50, "{p:#?}");
     let x = &c.exchange[0];
     let (s1, s2) = (&c.arrays[x.arrays[0]], &c.arrays[x.arrays[1]]);
     let name = |a: &mmsat::compare::CrossArray| c.inputs[a.input].seq_names[a.seq].clone();
     assert_eq!((name(s1).as_str(), name(s2).as_str()), ("Achr1", "Bchr1"));
     assert!(c.exchange.iter().all(|x| c.arrays[x.arrays[1]].seq == 0), "{:?}", c.exchange);
-    assert!(x.divergence() < 0.01, "{x:?}");
+    assert!(x.longest == p.longest && x.longest_divergence() < 0.01, "{x:?}");
 }
 
 #[test]
@@ -256,4 +260,99 @@ fn results_do_not_depend_on_threads() {
     let one = run(1);
     assert_eq!(one, run(4));
     assert!(one.iter().all(|t| !t.is_empty()));
+}
+
+/// A chromosome as [`chromosome`], its founder `drift` per mille from
+/// `variant`.
+fn chromosome_with(r: &mut Rng, variant: &[u8], drift: u64) -> Vec<u8> {
+    let founder = r.subst(variant, drift);
+    let mut s = r.seq(2000);
+    for _ in 0..COPIES {
+        let c = r.mutate(&founder, 10);
+        s.extend(c);
+    }
+    s.extend(r.seq(2000));
+    s
+}
+
+/// How often the call is right over many seeds, by scenario, chromosomes
+/// per group and per-chromosome drift, for several private margins
+/// (`REPLICATES=20 cargo test --release --test compare -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn call_accuracy_over_replicates() {
+    let margins: Vec<(f64, u32)> = std::env::var("MARGINS")
+        .ok()
+        .map(|s| {
+            s.split(';')
+                .map(|m| {
+                    let (r, a) = m.split_once(',').unwrap();
+                    (r.parse().unwrap(), a.parse().unwrap())
+                })
+                .collect()
+        })
+        .unwrap_or(vec![(1.5, 2), (1.25, 3), (1.25, 2), (1.0, 4), (1.0, 3)]);
+    let seeds: u64 = std::env::var("REPLICATES").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    println!("scenario\tn\tdrift\tratio\tadd\tright\tof\tcalls");
+    for scenario in ["pool", "pool1", "separate", "takeover", "outgroup"] {
+        for n in [4usize, 8] {
+            for drift in [15u64, 30] {
+                let mut tally: Vec<(usize, usize, std::collections::BTreeMap<String, usize>)> = vec![(0, 0, Default::default()); margins.len()];
+                for seed in 0..seeds {
+                    let mut r = Rng(0x51_0000 + seed * 7919 + n as u64 * 31 + drift);
+                    let (a, b) = variants(&mut r);
+                    let chrs = |r: &mut Rng, k: usize, pick: &dyn Fn(&mut Rng, usize) -> bool| -> Vec<Vec<u8>> {
+                        (0..k).map(|i| if pick(r, i) { chromosome_with(r, &a, drift) } else { chromosome_with(r, &b, drift) }).collect()
+                    };
+                    let random = |r: &mut Rng, _: usize| r.next().is_multiple_of(2);
+                    let groups: Vec<(&str, Vec<Vec<u8>>)> = match scenario {
+                        "pool" => vec![("A", chrs(&mut r, n, &random)), ("B", chrs(&mut r, n, &random))],
+                        "pool1" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| true))],
+                        "separate" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| false))],
+                        // B: three fifths A's type, two fifths its own
+                        "takeover" => {
+                            let nb = n + n / 4;
+                            let own = (nb * 2).div_ceil(5);
+                            vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, nb, &move |_, i| i >= own))]
+                        }
+                        _ => vec![
+                            ("A", chrs(&mut r, n, &|_, _| true)),
+                            ("B", chrs(&mut r, n, &|_, _| true)),
+                            ("O", chrs(&mut r, n, &|_, _| false)),
+                        ],
+                    };
+                    let seqs: Vec<(&str, Vec<Sequence>)> = groups.into_iter().map(|(g, c)| (g, named(g, c))).collect();
+                    for (m, &(ratio, add)) in margins.iter().enumerate() {
+                        let mut c = Comparer::new(
+                            Params::default(),
+                            CompareParams { private_ratio: ratio, private_add: add, exchange: None, ..CompareParams::default() },
+                        );
+                        for (g, s) in &seqs {
+                            let name = g.to_string();
+                            c.add_sequences(g, s, |_| Some(name.clone()));
+                        }
+                        let c = c.finish();
+                        let checks: Vec<(&str, &str, Call)> = match scenario {
+                            "pool" | "pool1" => vec![("A", "B", Call::Homogenised)],
+                            "separate" => vec![("A", "B", Call::Separate)],
+                            "takeover" => vec![("A", "B", Call::Takeover)],
+                            _ => vec![("A", "B", Call::Homogenised), ("A", "O", Call::Separate), ("B", "O", Call::Separate)],
+                        };
+                        let t = &mut tally[m];
+                        for (x, y, want) in checks {
+                            let p = pair(&c, x, y);
+                            let ok = p.call == want && (want != Call::Takeover || p.donor == Some(0));
+                            t.0 += usize::from(ok);
+                            t.1 += 1;
+                            *t.2.entry(format!("{x}{y}:{}", p.call.as_str())).or_default() += 1;
+                        }
+                    }
+                }
+                for (m, t) in tally.iter().enumerate() {
+                    let calls: Vec<String> = t.2.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    println!("{scenario}\t{n}\t{drift}\t{}\t{}\t{}\t{}\t{}", margins[m].0, margins[m].1, t.0, t.1, calls.join(","));
+                }
+            }
+        }
+    }
 }
