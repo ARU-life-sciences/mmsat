@@ -553,10 +553,9 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
         if p.trim_ends {
             trim_edges(s, &mut cs, &cons);
         }
-        let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
-        if cs.len() < p.min_copies || en - st < p.min_len {
+        let Some((st, en)) = segment_span(&cs, p) else {
             continue;
-        }
+        };
         out.push(Array {
             seq,
             start: st,
@@ -584,6 +583,16 @@ fn build_one(s: &[u8], seq: usize, ra: usize, rb: usize, est: PeriodEst, p: &Par
 /// start and the last copy's start are anchors: a banded X-drop alignment
 /// (match +2, mismatch and indel −3) runs from each through the edge copy,
 /// backwards and forwards, and the copy ends where it scores best.
+/// The span of a run of copies kept as an array, or `None` when it has
+/// too few copies or is too short. Trimming can leave no copies at all.
+fn segment_span(cs: &[MonomerCopy], p: &Params) -> Option<(usize, usize)> {
+    if cs.len() < p.min_copies.max(1) {
+        return None;
+    }
+    let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
+    (en - st >= p.min_len).then_some((st, en))
+}
+
 fn trim_edges(s: &[u8], cs: &mut Vec<MonomerCopy>, cons: &[u8]) {
     let m = cons.len();
     let half = crate::diverged::half_band(m);
@@ -670,10 +679,9 @@ pub(crate) fn resolve_overlaps(mut arrays: Vec<Array>, nseq: usize, p: &Params) 
             let scores: Vec<f64> = r.iter().map(|c| copy_score(c, p)).collect();
             for (i0, i1) in max_segments(&scores) {
                 let cs = &r[i0..i1];
-                let (st, en) = (cs[0].start as usize, cs[cs.len() - 1].end as usize);
-                if cs.len() < p.min_copies || en - st < p.min_len {
+                let Some((st, en)) = segment_span(cs, p) else {
                     continue;
-                }
+                };
                 kept.push(Array {
                     start: st,
                     end: en,
@@ -713,6 +721,31 @@ mod tests {
         assert_eq!(uncovered(1000, 5000, vec![(900, 5100), (5200, 5300)], 100), vec![]);
         assert_eq!(uncovered(1000, 5000, vec![(2000, 3000)], 100), vec![(1000, 2000), (3000, 5000)]);
         assert_eq!(uncovered(1000, 5000, vec![(1000, 4950), (6000, 7000)], 100), vec![]);
+    }
+
+    /// MS-07: edge trimming removed both copies of a two-copy run whose
+    /// edges match nothing of the consensus, and the array was then read
+    /// from an empty list (`cs[0]`: Viscum album, 94 Gb, after 4.5 h).
+    #[test]
+    fn ms07_trimming_can_leave_no_copies() {
+        let cons = vec![0u8; 120];
+        let s = vec![1u8; 240];
+        let mut cs = vec![
+            MonomerCopy { start: 0, end: 120, cost: 120 },
+            MonomerCopy { start: 120, end: 240, cost: 120 },
+        ];
+        trim_edges(&s, &mut cs, &cons);
+        assert!(cs.is_empty());
+        let p = Params::default();
+        assert_eq!(segment_span(&cs, &p), None);
+        assert_eq!(segment_span(&cs, &Params { min_copies: 0, ..p.clone() }), None);
+        let three = [
+            MonomerCopy { start: 0, end: 600, cost: 0 },
+            MonomerCopy { start: 600, end: 1200, cost: 0 },
+            MonomerCopy { start: 1200, end: 1800, cost: 0 },
+        ];
+        assert_eq!(segment_span(&three, &p), Some((0, 1800)));
+        assert_eq!(segment_span(&three[..2], &p), None);
     }
 
     #[test]

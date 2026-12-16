@@ -1,6 +1,6 @@
 [package]
 name = "mmsat"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast tandem-repeat (satellite) array detection, consensus, monomer decomposition and higher-order-repeat structure"
@@ -16,7 +16,7 @@ rayon = "1.10"
 # reading sequence files (feature `fasta`) and the mmsat command (`cli`)
 anyhow = { version = "1", optional = true }
 clap = { version = "4.5", features = ["derive", "wrap_help"], optional = true }
-mmft = { version = "0.7", default-features = false, optional = true }
+mmft = { version = "0.8", default-features = false, optional = true }
 
 [features]
 default = ["cli"]

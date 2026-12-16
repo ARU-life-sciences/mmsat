@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 (Athalamia)
+
+A crash fix; output is otherwise unchanged.
+
+- Edge trimming could remove both copies of a two-copy run of satellite copies, and the array was then read from an empty list: `mmsat find` panicked with "index out of bounds: the len is 0 but the index is 0" (`src/array.rs`). It happened on *Viscum album* (94 Gb) after 4.5 hours; 0.2.0 to 0.3.0 have the same code. Such runs are now dropped, as runs with too few copies always were. Regression test MS-07.
+- mmft 0.8 (was 0.7) for reading FASTA; it brings mm-io 0.2.1. libdeflate stays at 1.26.1 in `Cargo.lock`.
+
 ## 0.3.0 (Pteropepon)
 
 Three analyses after the families, each off unless asked for. They never change `arrays.tsv`, `families.tsv`, `tandem.bed` or the `--json` line, which stay byte for byte as 0.2.1 writes them (checked on *A. thaliana* Kew-1 and human CHM13). The ideas come from TRASH_2 (MIT licence, © 2024 TRASH); the methods and code are mmsat's own. [docs/output.md](docs/output.md#analyses) defines every new column.

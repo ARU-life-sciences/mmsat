@@ -246,7 +246,7 @@ One object on one line on stdout; the table files are written as usual. Paths ar
 
 ```json
 {
-  "mmsat": "0.3.0",
+  "mmsat": "0.3.1",
   "input": "chr21.fa",
   "outputs": {
     "tandem_bed": "v2.tandem.bed",

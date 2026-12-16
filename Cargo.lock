@@ -257,10 +257,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mmft"
-version = "0.7.1"
+name = "mm-io"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e223b194778e91bff0745dcd6aa09a5b85876b845726145c6a0ac7ed9c3f36bb"
+checksum = "bae336933c20c187189c3236e42646b3ba224e36b144144b6045466fcde2cebf"
+dependencies = [
+ "libc",
+ "libdeflater",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "mmft"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9966cee818368311cf8aab5c95954cdada19eed3b78271d1f74e777dd1ed5c4b"
 dependencies = [
  "anyhow",
  "flate2",
@@ -268,11 +279,12 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
+ "mm-io",
 ]
 
 [[package]]
 name = "mmsat"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -411,6 +423,12 @@ checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zlib-rs"
