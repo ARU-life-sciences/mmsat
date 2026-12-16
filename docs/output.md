@@ -18,6 +18,12 @@ Three analyses run after the families are known, each only when asked for ([Anal
 | `PREFIX.hor_pairs.tsv` (`--hor-pairs`) | run of paired monomers | family, then first block, then second |
 | `PREFIX.hor_summary.tsv` (`--hor-pairs`) | array pair, orientation and shift | family, first array, second array, orientation, shift |
 
+More outputs, each only when asked for, also never change the tables above ([More outputs](#more-outputs)):
+
+| File | One row per | Sorted by |
+|---|---|---|
+| `PREFIX.mask.bed` (`--mask-min N`) | stretch of arrays of at least N bp, merged | input sequence order, then start |
+
 With `--json` it also prints a one-line JSON summary on stdout (below).
 
 Conventions shared by every table:
@@ -259,6 +265,21 @@ Within an HOR array every copy of the HOR pairs with every other copy, so the ta
 | 17 | `mismatches` | differences summed over the pairs |
 | 18 | `divergence` | mismatches / (monomers × family consensus length), 4 decimals |
 
+## More outputs
+
+### Mask (`PREFIX.mask.bed`, `--mask-min N`)
+
+The arrays of at least N bp, merged where they overlap or abut, for masking before whole-genome alignment or SV calling (`bedtools maskfasta -bed PREFIX.mask.bed`, `mmft mask -b PREFIX.mask.bed`). An array of an 818 bp unit, say, otherwise reads as dozens of identical insertions. Shorter arrays are left out whole, even where they abut a long one; nested short arrays fall inside their long array anyway. It is what `awk '$3-$2 >= N' PREFIX.tandem.bed | bedtools merge` gives (BED3, input sequence order).
+
+```
+#seq	start	end
+chr1	121796048	125790960
+```
+
+| Column | Meaning |
+|---|---|
+| `seq`, `start`, `end` | a merged stretch, 0-based, half-open |
+
 ## JSON summary (`--json`)
 
 One object on one line on stdout, with no provenance line, so any JSON reader takes it as it is; the table files are written as usual. Paths are as given on the command line.
@@ -301,7 +322,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 | `satellites_only` | whether `--satellites-only` was given |
 | `threads`, `seconds` | threads used and wall-clock time |
 
-The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
+With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
 
 ## Exit status and messages
 

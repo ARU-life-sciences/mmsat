@@ -362,3 +362,55 @@ fn tables_carry_a_provenance_line_and_stderr_is_the_run_log() {
     // timing lines (MMSAT_TIMING's) are debug lines, which the run log file always has
     assert!(text.contains("short_timing\t") && text.contains("mmsat done in "), "{text}");
 }
+
+/// `--mask-min N` writes PREFIX.mask.bed: the BED's arrays of at least N bp, merged where they
+/// overlap or abut (what `awk '$3-$2>=N' tandem.bed | bedtools merge` gives), and changes no
+/// other table.
+#[test]
+fn mask_min_writes_the_long_arrays_merged() {
+    let d = dir();
+    let input = d.join("mk.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let inp = input.to_str().unwrap();
+    let plain = find(inp, &d.join("mk_plain"), &[], None);
+    for n in ["1", "200", "5000"] {
+        let out = d.join(format!("mk{n}"));
+        let (code, json, err) = run(inp, &out, &["--mask-min", n]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(find(inp, &out, &["--mask-min", n], None), plain, "other tables");
+        let min: usize = n.parse().unwrap();
+        // the BED, filtered and merged here
+        let mut iv: Vec<(String, usize, usize)> = read_table(&out, ".tandem.bed")
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[0].to_string(), f[1].parse().unwrap(), f[2].parse().unwrap())
+            })
+            .filter(|x| x.2 - x.1 >= min)
+            .collect();
+        iv.sort_by_key(|x| x.1);
+        let mut want = String::from("#seq\tstart\tend\n");
+        let mut merged: Vec<(String, usize, usize)> = Vec::new();
+        let order: Vec<String> = records().iter().map(|r| r.0.to_string()).collect();
+        for name in &order {
+            for x in iv.iter().filter(|x| &x.0 == name) {
+                match merged.last_mut() {
+                    Some(l) if &l.0 == name && x.1 <= l.2 => l.2 = l.2.max(x.2),
+                    _ => merged.push(x.clone()),
+                }
+            }
+        }
+        for (s, b, e) in &merged {
+            want += &format!("{s}\t{b}\t{e}\n");
+        }
+        let got = read_table(&out, ".mask.bed");
+        assert_eq!(got, want, "--mask-min {n}");
+        assert!(json.contains(".mask.bed\"") && json_num(&json, "mask_bp") == merged.iter().map(|x| x.2 - x.1).sum::<usize>());
+        if n == "1" {
+            assert!(merged.len() > 1, "the test data has arrays");
+        }
+    }
+    let (code, _, _) = run(inp, &d.join("mk0"), &["--mask-min", "0"]);
+    assert_eq!(code, Some(2));
+}

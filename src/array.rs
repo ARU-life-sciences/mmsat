@@ -701,6 +701,35 @@ pub(crate) fn resolve_overlaps(mut arrays: Vec<Array>, nseq: usize, p: &Params) 
 }
 
 #[cfg(test)]
+impl Array {
+    /// An array for unit tests: `consensus` (codes), its copies one consensus length each.
+    pub(crate) fn for_test(seq: usize, start: usize, end: usize, consensus: Vec<u8>, detector: Detector) -> Array {
+        let m = consensus.len().max(1);
+        let est = PeriodEst { top: m as u32, fund: m as u32, mult: 1, top_count: 0, n: 0 };
+        let copies =
+            (start..end).step_by(m).map(|b| MonomerCopy { start: b as u32, end: (b + m).min(end) as u32, cost: 0 }).collect();
+        Array {
+            seq,
+            start,
+            end,
+            consensus,
+            consensus_family: Vec::new(),
+            hor_unit: None,
+            period_est: est,
+            copies,
+            summary: None,
+            score: 0.0,
+            family: 0,
+            strand: true,
+            hor: None,
+            gc: 0.0,
+            detector,
+            stats: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

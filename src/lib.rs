@@ -288,6 +288,7 @@ pub mod hor_pairs;
 #[cfg(feature = "fasta")]
 pub mod input;
 pub mod kmer;
+pub mod mask;
 pub mod packed;
 pub mod period;
 pub mod report;

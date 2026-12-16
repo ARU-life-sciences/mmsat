@@ -193,6 +193,22 @@ pub struct Report {
     pub hor_pairs: Option<HorPairs>,
 }
 
+#[cfg(test)]
+impl Report {
+    /// A report of `arrays` on sequences named `names` (10 kb each), for unit tests.
+    pub(crate) fn for_test(names: &[&str], arrays: Vec<Array>) -> Report {
+        Report {
+            seqs: names.iter().map(|n| SeqInfo { name: n.to_string(), len: 10_000 }).collect(),
+            arrays,
+            families: Vec::new(),
+            timings: Timings::default(),
+            divergence: None,
+            templates: None,
+            hor_pairs: None,
+        }
+    }
+}
+
 impl Report {
     /// Name of the sequence an array lies on.
     pub fn seq_name(&self, a: &Array) -> &str {

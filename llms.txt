@@ -13,7 +13,7 @@ Facts to rely on:
 
 ## Command line
 
-`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--no-provenance] [-q | -v | -vv] [--log FILE]`
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--mask-min N] [--no-provenance] [-q | -v | -vv] [--log FILE]`
 
 Writes:
 
@@ -29,6 +29,10 @@ Analyses, each only when asked for; they never change the tables above:
 - `PREFIX.hor_pairs.tsv` (`--hor-pairs`): runs of >= 10 monomers matching another run monomer by monomer (each pair differs at <= 3% of the family consensus positions), within an array, between arrays and between sequences: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, monomers, mismatches, max_mismatches, divergence. `parallel` (same order) only between arrays on the same strand, `inverted` (reverse order, an inversion) only between arrays on opposite strands. Families with consensus 50-5,000 bp. Large for human: CHM13 gives 6.4 million rows (953,629 in the summary).
 - `PREFIX.hor_summary.tsv` (`--hor-pairs`): the runs by array pair, orientation and shift: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, shift, runs, monomers, longest, mismatches, divergence. Shift: monomers from a monomer of array1 to its partner in array2, each array counted along the family's orientation; within one array, the HOR length and its multiples.
 
+More outputs, each only when asked for; they never change the tables above:
+
+- `PREFIX.mask.bed` (`--mask-min N`): BED3 (seq, start, end) of the arrays of at least N bp, merged where they overlap or abut (= `awk '$3-$2>=N' tandem.bed | bedtools merge`), for masking before whole-genome alignment (`bedtools maskfasta`, `mmft mask -b`).
+
 `--json` prints one line on stdout:
 
 - `mmsat` (version), `input`;
@@ -36,6 +40,7 @@ Analyses, each only when asked for; they never change the tables above:
 - `sequences`, `bp`, `arrays`, `array_bp`, `covered_bp`;
 - `by_detector`: `satellite`, `short`, `diverged`;
 - `with_hor`, `families`, `satellites_only`, `threads`, `seconds`;
+- only with `--mask-min`: `outputs.mask` and `mask_bp` (bases in mask.bed, after `families`);
 - only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, and `named_families`, `hor_pair_runs` after `families`.
 
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command line, input path, size and fingerprint), then one header line starting with `#` (`#seq`, `#family`). `--no-provenance` or `MM_NO_PROVENANCE=1` leaves the provenance line out (the tables are then byte for byte as mmsat 0.3 writes them). `grep -v '^#'` or `tail -n +3` skips both lines. Read with `pandas.read_csv(path, sep='\t', skiprows=1)` (`skiprows=0` without the provenance line), which keeps the header, so the first column is named `#seq` or `#family`. Don't pass `comment='#'`: that drops the header. bedtools, `sort -k1,1 -k2,2n` and `mmft mask -b` read the BED as it is. The `--json` line has no provenance line.

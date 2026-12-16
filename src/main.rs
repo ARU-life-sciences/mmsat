@@ -49,6 +49,9 @@ PREFIX.templates.tsv  families named after known repeats (--templates FASTA)\n  
 PREFIX.hor_pairs.tsv  runs of monomers matching another run, parallel (same strand) or inverted\n                        \
 (opposite strands), within and between arrays and sequences (--hor-pairs)\n  \
 PREFIX.hor_summary.tsv the runs by array pair, orientation and shift in monomers (--hor-pairs)\n\n\
+More outputs, each only when asked for (none changes the files above):\n  \
+PREFIX.mask.bed       arrays of at least N bp, merged where they overlap or abut, for masking\n                        \
+before alignment (--mask-min N)\n\n\
 Coordinates are 0-based and half-open, as in BED. Every table starts with a provenance line, \
 `#mm {json}` (tool, version, git commit, command line, input fingerprints), then its header \
 line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. The --json line on stdout has none. \
@@ -128,6 +131,10 @@ struct FindArgs {
     /// Fewest consecutive monomer pairs in a reported run
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Analyses")]
     hor_pairs_min: u64,
+    /// Also write PREFIX.mask.bed: the arrays of at least N bp, merged where they overlap or abut
+    /// (seq, start, end), to mask before whole-genome alignment or SV calling
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), help_heading = "More outputs")]
+    mask_min: Option<u64>,
     /// Leave out the provenance line (#mm {json}) at the top of every table (also
     /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3
     #[arg(long, help_heading = "Provenance")]
@@ -270,6 +277,13 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         Out::create(&a.out, ".hor_pairs.tsv", prov)?.write(|w| mmsat::report::write_hor_pairs(w, &r))?;
         Out::create(&a.out, ".hor_summary.tsv", prov)?.write(|w| mmsat::report::write_hor_summary(w, &r))?;
     }
+    let mut mask_bp = 0u64;
+    if let Some(n) = a.mask_min {
+        let iv = mmsat::mask::mask_intervals(&r, n as usize);
+        mask_bp = iv.iter().map(|x| (x.2 - x.1) as u64).sum();
+        step!("mask: {} intervals, {mask_bp} bp, from arrays of at least {n} bp", iv.len());
+        Out::create(&a.out, ".mask.bed", prov)?.write(|w| mmsat::mask::write_mask_bed(w, &r, n as usize))?;
+    }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());
     let mut extra = String::new();
@@ -319,6 +333,10 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         if a.hor_pairs {
             more_out += &format!(",\"hor_pairs\":{},\"hor_summary\":{}", path(".hor_pairs.tsv"), path(".hor_summary.tsv"));
             more += &format!(",\"hor_pair_runs\":{n_pairs}");
+        }
+        if a.mask_min.is_some() {
+            more_out += &format!(",\"mask\":{}", path(".mask.bed"));
+            more += &format!(",\"mask_bp\":{mask_bp}");
         }
         // a bare JSON object, with no provenance line, so JSON readers take it as it is
         writeln!(
