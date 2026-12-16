@@ -4,6 +4,8 @@
 # Outputs of every config are compared with the first. Timing logs keep batch/util lines.
 #   speed_configs.sh THREADS FASTA OUT "label=bin" "label2=bin,--in-flight 2" ...
 set -euo pipefail
+# tables without the provenance line (#mm, mmsat 0.4), so they compare byte for byte with 0.3's
+export MM_NO_PROVENANCE=1
 j=$1 fa=$2 out=$3; shift 3
 mkdir -p $out
 w=$(mktemp -d /tmp/mmsat_genome.XXXXXX); trap 'rm -rf "$w"' EXIT

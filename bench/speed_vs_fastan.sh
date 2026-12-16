@@ -3,6 +3,8 @@
 #   speed_vs_fastan.sh THREADS FASTA OUT ROUNDS REF_BIN NEW_BIN
 # Writes OUT/{ref,new.R,fastan.R,fatogdb.R}.time; outputs of new.1 are compared with ref.
 set -euo pipefail
+# tables without the provenance line (#mm, mmsat 0.4), so they compare byte for byte with 0.3's
+export MM_NO_PROVENANCE=1
 j=$1 fa=$2 out=$3 rounds=$4 ref=$5 new=$6
 mkdir -p $out
 w=$(mktemp -d /tmp/mmsat_alt.XXXXXX); trap 'rm -rf "$w"' EXIT

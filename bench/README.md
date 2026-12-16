@@ -36,7 +36,9 @@ on Lustre (`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench`), not i
 The farm's nodes are shared (AMD EPYC 7713), and the same binary's time varies by up to a quarter
 between jobs, so every comparison runs its tools in one job, on one node; FasTAN and a reference
 mmsat run in the same job as the build being timed.
-Run them as LSF jobs (`bq`): they copy inputs to node-local `/tmp` and remove them on exit.
+Run them as LSF jobs (`bq`): they copy inputs to node-local `/tmp` and remove them on exit. They
+set `MM_NO_PROVENANCE=1`, so the tables of mmsat 0.4 and later have no `#mm` provenance line and
+compare byte for byte with those of 0.3 builds (which never had one).
 - `speed_vs_fastan.sh THREADS FASTA OUT ROUNDS REF_BIN NEW_BIN`: one run of a reference mmsat, then
   ROUNDS of the new build and FasTAN (FAtoGDB + FasTAN -vamp) alternating; checks the new build's
   tables against the reference's.
@@ -67,7 +69,8 @@ bq -q yesterday -n 2 -m 4G -t 2h -J planted -- \
 python3 bench/evaluate.py $B/planted/truth.tsv $B/planted/eval trf=$B/planted/run/trf.calls.tsv \
   fastan=$B/planted/run/fastan.calls.tsv dev=$B/planted/run/dev.calls.tsv
 ```
-`MMSAT_TIMING=1` prints each stage's time, the short detector's per sequence, the family step's
+`MMSAT_TIMING=1` (from 0.4, the run log's debug lines, as `-vv`; each line then starts with
+`mmsat [h:mm:ss] `) prints each stage's time, the short detector's per sequence, the family step's
 parts, each batch's span, and every 2 s the cores the process used (to find idle threads);
 `MMSAT_DEBUG=1` prints every candidate and alignment.
 
