@@ -154,6 +154,14 @@
 //! defines what each reports. The idea of all three comes from TRASH_2 (MIT
 //! licence, © 2024 TRASH); the methods are mmsat's own.
 //!
+//! # Comparing genomes
+//!
+//! [`compare::Comparer`] runs the engine on several inputs (genomes,
+//! haplotypes, or subgenomes of one assembly), matches their families, and
+//! for every satellite family that two groups share measures diversity
+//! within and divergence between them, and calls the pair homogenised,
+//! separate, taken over or partial; [`compare`] describes the method.
+//!
 //! # Recipes
 //!
 //! **The satellite engine alone, as mmsat 0.1** (for cdet, or tables
@@ -268,6 +276,9 @@
 //!   traceback, and [`align::circular_start`], an exact circular alignment;
 //! - [`templates::circular_distance`], the exact least edit distance over
 //!   rotations;
+//! - [`hor_pairs::MonomerSet::nearest`], the nearest of many bit-plane
+//!   monomers to one, and [`hor_pairs::find_runs_between`], runs of paired
+//!   monomers between blocks of a set only;
 //! - [`hor_pairs::find_runs`], runs of paired monomers in a
 //!   [`hor_pairs::MonomerSet`];
 //! - [`segment::max_segments`], the Ruzzo–Tompa maximal scoring

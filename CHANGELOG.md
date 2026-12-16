@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+`mmsat compare` compares tandem repeats across genomes, haplotypes or subgenomes. `mmsat find` output is unchanged: byte for byte as 0.3.1 on *A. thaliana* Kew-1 and human CHM13 (16 threads, `--monomers`, and the `--json` line apart from version and time).
+
+- Each input is one group (named after its file, or `--names`), or `--groups TSV` maps sequences to groups, so one assembly can be split into subgenomes. Each input goes through `find` with the same detectors and settings; only family consensuses, counts, and the copies and bases of arrays within reach of the analysed lengths are kept between inputs.
+- Families are matched across inputs by the rule of `--templates`: exact circular edit distance over every rotation and both strands, identity at least 0.7 (`--match-identity`), consensus lengths within 15% (`--match-len-diff`); largest first, candidates from shared k-mers. Families under 50 bp match by identical canonical unit. `PREFIX.compare_families.tsv` gives arrays, copies and bp per group for every family, so families present in one group and absent from another show directly; `PREFIX.compare_members.tsv` gives each input family's place.
+- Families of 50 to 5,000 bp in two groups or more are analysed: every copy is aligned to the shared consensus, in its array's strand and phase, and put on its coordinates. From symbol counts per position: diversity within each group between monomers on different sequences (pairs within one array are near-clonal and would make any two groups look apart), the same within sequences, d_xy, net divergence and Hudson's F_ST (`PREFIX.compare_pairs.tsv`, `PREFIX.compare_groups.tsv` with each group's consensus). Up to 500 monomers per group are compared with every monomer of the family by XOR and popcount for their nearest relatives in the other group and at home on another sequence; from these come `mixing` and each group's share of `private` monomers (nearest relative in the other group at least 1.25 times as far as at home, plus 3 differences).
+- Each pair of groups gets a call from the private shares: `homogenised`, `separate`, `takeover` (with the `donor`), `partial` or `few`. On simulations (one pool of one or two variants, separate variants, takeover, and two groups against an outgroup; 4 or 8 chromosomes per group, two drift levels, 50 replicates each), 1,380 of 1,400 calls were right: 16 of the 20 wrong calls were groups drawn from one pool of two variants (14 of them with 4 chromosomes per group), called partial or takeover, and 4 were takeovers called homogenised. A first version split monomers into two types by k-modes; it read each chromosome's own subfamily as a group type and called one pool a takeover, and was dropped.
+- Runs of monomers copied between groups (as `--hor-pairs` finds them, between groups only) are summed per pair of groups and listed per pair of arrays in `PREFIX.compare_exchange.tsv`, with the longest run's divergence.
+- `--json` prints the counts, calls and time per stage. [docs/output.md](docs/output.md#mmsat-compare) defines every column.
+- Library: module `compare` (`Comparer`, `CompareParams`, `Comparison` and its row types, `write_*`); `MonomerSet::nearest`, `mismatches_with` and `unknown`; `hor_pairs::find_runs_between`.
+
 ## 0.3.1 (Athalamia)
 
 A crash fix; output is otherwise unchanged.
