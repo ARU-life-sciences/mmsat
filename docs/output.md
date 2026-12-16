@@ -386,18 +386,18 @@ With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_
 | 1 | an error: the input cannot be read or parsed, a sequence is longer than 4,294,967,295 bp, or an output cannot be written. The message on stderr names the file. |
 | 2 | bad command-line arguments |
 
-stderr is the run log, in the form every mm\* tool writes:
+stderr is the run log, in the form every mm\* tool writes. For `mmsat find chm13v2.0.fa.gz -o chm13 -j 16 --monomers` on a shared node:
 
 ```
-mmsat 0.4.0 find · started 2026-12-16 10:03:15 UTC · 16 threads · chm13.fa.gz (935.1 MB)
-mmsat [0:00:00] finding tandem arrays in chm13.fa.gz, 100 Mb at a time
-mmsat [0:01:05] read 25 sequences, 3117292070 bp; grouping arrays into families
-mmsat [0:01:12] writing tables to chm13.*
-mmsat [0:01:13] 25 sequences, 3117292070 bp; 470866 arrays (…), … families; scan …s, arrays …s, HOR …s, diverged …s (… arrays), short …s (… arrays), families …s
-mmsat done in 73.2s · CPU 1101.4s · peak memory 9.8 GB
+mmsat 0.4.0 find · started 2026-12-16 12:41:06 UTC · 16 threads · chm13v2.0.fa.gz (981 MB)
+mmsat [0:00:00] finding tandem arrays in chm13v2.0.fa.gz, 100 Mb at a time
+mmsat [0:03:05] read 25 sequences, 3117292070 bp; grouping arrays into families
+mmsat [0:04:13] writing tables to chm13.*
+mmsat [0:04:21] 25 sequences, 3117292070 bp; 701407 arrays (377093890 bp), 200659 families; scan 16.7s, arrays 125.2s, HOR 70.2s, diverged 72.8s (194427 arrays), short 170.2s (560929 arrays), families 36.4s
+mmsat done in 4m22s · CPU 33m26s (7.7 cores) · peak memory 2.4 GB
 ```
 
-The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
+The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189321420 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
 
 | Flag | Environment | Shows |
 |---|---|---|
