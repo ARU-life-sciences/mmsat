@@ -33,6 +33,7 @@ use crate::seq::{DEC, NB};
 use crate::{Array, Report};
 use rayon::prelude::*;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Score of a match in TRF's alignment.
 pub const MATCH: i64 = 2;
@@ -292,24 +293,21 @@ fn wrap_whole(t: &[u8], c: &[u8], f: &mut impl FnMut(Col)) {
     let mut ptr = vec![0u8; n * m];
     let mut prev = vec![0i32; m];
     let mut cur = vec![NEG; m];
+    let sc = |a: u8, j: usize| if a < NB && a == c[j] { ma } else { -mi };
     for i in 0..n {
         let a = t[i];
         let p = &mut ptr[i * m..(i + 1) * m];
-        cur.fill(NEG);
-        for j in 0..m {
-            let k = if j + 1 == m { 0 } else { j + 1 };
-            let s = prev[j] + if a < NB && a == c[j] { ma } else { -mi };
-            if s > cur[k] {
-                cur[k] = s;
-                p[k] = 1;
-            }
+        // the diagonal reaches every state of the row first, from the state before it
+        cur[0] = prev[m - 1] + sc(a, m - 1);
+        for j in 0..m - 1 {
+            cur[j + 1] = prev[j] + sc(a, j);
         }
+        p.fill(1);
         for j in 0..m {
             let v = prev[j] - id;
-            if v > cur[j] {
-                cur[j] = v;
-                p[j] = 2;
-            }
+            let up = v > cur[j];
+            cur[j] = if up { v } else { cur[j] };
+            p[j] = if up { 2 } else { p[j] };
         }
         // deletions run forward around the ring; two passes reach every position
         for _ in 0..2 {
@@ -411,13 +409,40 @@ pub fn tandem_stats(a: &Array, s: &[u8]) -> TandemStats {
         return TandemStats { bases, insertions: s.len() as u64, whole: true, ..TandemStats::default() };
     }
     let mut acc = Acc::new(&a.consensus);
+    let t0 = std::time::Instant::now();
     let whole = s.len().saturating_mul(m) <= WHOLE_CELLS || a.copies.is_empty();
     if whole {
         wrap_whole(s, &a.consensus, &mut |c| acc.push(c));
     } else {
         per_copy(a, s, &mut |c| acc.push(c));
     }
+    let (t, n, cells) = if whole { (&T_WHOLE, &N_WHOLE, &CELLS_WHOLE) } else { (&T_COPY, &N_COPY, &CELLS_COPY) };
+    t.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    n.fetch_add(1, Relaxed);
+    cells.fetch_add((s.len() * m) as u64, Relaxed);
     TandemStats { bases, whole, ..acc.finish() }
+}
+
+static T_WHOLE: AtomicU64 = AtomicU64::new(0);
+static N_WHOLE: AtomicU64 = AtomicU64::new(0);
+static CELLS_WHOLE: AtomicU64 = AtomicU64::new(0);
+static T_COPY: AtomicU64 = AtomicU64::new(0);
+static N_COPY: AtomicU64 = AtomicU64::new(0);
+static CELLS_COPY: AtomicU64 = AtomicU64::new(0);
+
+/// Totals of [`tandem_stats`] since the process started (a timing line, `-vv`): arrays, cells
+/// (length × consensus length) and thread-seconds, aligned whole and copy by copy.
+pub(crate) fn timing_summary() -> String {
+    let f = |a: &AtomicU64| a.load(Relaxed);
+    format!(
+        "tandem stats (thread-seconds): whole {} arrays, {:.0}M cells, {:.2}s; copy by copy {} arrays, {:.0}M cells, {:.2}s",
+        f(&N_WHOLE),
+        f(&CELLS_WHOLE) as f64 / 1e6,
+        f(&T_WHOLE) as f64 / 1e9,
+        f(&N_COPY),
+        f(&CELLS_COPY) as f64 / 1e6,
+        f(&T_COPY) as f64 / 1e9
+    )
 }
 
 /// The first lines of a `.dat` file, in TRF's shape (six lines, then two blank ones), naming
@@ -456,8 +481,9 @@ fn dat_line(w: &mut Vec<u8>, a: &Array, st: &TandemStats, seq: &[u8]) -> io::Res
 }
 
 /// Writes TRF's `.dat` layout: a banner, then for every sequence (those without arrays too) a
-/// `Sequence:` and a `Parameters:` line and one line per array ([`dat_line`]). `params` is the
-/// text after `Parameters: `. Needs [`crate::Report::tandem_stats`] and
+/// `Sequence:` and a `Parameters:` line and one line per array (start, end, period, copies,
+/// consensus size, % matches, % indels, score, % A C G T, entropy, consensus, sequence).
+/// `params` is the text after `Parameters: `. Needs [`crate::Report::tandem_stats`] and
 /// [`crate::Report::bases`] ([`crate::Params::tandem_stats`]); fails without them.
 pub fn write_dat<W: Write>(w: &mut W, r: &Report, params: &str) -> io::Result<()> {
     let (Some(stats), Some(bases)) = (&r.tandem_stats, &r.bases) else {

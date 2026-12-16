@@ -700,6 +700,7 @@ impl Engine {
             }
         }
         if self.p.tandem_stats {
+            crate::timing::timing!("{}", trf::timing_summary());
             (r.tandem_stats, r.bases) = (Some(stats), Some(bases));
         }
         r
