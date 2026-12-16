@@ -60,6 +60,8 @@ Every table mmsat writes to a file starts with one line that says how it was mad
 
 It has no date, host or thread count, so the same build, arguments and inputs give the same bytes. `--no-provenance`, or `MM_NO_PROVENANCE=1` in the environment, leaves it out, and the tables are then byte for byte those of mmsat 0.3.
 
+`PREFIX.dat` (`--trf`) and `PREFIX.rm.out` (`--rm-out`) never have the line: they are made for TRF's and RepeatMasker's readers, which skip a fixed number of header lines (`tail -n +4` for a RepeatMasker `.out`) and would read the line as data. mm-io's conventions leave the record out of such outputs.
+
 Readers: bedtools (`sort`, `merge`, `maskfasta`, `intersect`), `sort -k1,1 -k2,2n`, `mmft mask -b`, tabix and DuckDB's `read_csv` take the line as they take the header line. pandas does not: use `pd.read_csv(path, sep="\t", skiprows=1)` (the header then names the first column `#seq` or `#family`), or `skiprows=0` for a table written with `--no-provenance`. `grep -v '^#'` drops both lines.
 
 ## Copy identity
@@ -285,7 +287,7 @@ chr1	2131420	2142000
 
 ### TRF layout (`PREFIX.dat`, `--trf`)
 
-Every array in the layout of Tandem Repeats Finder's `.dat` file (TRF 4.09, `-d`), with TRF's statistics, so tools written for TRF output take mmsat's. After the provenance line come six banner lines naming mmsat and two blank lines; then, for every sequence (those without arrays too), `Sequence: NAME`, three blank lines, `Parameters: 2 7 7 80 10 50 10000`, two blank lines and one line per array; two blank lines separate sequences. In the `Parameters:` line only the scores (match 2, mismatch 7, indel 7) and the longest period (`--max-period`) describe mmsat's run; 80, 10 and 50 are TRF's defaults, kept for the shape. A data line has 15 fields separated by single spaces:
+Every array in the layout of Tandem Repeats Finder's `.dat` file (TRF 4.09, `-d`), with TRF's statistics, so tools written for TRF output take mmsat's. It has no provenance line: six banner lines naming mmsat and two blank lines come first; then, for every sequence (those without arrays too), `Sequence: NAME`, three blank lines, `Parameters: 2 7 7 80 10 50 10000`, two blank lines and one line per array; two blank lines separate sequences. In the `Parameters:` line only the scores (match 2, mismatch 7, indel 7) and the longest period (`--max-period`) describe mmsat's run; 80, 10 and 50 are TRF's defaults, kept for the shape. A data line has 15 fields separated by single spaces:
 
 ```
 301 420 20 6.0 20 96 0 222 48 20 10 21 1.78 GCTAAAGACAATTACATAAC GCTAAAGACAATTACATAACGCTAAAGACATTTACATAACGCTAAA…
@@ -310,7 +312,7 @@ On the 4,975 Kew-1 arrays that mmsat and TRF call at the same start, end and con
 
 ### RepeatMasker layout (`PREFIX.rm.out`, `--rm-out`)
 
-Every array as a line of RepeatMasker's `.out` file, after the provenance line and RepeatMasker's two header lines and a blank line, in RepeatMasker's column widths, so tools that read RepeatMasker annotations (`rep relabel`, RepeatMasker's own utilities, genome browsers' converters) take mmsat's arrays with the rest of a repeat annotation:
+Every array as a line of RepeatMasker's `.out` file, after RepeatMasker's two header lines and a blank line (and no provenance line, so `tail -n +4` gives the data lines), in RepeatMasker's column widths, so tools that read RepeatMasker annotations (`rep relabel`, RepeatMasker's own utilities, genome browsers' converters) take mmsat's arrays with the rest of a repeat annotation:
 
 ```
    SW  perc perc perc  query      position in query           matching       repeat              position in  repeat

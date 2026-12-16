@@ -58,7 +58,8 @@ PREFIX.rm.out         RepeatMasker's .out layout: one line per array, named (CA)
 or template, class Simple_repeat or Satellite (--rm-out)\n\n\
 Coordinates are 0-based and half-open, as in BED. Every table starts with a provenance line, \
 `#mm {json}` (tool, version, git commit, command line, input fingerprints), then its header \
-line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. The --json line on stdout has none. \
+line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. PREFIX.dat and PREFIX.rm.out have \
+none, as TRF's and RepeatMasker's readers skip a fixed header; nor has the --json line on stdout. \
 Every column is described at https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md";
 
 const FIND_AFTER: &str = "Examples:\n  \
@@ -150,7 +151,8 @@ struct FindArgs {
     #[arg(long, help_heading = "More outputs")]
     rm_out: bool,
     /// Leave out the provenance line (#mm {json}) at the top of every table (also
-    /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3
+    /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3; PREFIX.dat and
+    /// PREFIX.rm.out never have one
     #[arg(long, help_heading = "Provenance")]
     no_provenance: bool,
     /// Fingerprint whole input files in the provenance line, not just their first and last MiB
@@ -191,11 +193,18 @@ struct Out {
 
 impl Out {
     fn create(prefix: &Path, suffix: &str, prov: &mmio::Provenance) -> Result<Out> {
-        let path = with_suffix(prefix, suffix);
-        let mut w = BufWriter::new(File::create(&path).with_context(|| format!("creating {}", path.display()))?);
-        if prov.wanted(Some(&path)) {
-            prov.write_table(&mut w).with_context(|| format!("writing {}", path.display()))?;
+        let mut out = Out::create_foreign(prefix, suffix)?;
+        if prov.wanted(Some(&out.path)) {
+            prov.write_table(&mut out.w).with_context(|| format!("writing {}", out.path.display()))?;
         }
+        Ok(out)
+    }
+
+    /// A file in another tool's format (TRF's .dat, RepeatMasker's .out), whose readers skip a
+    /// fixed header: no provenance line (mm-io's CONVENTIONS.md).
+    fn create_foreign(prefix: &Path, suffix: &str) -> Result<Out> {
+        let path = with_suffix(prefix, suffix);
+        let w = BufWriter::new(File::create(&path).with_context(|| format!("creating {}", path.display()))?);
         Ok(Out { path, w })
     }
 
@@ -302,10 +311,10 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if a.trf {
         // TRF's scores and default probabilities and minimum score, then mmsat's longest period
         let params = format!("2 7 7 80 10 50 {}", a.max_period);
-        Out::create(&a.out, ".dat", prov)?.write(|w| mmsat::trf::write_dat(w, &r, &params))?;
+        Out::create_foreign(&a.out, ".dat")?.write(|w| mmsat::trf::write_dat(w, &r, &params))?;
     }
     if a.rm_out {
-        Out::create(&a.out, ".rm.out", prov)?.write(|w| mmsat::rmout::write_rm_out(w, &r))?;
+        Out::create_foreign(&a.out, ".rm.out")?.write(|w| mmsat::rmout::write_rm_out(w, &r))?;
     }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());

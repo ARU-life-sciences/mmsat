@@ -479,6 +479,47 @@ fn trf_writes_the_dat_layout_one_line_per_array() {
     }
 }
 
+/// MS-09: PREFIX.dat and PREFIX.rm.out began with the `#mm` provenance line, so readers that
+/// skip RepeatMasker's fixed three header lines (`tail -n +4`) or TRF's banner read a header
+/// as data. With provenance on, the tables have the line and these two start with their
+/// formats' own headers.
+#[test]
+fn ms09_trf_and_rm_out_start_with_their_own_headers() {
+    let d = dir();
+    let input = d.join("ms09.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let out = d.join("ms09");
+    let o = Command::new(env!("CARGO_BIN_EXE_mmsat"))
+        .args(["find", input.to_str().unwrap(), "-j", "2", "--trf", "--rm-out", "-o"])
+        .arg(&out)
+        .env_remove("MM_NO_PROVENANCE")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    let raw = |suffix: &str| {
+        let mut p = out.as_os_str().to_owned();
+        p.push(suffix);
+        std::fs::read_to_string(p).unwrap()
+    };
+    assert!(raw(".arrays.tsv").starts_with("#mm {"), "provenance is on");
+    let dat = raw(".dat");
+    assert!(
+        dat.starts_with("Tandem repeats found by mmsat, in the .dat layout of Tandem Repeats Finder\n\nmmsat\n"),
+        "{dat}"
+    );
+    let rm = raw(".rm.out");
+    let header = "   SW  perc perc perc  query      position in query           matching       repeat              position in  repeat\n\
+score  div. del. ins.  sequence    begin     end    (left)    repeat         class/family         begin  end (left)   ID\n\n";
+    assert!(rm.starts_with(header), "{rm}");
+    // `tail -n +4` gives the data lines alone
+    let data: Vec<&str> = rm.lines().skip(3).collect();
+    assert!(!data.is_empty());
+    for l in data {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        assert!(f.len() == 15 && f[0].parse::<u64>().is_ok() && f[14].parse::<u64>().is_ok(), "{l}");
+    }
+}
+
 /// `--rm-out` writes PREFIX.rm.out in RepeatMasker's .out layout: its header, then one line per
 /// array that a RepeatMasker reader (15 whitespace-separated fields, integer score and ID, as
 /// `rep` reads them) takes; Simple_repeat `(unit)n` up to 20 bp, Satellite named after the
