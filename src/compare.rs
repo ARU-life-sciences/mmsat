@@ -141,8 +141,10 @@ pub struct CompareParams {
     pub private_ratio: f64,
     /// ... plus this many (defaults 1.25 and 3).
     pub private_add: u32,
-    /// Runs of paired monomers between groups; `None` skips them. Families
-    /// outside its `min_unit..=max_unit` are skipped too.
+    /// Runs of paired monomers between groups, in every analysed family;
+    /// `None` skips them. Its `max_div` and `min_run` are used; its
+    /// `min_unit` and `max_unit` are not ([`CompareParams::min_unit`] and
+    /// [`CompareParams::max_unit`] decide which families are analysed).
     pub exchange: Option<HorPairParams>,
 }
 
@@ -1621,11 +1623,10 @@ impl FamWork {
     }
 
     /// Runs between groups, summed by pair of groups and by array pair.
+    /// Every analysed family is searched: `hp`'s own unit range is not
+    /// used (MS-11).
     fn exchange(&mut self, hp: &HorPairParams) {
         let l = self.unit();
-        if !(hp.min_unit..=hp.max_unit).contains(&l) {
-            return;
-        }
         let starts: Vec<usize> = self.present.iter().map(|x| x.1).collect();
         let runs = hor_pairs::find_runs_between(&self.set, hp, &starts);
         let group_of = |i: usize| self.present.partition_point(|x| x.2 <= i);

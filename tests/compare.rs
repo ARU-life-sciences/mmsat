@@ -191,6 +191,32 @@ fn takeover_when_one_type_is_in_both_and_a_remnant_in_one() {
     assert!(x.longest == p.longest && x.longest_divergence() < 0.01, "{x:?}");
 }
 
+/// MS-11: the exchange step skipped families outside its own
+/// `HorPairParams` range (50 to 5,000 bp), which `--min-unit` and
+/// `--max-unit` did not widen: a family analysed outside it always had no
+/// runs, which read as no exchange. Here a 40 bp family, analysed from
+/// `min_unit` 30, with an array copied between the groups.
+#[test]
+fn exchange_is_looked_for_in_every_analysed_family() {
+    let mut r = Rng(0x40_0011);
+    let a = r.seq(40);
+    let b = r.subst(&a, 120);
+    let ga_chr: Vec<Vec<u8>> = (0..4).map(|_| chromosome(&mut r, &a)).collect();
+    let copy = r.subst(&ga_chr[0], 3);
+    let gb_chr = vec![copy, chromosome(&mut r, &a), chromosome(&mut r, &b), chromosome(&mut r, &b)];
+    let cp = CompareParams { min_unit: 30, exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() };
+    let mut c = Comparer::new(Params::default(), cp);
+    for (name, chrs) in [("A", ga_chr), ("B", gb_chr)] {
+        let g = name.to_string();
+        c.add_sequences(name, &named(name, chrs), |_| Some(g.clone()));
+    }
+    let c = c.finish();
+    let fi = c.families.iter().position(|f| f.analysed && (38..=42).contains(&f.consensus.len())).expect("the 40 bp family, analysed");
+    let p = c.pairs.iter().find(|p| p.family == fi).expect("a pair in the 40 bp family");
+    assert!(p.runs > 0 && p.longest >= 20, "{p:#?}");
+    assert!(c.exchange.iter().any(|x| x.family == fi), "{:?}", c.exchange);
+}
+
 #[test]
 fn complete_takeover_reads_as_one_pool_and_an_outgroup_tells() {
     let mut r = Rng(0x40_0004);
