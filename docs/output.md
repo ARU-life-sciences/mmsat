@@ -23,6 +23,7 @@ More outputs, each only when asked for, also never change the tables above ([Mor
 | File | One row per | Sorted by |
 |---|---|---|
 | `PREFIX.mask.bed` (`--mask-min N`) | stretch of arrays of at least N bp, merged | input sequence order, then start |
+| `PREFIX.dat` (`--trf`) | array, in Tandem Repeats Finder's `.dat` layout | input sequence order, then start |
 
 With `--json` it also prints a one-line JSON summary on stdout (below).
 
@@ -280,6 +281,31 @@ chr1	121796048	125790960
 |---|---|
 | `seq`, `start`, `end` | a merged stretch, 0-based, half-open |
 
+### TRF layout (`PREFIX.dat`, `--trf`)
+
+Every array in the layout of Tandem Repeats Finder's `.dat` file (TRF 4.09, `-d`), with TRF's statistics, so tools written for TRF output take mmsat's. After the provenance line come six banner lines naming mmsat and two blank lines; then, for every sequence (those without arrays too), `Sequence: NAME`, three blank lines, `Parameters: 2 7 7 80 10 50 10000`, two blank lines and one line per array; two blank lines separate sequences. In the `Parameters:` line only the scores (match 2, mismatch 7, indel 7) and the longest period (`--max-period`) describe mmsat's run; 80, 10 and 50 are TRF's defaults, kept for the shape. A data line has 15 fields separated by single spaces:
+
+```
+301 420 20 6.0 20 96 0 222 48 20 10 21 1.78 GCTAAAGACAATTACATAAC GCTAAAGACAATTACATAACGCTAAAGACATTTACATAACGCTAAA…
+```
+
+| Field | Meaning |
+|---|---|
+| start, end | 1-based, inclusive (start = BED start + 1) |
+| period | the array's period (`period` of `arrays.tsv`) |
+| copies | consensus positions the alignment covers (matches, mismatches, deletions) / consensus size, one decimal |
+| consensus size | `cons_len` |
+| % matches, % indels | between **adjacent copies** (TRF's definition), truncated |
+| score | the alignment's score: +2 a match, −7 a mismatch or an indel |
+| A, C, G, T | percent of the array's A, C, G and T, truncated |
+| entropy | Shannon entropy of those four fractions, bits (0–2), two decimals |
+| consensus | the array's consensus on the + strand, from the position the array starts at |
+| sequence | the array's bases |
+
+How they are computed: the array is aligned to its consensus, wrapping around from one copy to the next, end to end, with TRF's scores, starting at whichever position of the consensus scores best (the phase). Copies are cut where the alignment comes back to that position, and copy *k* is compared with copy *k* + 1 column by column through their alignments to the consensus: two bases a match or mismatch, a base against a deletion an indel; inserted bases after a position both cover are compared in order, the surplus counted as indels. These definitions were worked out from TRF's own output, run as a black box; recomputed from TRF's consensus and sequence they give TRF's value for 14,732 of TRF's 14,791 *A. thaliana* Kew-1 arrays (score), 14,765 (copies), 14,579 and 14,581 (% matches, % indels), 14,790 (composition) and 14,790 (entropy). The differences come from ties between equally good alignments and, for the score, from a phase that scores better than the one TRF fixed. Arrays longer than 16.8 million cells (length × consensus size) are aligned copy by copy at unit cost instead, and the counts are taken from those alignments; their score can be below TRF's minimum of 50, even negative, and arrays of the other detectors can also score below 50.
+
+On the 4,975 Kew-1 arrays that mmsat and TRF call at the same start, end and consensus size, the two agree on copies for 4,971, % matches 4,921, % indels 4,916, score 4,875, composition 4,975 and entropy 4,975; where the consensus is also the same (4,209 arrays), on copies, score, composition and entropy for all, and % matches for 4,203 and % indels for 4,198 (each within 3). `period` agrees for 4,860 (TRF estimates it from the distances between matches; mmsat takes its median copy length).
+
 ## JSON summary (`--json`)
 
 One object on one line on stdout, with no provenance line, so any JSON reader takes it as it is; the table files are written as usual. Paths are as given on the command line.
@@ -322,7 +348,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 | `satellites_only` | whether `--satellites-only` was given |
 | `threads`, `seconds` | threads used and wall-clock time |
 
-With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
+With `--trf`, `outputs` gains `trf` (the `.dat` file). With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
 
 ## Exit status and messages
 

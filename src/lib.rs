@@ -298,6 +298,7 @@ pub mod seq;
 pub mod short;
 pub mod templates;
 mod timing;
+pub mod trf;
 pub mod wrap;
 
 pub use analyses::{Analyses, ArrayDivergence, Block, HorPair, HorPairSummary, HorPairs};
@@ -312,6 +313,7 @@ pub use input::{ReadOptions, find_file, find_file_with, read_templates};
 pub use seq::Sequence;
 pub use short::ShortParams;
 pub use templates::{Template, TemplateHit, TemplateParams};
+pub use trf::TandemStats;
 
 // compile the README's examples as doctests
 #[doc = include_str!("../README.md")]

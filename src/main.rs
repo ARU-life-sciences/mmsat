@@ -51,7 +51,9 @@ PREFIX.hor_pairs.tsv  runs of monomers matching another run, parallel (same stra
 PREFIX.hor_summary.tsv the runs by array pair, orientation and shift in monomers (--hor-pairs)\n\n\
 More outputs, each only when asked for (none changes the files above):\n  \
 PREFIX.mask.bed       arrays of at least N bp, merged where they overlap or abut, for masking\n                        \
-before alignment (--mask-min N)\n\n\
+before alignment (--mask-min N)\n  \
+PREFIX.dat            Tandem Repeats Finder's .dat layout: one line per array with TRF's statistics\n                        \
+(copies, % matches and indels between adjacent copies, score, composition, entropy) (--trf)\n\n\
 Coordinates are 0-based and half-open, as in BED. Every table starts with a provenance line, \
 `#mm {json}` (tool, version, git commit, command line, input fingerprints), then its header \
 line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. The --json line on stdout has none. \
@@ -135,6 +137,11 @@ struct FindArgs {
     /// (seq, start, end), to mask before whole-genome alignment or SV calling
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), help_heading = "More outputs")]
     mask_min: Option<u64>,
+    /// Also write PREFIX.dat, Tandem Repeats Finder's .dat layout: one line per array with TRF's
+    /// statistics (start and end 1-based, period, copies, consensus size, % matches and % indels
+    /// between adjacent copies, score at +2/-7/-7, % A C G T, entropy, consensus, sequence)
+    #[arg(long, help_heading = "More outputs")]
+    trf: bool,
     /// Leave out the provenance line (#mm {json}) at the top of every table (also
     /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3
     #[arg(long, help_heading = "Provenance")]
@@ -249,6 +256,7 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         keep_copies: a.monomers,
         batches_in_flight: a.in_flight.max(1),
         analyses,
+        tandem_stats: a.trf,
         ..base
     };
     let mut e = Engine::new(p);
@@ -283,6 +291,11 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         mask_bp = iv.iter().map(|x| (x.2 - x.1) as u64).sum();
         step!("mask: {} intervals, {mask_bp} bp, from arrays of at least {n} bp", iv.len());
         Out::create(&a.out, ".mask.bed", prov)?.write(|w| mmsat::mask::write_mask_bed(w, &r, n as usize))?;
+    }
+    if a.trf {
+        // TRF's scores and default probabilities and minimum score, then mmsat's longest period
+        let params = format!("2 7 7 80 10 50 {}", a.max_period);
+        Out::create(&a.out, ".dat", prov)?.write(|w| mmsat::trf::write_dat(w, &r, &params))?;
     }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());
@@ -333,6 +346,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         if a.hor_pairs {
             more_out += &format!(",\"hor_pairs\":{},\"hor_summary\":{}", path(".hor_pairs.tsv"), path(".hor_summary.tsv"));
             more += &format!(",\"hor_pair_runs\":{n_pairs}");
+        }
+        if a.trf {
+            more_out += &format!(",\"trf\":{}", path(".dat"));
         }
         if a.mask_min.is_some() {
             more_out += &format!(",\"mask\":{}", path(".mask.bed"));

@@ -414,3 +414,67 @@ fn mask_min_writes_the_long_arrays_merged() {
     let (code, _, _) = run(inp, &d.join("mk0"), &["--mask-min", "0"]);
     assert_eq!(code, Some(2));
 }
+
+/// `--trf` writes PREFIX.dat in TRF's .dat layout, which a reader keyed on `Sequence:` lines and
+/// lines of 15 space-separated fields (as TRF .dat converters are) takes as it takes TRF's: one
+/// line per array, 1-based inclusive coordinates, every sequence listed; no other table changes.
+#[test]
+fn trf_writes_the_dat_layout_one_line_per_array() {
+    let d = dir();
+    let input = d.join("trf.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let inp = input.to_str().unwrap();
+    let out = d.join("trf");
+    let (code, json, err) = run(inp, &out, &["--trf"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(json.contains("\"trf\":") && json.contains(".dat\""), "{json}");
+    assert_eq!(find(inp, &out, &["--trf"], None), find(inp, &d.join("trf_plain"), &[], None), "other tables");
+    let dat = read_table(&out, ".dat");
+    assert!(dat.starts_with("Tandem repeats found by mmsat"), "{dat}");
+    // a .dat reader
+    let (mut seqs, mut rows) = (Vec::new(), Vec::new());
+    for l in dat.lines() {
+        if let Some(name) = l.strip_prefix("Sequence: ") {
+            seqs.push(name.to_string());
+        } else {
+            let f: Vec<&str> = l.split(' ').collect();
+            if f.len() == 15 && f[0].bytes().all(|b| b.is_ascii_digit()) {
+                rows.push((seqs.last().unwrap().clone(), f.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+            }
+        }
+    }
+    let names: Vec<String> = records().iter().map(|r| r.0.to_string()).collect();
+    assert_eq!(seqs, names, "every sequence, in input order");
+    let arrays = read_table(&out, ".arrays.tsv");
+    let arr: Vec<Vec<&str>> = arrays.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(rows.len(), arr.len());
+    let genome: std::collections::HashMap<&str, Vec<u8>> = records().into_iter().collect();
+    for ((seq, f), a) in rows.iter().zip(&arr) {
+        let (start, end): (usize, usize) = (a[1].parse().unwrap(), a[2].parse().unwrap());
+        assert_eq!((seq.as_str(), f[0].parse::<usize>().unwrap(), f[1].parse::<usize>().unwrap()), (a[0], start + 1, end));
+        assert_eq!(f[4], a[8], "consensus size");
+        // the consensus: the arrays table's (which reads on the family's strand), from another
+        // position
+        let c = f[13].as_bytes();
+        let rc: Vec<u8> = a[17]
+            .bytes()
+            .rev()
+            .map(|b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                x => x,
+            })
+            .collect();
+        let rotation_of = |c0: &[u8]| c.len() == c0.len() && (0..c.len()).any(|r| c[r..].iter().chain(&c[..r]).eq(c0));
+        assert!(rotation_of(a[17].as_bytes()) || rotation_of(&rc), "{} {}", f[13], a[17]);
+        assert_eq!(f[14].as_bytes(), &genome[seq.as_str()][start..end]);
+        let pct: Vec<u32> = [5, 6, 8, 9, 10, 11].iter().map(|&i| f[i].parse().unwrap()).collect();
+        assert!(pct.iter().all(|&p| p <= 100) && pct[2..].iter().sum::<u32>() <= 100);
+        let e: f64 = f[12].parse().unwrap();
+        assert!((0.0..=2.0).contains(&e) && !f[12].starts_with('-'));
+        let _: f32 = f[3].parse().unwrap();
+        let _: i64 = f[7].parse().unwrap();
+    }
+}

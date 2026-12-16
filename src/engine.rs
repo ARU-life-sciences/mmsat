@@ -10,6 +10,7 @@ use crate::scan;
 use crate::seq::Sequence;
 use crate::short::{self, ShortParams};
 use crate::templates::TemplateHit;
+use crate::trf::{self, TandemStats};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -63,6 +64,11 @@ pub struct Params {
     /// copy, names from known repeats, HOR pairs); none by default, and
     /// none changes the arrays or families
     pub analyses: Analyses,
+    /// TRF's statistics of every array ([`Report::tandem_stats`], see
+    /// [`crate::trf`]), and every array's bases kept in [`Report::bases`]
+    /// (two bits a base) to write them out; off by default, and it changes
+    /// no array or family
+    pub tandem_stats: bool,
 }
 
 impl Default for Params {
@@ -86,6 +92,7 @@ impl Default for Params {
             keep_copies: true,
             batches_in_flight: 1,
             analyses: Analyses::default(),
+            tandem_stats: false,
         }
     }
 }
@@ -191,6 +198,12 @@ pub struct Report {
     /// With [`Analyses::hor_pairs`]: runs of monomers that pair with another
     /// run, by family, then in order of the first block.
     pub hor_pairs: Option<HorPairs>,
+    /// With [`Params::tandem_stats`]: TRF's statistics of each array,
+    /// parallel to `arrays`.
+    pub tandem_stats: Option<Vec<TandemStats>>,
+    /// With [`Params::tandem_stats`]: each array's bases (the sequence's +
+    /// strand), parallel to `arrays`.
+    pub bases: Option<Vec<Packed>>,
 }
 
 #[cfg(test)]
@@ -205,6 +218,8 @@ impl Report {
             divergence: None,
             templates: None,
             hor_pairs: None,
+            tandem_stats: None,
+            bases: None,
         }
     }
 }
@@ -505,8 +520,11 @@ pub struct Engine {
     p: Params,
     seqs: Vec<SeqInfo>,
     arrays: Vec<Array>,
-    /// with [`Analyses::needs_bases`]: each array's bases, parallel to `arrays`
+    /// with [`Analyses::needs_bases`] or [`Params::tandem_stats`]: each
+    /// array's bases, parallel to `arrays`
     bases: Vec<Packed>,
+    /// with [`Params::tandem_stats`]: each array's statistics, parallel to `arrays`
+    stats: Vec<TandemStats>,
     timings: Timings,
     /// batches pushed by [`Engine::push_owned`] and not yet taken in
     done_tx: std::sync::mpsc::Sender<Done>,
@@ -515,16 +533,19 @@ pub struct Engine {
 }
 
 /// A batch's results: its arrays, timings, sequence count and length, and
-/// the arrays' bases when the analyses need them.
-type Done = (Vec<Array>, Timings, usize, usize, Vec<Packed>);
+/// the arrays' bases and statistics when asked for.
+type Done = (Vec<Array>, Timings, usize, usize, (Vec<Packed>, Vec<TandemStats>));
 
 /// The bases of every array (sequence indices offset by `offset`), packed,
-/// when `p`'s analyses need them; else nothing.
-fn pack_bases(arrays: &[Array], seqs: &[Sequence], offset: usize, p: &Params) -> Vec<Packed> {
-    if !p.analyses.needs_bases() {
-        return Vec::new();
+/// when `p`'s analyses or TRF's statistics need them, and the statistics
+/// when asked for; else nothing.
+fn pack_bases(arrays: &[Array], seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Packed>, Vec<TandemStats>) {
+    let codes = |a: &Array| &seqs[a.seq - offset].codes[a.start..a.end];
+    let stats = if p.tandem_stats { arrays.par_iter().map(|a| trf::tandem_stats(a, codes(a))).collect() } else { Vec::new() };
+    if !p.analyses.needs_bases() && !p.tandem_stats {
+        return (Vec::new(), stats);
     }
-    arrays.par_iter().map(|a| Packed::new(&seqs[a.seq - offset].codes[a.start..a.end])).collect()
+    (arrays.par_iter().map(|a| Packed::new(codes(a))).collect(), stats)
 }
 
 impl Engine {
@@ -537,6 +558,7 @@ impl Engine {
             seqs: Vec::new(),
             arrays: Vec::new(),
             bases: Vec::new(),
+            stats: Vec::new(),
             timings: Timings::default(),
             done_tx,
             done_rx,
@@ -605,7 +627,7 @@ impl Engine {
         self.take_in(done);
     }
 
-    fn take_in(&mut self, (mut arrays, t, n, bp, bases): Done) {
+    fn take_in(&mut self, (mut arrays, t, n, bp, (bases, stats)): Done) {
         crate::timing::timing!(
             "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
             arrays.len(),
@@ -626,6 +648,7 @@ impl Engine {
         }
         self.arrays.extend(arrays);
         self.bases.extend(bases);
+        self.stats.extend(stats);
         self.timings.add(&t);
     }
 
@@ -637,31 +660,47 @@ impl Engine {
         crate::timing::timing!("families_start\t{:.1}s", since_start());
         let mut arrays = self.arrays;
         let mut bases = self.bases;
+        let mut stats = self.stats;
         if bases.is_empty() {
             arrays.sort_by_key(|a| (a.seq, a.start));
         } else {
-            // the same stable order, bases alongside
+            // the same stable order, bases (and statistics) alongside
             let mut idx: Vec<usize> = (0..arrays.len()).collect();
             idx.sort_by_key(|&i| (arrays[i].seq, arrays[i].start));
             let mut a: Vec<Option<Array>> = arrays.into_iter().map(Some).collect();
             let mut b: Vec<Option<Packed>> = bases.into_iter().map(Some).collect();
             arrays = idx.iter().map(|&i| a[i].take().expect("each array once")).collect();
             bases = idx.iter().map(|&i| b[i].take().expect("each array once")).collect();
+            if !stats.is_empty() {
+                stats = idx.iter().map(|&i| stats[i]).collect();
+            }
         }
         let mut t = self.timings;
         let t3 = Instant::now();
         let families = family::cluster_all(&mut arrays, self.p.family_identity);
         t.families_s = t3.elapsed().as_secs_f64();
-        let mut r = Report { seqs: self.seqs, arrays, families, timings: t, divergence: None, templates: None, hor_pairs: None };
+        let mut r = Report {
+            seqs: self.seqs,
+            arrays,
+            families,
+            timings: t,
+            divergence: None,
+            templates: None,
+            hor_pairs: None,
+            tandem_stats: None,
+            bases: None,
+        };
         if self.p.analyses.any() {
             crate::timing::timing!("analyses_start\t{:.1}s", since_start());
             let x = analyses::run(&r.arrays, &r.families, &bases, &self.p.analyses, self.p.keep_copies);
-            drop(bases);
             (r.divergence, r.templates, r.hor_pairs) = (x.divergence, x.templates, x.hor_pairs);
             (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s) = (x.divergence_s, x.templates_s, x.hor_pairs_s);
             if !self.p.keep_copies {
                 r.arrays.par_iter_mut().for_each(|a| a.drop_copies());
             }
+        }
+        if self.p.tandem_stats {
+            (r.tandem_stats, r.bases) = (Some(stats), Some(bases));
         }
         r
     }
