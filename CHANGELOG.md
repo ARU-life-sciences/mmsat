@@ -11,6 +11,8 @@
 - Runs of monomers copied between groups (as `--hor-pairs` finds them, between groups only) are summed per pair of groups and listed per pair of arrays in `PREFIX.compare_exchange.tsv`, with the longest run's divergence.
 - `--json` prints the counts, calls and time per stage. [docs/output.md](docs/output.md#mmsat-compare) defines every column.
 - Library: module `compare` (`Comparer`, `CompareParams`, `Comparison` and its row types, `write_*`); `MonomerSet::nearest`, `mismatches_with` and `unknown`; `hor_pairs::find_runs_between`.
+- Checked on human CHM13 and six T2T apes, two accessions of einkorn, and the subgenomes of white clover; the README gives the results.
+- Bugs found on the way, each with a regression test: MS-08, the k-modes split above; MS-09, diversity within a group counted pairs of monomers of one array, so one pool of two groups read F_ST 0.107; MS-10, an exchange's divergence summed all runs between two arrays, so an array copied 0.3% apart read 1.8% diverged, and the longest run's divergence is now given apart.
 
 ## 0.3.1 (Athalamia)
 

@@ -876,14 +876,32 @@ struct Rep {
 /// Scratch for [`circular_distance_with`].
 type Scratch = (Vec<u32>, Vec<(u32, usize)>);
 
+/// A query's best fit so far: (cost, longer length).
+type Best = Option<(u32, usize)>;
+
 /// Identity and strand of the best match of query `q` to founder `r`, at
-/// or above the threshold and within the length window.
-fn fit(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch) -> Option<(f64, bool)> {
+/// or above the threshold and within the length window; with `best`, only
+/// when it ties or beats that.
+fn fit(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best) -> Option<(f64, bool)> {
     let (lq, lr) = (q.len, r.len());
     if lr == 0 || lq.abs_diff(lr) as f64 > cp.max_len_diff * lr as f64 + 1e-9 {
         return None;
     }
-    let k = max_cost(lq, lr, cp.min_identity)?;
+    #[cfg(test)]
+    let t0 = Instant::now();
+    let out = fit_in_window(q, r, cp, sc, best);
+    #[cfg(test)]
+    tests::fit_cost(lq.max(lr), out.is_some(), t0.elapsed());
+    out
+}
+
+fn fit_in_window(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best) -> Option<(f64, bool)> {
+    let (lq, lr) = (q.len, r.len());
+    let mut k = max_cost(lq, lr, cp.min_identity)?;
+    // cost / longer length <= bc / bl
+    if let Some((bc, bl)) = best {
+        k = k.min((bc as u64 * lq.max(lr) as u64 / bl as u64) as u32);
+    }
     let f = circular_distance_with(&q.pf, &q.prf, r, k, &mut sc.0, &mut sc.1).map(|x| x.0);
     // the reverse strand only when strictly better
     let b = match f {
@@ -998,9 +1016,7 @@ fn candidates(q: &Query, reps: &[Rep], index: &Index, counts: &mut Vec<u32>, tou
         .collect();
     out.sort_unstable_by(cand_order);
     out.truncate(MAX_CAND);
-    for c in out.iter_mut() {
-        c.2 = Some(fit(q, &reps[c.1].cons, cp, sc));
-    }
+    fit_cands(q, &mut out, reps, cp, sc);
     out
 }
 
@@ -1026,6 +1042,30 @@ fn shared_with(q: &Query, rep: &Rep, index: &Index) -> u32 {
         n
     };
     count(&q.kf).max(count(&q.kr))
+}
+
+/// Works out the fits of `cands` (in candidate order) not known yet, each
+/// only as far as it could tie or beat the best fit before it, and returns
+/// how many. Candidates are only ever dropped from the end, with every one
+/// after them, so one that cannot tie a fit before it is never chosen.
+fn fit_cands(q: &Query, cands: &mut [Cand], reps: &[Rep], cp: &CompareParams, sc: &mut Scratch) -> usize {
+    let mut best: Best = None;
+    let mut n = 0;
+    for c in cands.iter_mut() {
+        let r = &reps[c.1].cons;
+        if c.2.is_none() {
+            c.2 = Some(fit(q, r, cp, sc, best));
+            n += 1;
+        }
+        if let Some(Some((identity, _))) = c.2 {
+            let ml = q.len.max(r.len());
+            let cost = ((1.0 - identity) * ml as f64).round() as u32;
+            if best.is_none_or(|(bc, bl)| cost as u64 * (bl as u64) < bc as u64 * ml as u64) {
+                best = Some((cost, ml));
+            }
+        }
+    }
+    n
 }
 
 /// The best fit among candidates: highest identity, ties to the earlier
@@ -1055,24 +1095,31 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
     let new_family = |cons: &[u8], m: Member| CrossFamily { consensus: cons.to_vec(), members: vec![m], groups: vec![GroupCount::default(); ng], analysed: false };
 
     // by identity, in blocks
+    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let (mut t_index, mut t_serial, mut serial_fits) = (0f64, 0f64, 0usize);
     let mut reps: Vec<Rep> = Vec::new();
     let mut rep_family: Vec<usize> = Vec::new();
     let mut index = Index::new();
     for blk in long.chunks(BLOCK) {
         let nr0 = reps.len();
-        let pre: Vec<(Query, Vec<Cand>)> = blk
+        let t0 = Instant::now();
+        // each member: as a query, its candidates among the founders in the
+        // index (with their fits), and itself as a founder
+        let pre: Vec<(Query, Vec<Cand>, Rep)> = blk
             .par_iter()
             .map_init(
                 || (Vec::new(), Vec::new(), (Vec::new(), Vec::new())),
                 |(counts, touched, sc), x| {
-                    let q = Query::new(&fam(x).consensus);
+                    let cons = &fam(x).consensus;
+                    let q = Query::new(cons);
                     let c = candidates(&q, &reps, &index, counts, touched, cp, sc);
-                    (q, c)
+                    (q, c, Rep { kmers: rep_kmers(cons, cp), cons: cons.clone() })
                 },
             )
             .collect();
+        let t1 = Instant::now();
         let mut sc: Scratch = (Vec::new(), Vec::new());
-        for (x, (q, mut cands)) in blk.iter().zip(pre) {
+        for (x, (q, mut cands, rep)) in blk.iter().zip(pre) {
             // founders of this block, not yet indexed
             if reps.len() > nr0 {
                 let new: Vec<Cand> = (nr0..reps.len())
@@ -1089,27 +1136,33 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
                 cands.extend(new);
                 cands.sort_by(cand_order);
                 cands.truncate(MAX_CAND);
-                for c in cands.iter_mut() {
-                    if c.2.is_none() {
-                        c.2 = Some(fit(&q, &reps[c.1].cons, cp, &mut sc));
-                    }
-                }
+                serial_fits += fit_cands(&q, &mut cands, &reps, cp, &mut sc);
             }
             match best_of(&cands) {
                 Some((r, identity, strand)) => {
                     cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, strand, identity, cons_len: q.len });
                 }
                 None => {
-                    let cons = fam(x).consensus.clone();
                     rep_family.push(cross.len());
-                    cross.push(new_family(&cons, Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len: q.len }));
-                    reps.push(Rep { kmers: rep_kmers(&cons, cp), cons });
+                    cross.push(new_family(&rep.cons, Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len: q.len }));
+                    reps.push(rep);
                 }
             }
         }
         for (r, rep) in reps.iter().enumerate().skip(nr0) {
             index.add(r, rep);
         }
+        t_index += (t1 - t0).as_secs_f64();
+        t_serial += t1.elapsed().as_secs_f64();
+    }
+    if timing {
+        eprintln!(
+            "compare: match {} families of {}+ bp in {} blocks: candidates {t_index:.2}s, in order {t_serial:.2}s ({serial_fits} fits); {} founders",
+            long.len(),
+            cp.min_unit,
+            long.len().div_ceil(BLOCK),
+            reps.len()
+        );
     }
     // short units: identical canonical consensus
     let mut by_unit: HashMap<&[u8], usize> = HashMap::new();
@@ -1870,6 +1923,11 @@ mod tests {
         }
     }
 
+    /// MS-09: diversity within a group counted pairs of monomers of one
+    /// array, near-clones of each other, so one pool of two groups read
+    /// F_ST 0.107; diversity is now between sequences, and this checks
+    /// every statistic against a pair-by-pair count that knows each
+    /// monomer's sequence.
     #[test]
     fn site_statistics_match_pairwise_counts() {
         // diversity between and within sequences, and d_xy, from counts
@@ -1941,5 +1999,73 @@ mod tests {
     fn private_needs_a_quarter_as_far_again_plus_three() {
         assert!(!is_private(0, 2, 1.25, 3) && is_private(0, 3, 1.25, 3));
         assert!(!is_private(10, 15, 1.25, 3) && is_private(10, 16, 1.25, 3));
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Fits worked out, by longer length (< 200, < 1,000, < 3,000, more)
+    /// and outcome: (count, nanoseconds), for [`match_tables`].
+    static FITS: [[(AtomicU64, AtomicU64); 2]; 4] = [const { [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2] }; 4];
+
+    pub(super) fn fit_cost(len: usize, ok: bool, t: std::time::Duration) {
+        let b = match len {
+            0..200 => 0,
+            200..1000 => 1,
+            1000..3000 => 2,
+            _ => 3,
+        };
+        let c = &FITS[b][usize::from(ok)];
+        c.0.fetch_add(1, Relaxed);
+        c.1.fetch_add(t.as_nanos() as u64, Relaxed);
+    }
+
+    /// Matching alone, from `find`'s families tables: the time it takes,
+    /// what the fits cost, and every input family's place
+    /// (`MMSAT_MATCH_TABLES=a.families.tsv,b.families.tsv`,
+    /// `MMSAT_MATCH_OUT=members.tsv`). Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn match_tables() {
+        let Ok(paths) = std::env::var("MMSAT_MATCH_TABLES") else { return };
+        let inputs: Vec<Input> = paths
+            .split(',')
+            .enumerate()
+            .map(|(i, p)| {
+                let text = std::fs::read_to_string(p).expect("families table");
+                let fams: Vec<InFamily> = text
+                    .lines()
+                    .skip(1)
+                    .map(|l| {
+                        let f: Vec<&str> = l.split('\t').collect();
+                        let bp: usize = f[3].parse().expect("total_bp");
+                        let arrays: usize = f[2].parse().expect("arrays");
+                        InFamily { consensus: crate::seq::encode(f[9].as_bytes()), groups: vec![(i, GroupCount { arrays, copies: 0, bp })], bp }
+                    })
+                    .collect();
+                let info = InputInfo { name: p.to_string(), seq_names: vec![], seq_groups: vec![], bp: 0, grouped_bp: 0, arrays: 0, families: fams.len(), seconds: 0.0 };
+                Input { info, fams, kept: vec![], by_fam: vec![] }
+            })
+            .collect();
+        let t = Instant::now();
+        let cross = match_families(&inputs, &CompareParams::default(), inputs.len());
+        eprintln!("matched {} input families into {} in {:.2}s", inputs.iter().map(|x| x.fams.len()).sum::<usize>(), cross.len(), t.elapsed().as_secs_f64());
+        for (b, name) in ["<200", "200-999", "1000-2999", "3000+"].iter().enumerate() {
+            let [no, ok] = &FITS[b];
+            eprintln!(
+                "fits {name}: {} found in {:.1}s, {} none in {:.1}s",
+                ok.0.load(Relaxed),
+                ok.1.load(Relaxed) as f64 * 1e-9,
+                no.0.load(Relaxed),
+                no.1.load(Relaxed) as f64 * 1e-9
+            );
+        }
+        if let Ok(out) = std::env::var("MMSAT_MATCH_OUT") {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(out).expect("output"));
+            for (x, c) in cross.iter().enumerate() {
+                for m in &c.members {
+                    writeln!(w, "X{}\t{}\tF{}\t{}\t{:.4}", x + 1, m.input, m.family + 1, if m.strand { '+' } else { '-' }, m.identity).expect("write");
+                }
+            }
+        }
     }
 }

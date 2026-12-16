@@ -119,6 +119,10 @@ fn tables(c: &Comparison) -> Vec<Vec<u8>> {
     out
 }
 
+/// MS-08: a first version split each family's monomers into two types by
+/// k-modes and read each chromosome's own subfamily as a group type, so one
+/// pool was called a takeover. Calls now come from private shares against
+/// other sequences.
 #[test]
 fn homogenised_when_both_groups_draw_from_one_pool() {
     let mut r = Rng(0x40_0001);
@@ -156,6 +160,10 @@ fn separate_when_each_group_keeps_its_variant() {
     assert_eq!((p.runs, c.exchange.len()), (0, 0));
 }
 
+/// MS-10: an exchange's divergence summed all 51 runs between the two
+/// arrays, most of them short runs pairing copies with the wrong partners,
+/// so an array copied 0.3% apart read 1.8% diverged; the longest run's
+/// divergence (0.3%) is now given apart.
 #[test]
 fn takeover_when_one_type_is_in_both_and_a_remnant_in_one() {
     let mut r = Rng(0x40_0003);
