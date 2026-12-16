@@ -46,6 +46,14 @@ Three analyses run once the families are known, each only when asked for. They n
 - `--templates known.fa` names families after known repeats (`out.templates.tsv`): the template closest to the family consensus by exact circular edit distance, over every rotation and both strands, at identity 0.7 or more. CEN178 (GenBank X04322.1) names all 149 Kew-1 arrays; human alpha satellite (Dfam ALR) names six CHM13 families.
 - `--hor-pairs` finds runs of at least 10 monomers that match another run monomer by monomer (at most 3% differences each): within an array, which gives its HORs, between arrays and between chromosomes, as direct copies (`parallel`, arrays on the same strand) or inversions (`inverted`, opposite strands). `out.hor_pairs.tsv` lists the runs and `out.hor_summary.tsv` gathers them by array pair and shift. In CHM13 the shifts within alpha-satellite arrays are multiples of the known HOR lengths (12 monomers on chrX, 6 on chr7, 16 on chr17, 34 on chrY), and between chromosomes the HORs shared by chr13 and chr21, and by chr14 and chr22, stand out. On CHM13 it adds 2% to the run time and writes 6.4 million runs (83 MB gzipped).
 
+### More outputs
+
+Every table starts with a provenance line, `#mm {json}` (mmsat's version and git commit, the command line, and the input's size and fingerprint), as every mm\* tool writes; bedtools reads the BED with it in place, pandas needs `skiprows=1`, and `--no-provenance` leaves it out. stderr is the run log (`-q`, `-v`, `-vv`, `--log FILE`). Three more outputs, each only when asked for, for the tools that already read other formats:
+
+- `--mask-min N` writes `out.mask.bed`: the arrays of at least N bp, merged, to mask before whole-genome alignment or SV calling. In the two haplotypes of silver birch (*Betula pendula*, dhBetPend1), a comparison called 77 insertions of 823 bp, one every 3.3 kb, in one 270 kb stretch: there hap1's array has a 3.34 kb unit where hap2's has a 2.52 kb one (two 1.26 kb monomers), so every hap1 unit is about 820 bp longer. `--mask-min 10000` covers all 77 in both haplotypes.
+- `--trf` writes `out.dat` in Tandem Repeats Finder's `.dat` layout, with TRF's statistics (copies, percent matches and indels between adjacent copies, score, composition, entropy). On the 4,975 *A. thaliana* Kew-1 arrays both tools call at the same place, the score agrees with TRF's for 4,875 and percent matches for 4,921.
+- `--rm-out` writes `out.rm.out` in RepeatMasker's `.out` layout: `Simple_repeat` named `(CA)n` for units up to 20 bp, `Satellite` named after the template or family above. That line matches RepeatMasker's own class for 84% of the CHM13 arrays it calls either class.
+
 ## Library
 
 ```rust,no_run

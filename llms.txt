@@ -13,7 +13,7 @@ Facts to rely on:
 
 ## Command line
 
-`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--mask-min N] [--trf] [--no-provenance] [-q | -v | -vv] [--log FILE]`
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--mask-min N] [--trf] [--rm-out] [--no-provenance] [-q | -v | -vv] [--log FILE]`
 
 Writes:
 
@@ -32,6 +32,7 @@ Analyses, each only when asked for; they never change the tables above:
 More outputs, each only when asked for; they never change the tables above:
 
 - `PREFIX.dat` (`--trf`): Tandem Repeats Finder's .dat layout (banner, `Sequence:` and `Parameters:` lines per sequence, then one line per array of 15 space-separated fields): start end (1-based inclusive) period copies cons_size pct_match pct_indel score A C G T entropy consensus sequence. TRF's definitions: wraparound alignment to the consensus at +2/-7/-7; copies = consensus positions covered / cons_size; % matches and indels between adjacent copies, truncated; composition truncated; entropy in bits.
+- `PREFIX.rm.out` (`--rm-out`): RepeatMasker's .out layout (its 2 header lines and a blank line, then 15 whitespace-separated fields per array): SW score (TRF score, >= 0), % div, % del, % ins, sequence, begin, end (1-based), (left), strand (+ or C), repeat name, class, repeat begin, end, (left), ID (array number). Class Simple_repeat for consensus <= 20 bp, named `(CA)n` (+ strand consensus from the array's start); else Satellite, named after its template (`--templates`) or family (`F12`). Low_complexity is not produced.
 - `PREFIX.mask.bed` (`--mask-min N`): BED3 (seq, start, end) of the arrays of at least N bp, merged where they overlap or abut (= `awk '$3-$2>=N' tandem.bed | bedtools merge`), for masking before whole-genome alignment (`bedtools maskfasta`, `mmft mask -b`).
 
 `--json` prints one line on stdout:
@@ -41,7 +42,7 @@ More outputs, each only when asked for; they never change the tables above:
 - `sequences`, `bp`, `arrays`, `array_bp`, `covered_bp`;
 - `by_detector`: `satellite`, `short`, `diverged`;
 - `with_hor`, `families`, `satellites_only`, `threads`, `seconds`;
-- only with `--trf`: `outputs.trf`;
+- only with `--trf`: `outputs.trf`; only with `--rm-out`: `outputs.rm_out`;
 - only with `--mask-min`: `outputs.mask` and `mask_bp` (bases in mask.bed, after `families`);
 - only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, and `named_families`, `hor_pair_runs` after `families`.
 

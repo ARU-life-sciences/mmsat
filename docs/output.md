@@ -24,6 +24,7 @@ More outputs, each only when asked for, also never change the tables above ([Mor
 |---|---|---|
 | `PREFIX.mask.bed` (`--mask-min N`) | stretch of arrays of at least N bp, merged | input sequence order, then start |
 | `PREFIX.dat` (`--trf`) | array, in Tandem Repeats Finder's `.dat` layout | input sequence order, then start |
+| `PREFIX.rm.out` (`--rm-out`) | array, in RepeatMasker's `.out` layout | input sequence order, then start |
 
 With `--json` it also prints a one-line JSON summary on stdout (below).
 
@@ -270,11 +271,12 @@ Within an HOR array every copy of the HOR pairs with every other copy, so the ta
 
 ### Mask (`PREFIX.mask.bed`, `--mask-min N`)
 
-The arrays of at least N bp, merged where they overlap or abut, for masking before whole-genome alignment or SV calling (`bedtools maskfasta -bed PREFIX.mask.bed`, `mmft mask -b PREFIX.mask.bed`). An array of an 818 bp unit, say, otherwise reads as dozens of identical insertions. Shorter arrays are left out whole, even where they abut a long one; nested short arrays fall inside their long array anyway. It is what `awk '$3-$2 >= N' PREFIX.tandem.bed | bedtools merge` gives (BED3, input sequence order).
+The arrays of at least N bp, merged where they overlap or abut, for masking before whole-genome alignment or SV calling (`bedtools maskfasta -bed PREFIX.mask.bed`, `mmft mask -b PREFIX.mask.bed`). An array of an 818 bp unit, say, otherwise reads as dozens of identical insertions. Shorter arrays are left out whole, even where they abut a long one; nested short arrays fall inside their long array anyway. It is what `awk '$3-$2 >= N' PREFIX.tandem.bed | bedtools merge` gives (BED3, input sequence order). On human CHM13, `--mask-min 10000` gives 2,125 stretches, 189.3 Mb, starting:
 
 ```
 #seq	start	end
-chr1	121796048	125790960
+chr1	156078	167245
+chr1	2131420	2142000
 ```
 
 | Column | Meaning |
@@ -305,6 +307,32 @@ Every array in the layout of Tandem Repeats Finder's `.dat` file (TRF 4.09, `-d`
 How they are computed: the array is aligned to its consensus, wrapping around from one copy to the next, end to end, with TRF's scores, starting at whichever position of the consensus scores best (the phase). Copies are cut where the alignment comes back to that position, and copy *k* is compared with copy *k* + 1 column by column through their alignments to the consensus: two bases a match or mismatch, a base against a deletion an indel; inserted bases after a position both cover are compared in order, the surplus counted as indels. These definitions were worked out from TRF's own output, run as a black box; recomputed from TRF's consensus and sequence they give TRF's value for 14,732 of TRF's 14,791 *A. thaliana* Kew-1 arrays (score), 14,765 (copies), 14,579 and 14,581 (% matches, % indels), 14,790 (composition) and 14,790 (entropy). The differences come from ties between equally good alignments and, for the score, from a phase that scores better than the one TRF fixed. Arrays longer than 16.8 million cells (length × consensus size) are aligned copy by copy at unit cost instead, and the counts are taken from those alignments; their score can be below TRF's minimum of 50, even negative, and arrays of the other detectors can also score below 50.
 
 On the 4,975 Kew-1 arrays that mmsat and TRF call at the same start, end and consensus size, the two agree on copies for 4,971, % matches 4,921, % indels 4,916, score 4,875, composition 4,975 and entropy 4,975; where the consensus is also the same (4,209 arrays), on copies, score, composition and entropy for all, and % matches for 4,203 and % indels for 4,198 (each within 3). `period` agrees for 4,860 (TRF estimates it from the distances between matches; mmsat takes its median copy length).
+
+### RepeatMasker layout (`PREFIX.rm.out`, `--rm-out`)
+
+Every array as a line of RepeatMasker's `.out` file, after the provenance line and RepeatMasker's two header lines and a blank line, in RepeatMasker's column widths, so tools that read RepeatMasker annotations (`rep relabel`, RepeatMasker's own utilities, genome browsers' converters) take mmsat's arrays with the rest of a repeat annotation:
+
+```
+   SW  perc perc perc  query      position in query           matching       repeat              position in  repeat
+score  div. del. ins.  sequence    begin     end    (left)    repeat         class/family         begin  end (left)   ID
+
+ 8492   4.3  0.0  0.0  chr1        10061   15340   (40120) +  sat178         Satellite                1 5280    (0)      1
+  226   1.6  0.0  0.0  chr1        35339   35460   (20000) +  (CA)n          Simple_repeat            1  122    (0)      2
+  625   3.0  0.0  0.0  chr2        15000   15361   (14999) +  (CTGTACAGA)n   Simple_repeat            1  362    (0)      3
+```
+
+| Field | Meaning |
+|---|---|
+| SW score | the TRF score of `PREFIX.dat` (+2 a match, −7 a mismatch or indel), 0 at least |
+| perc div., del., ins. | of the same alignment to the consensus: mismatches / (matches + mismatches); deletions and insertions / the array bases aligned (matches, mismatches, insertions); one decimal |
+| query sequence, begin, end, (left) | the sequence, 1-based inclusive coordinates, and the bases after the end |
+| strand | `+`; `C` for a satellite on the other strand to its family consensus (or its template) |
+| matching repeat | `Simple_repeat`: the consensus on the + strand from where the array starts, `(CA)n`; `Satellite`: the name of the template its family is named after (`--templates`), else the family, `F12` |
+| class/family | `Simple_repeat` for a consensus of up to 20 bp, `Satellite` above |
+| position in repeat | `1`, the consensus positions the alignment covers, `(0)`, as RepeatMasker writes simple repeats (for `C`: `(0)`, covered, `1`) |
+| ID | the array's number (`A12` is 12) |
+
+**The class line.** RepeatMasker's `Simple_repeat` units go up to 13 bp in human CHM13, but the bases of mmsat's arrays with longer units are often its `Simple_repeat` too. Against the RepeatMasker annotation of CHM13 that UCSC serves for hs1 (`hs1.repeatMasker.out.gz`), each mmsat array was labelled `Simple_repeat` or `Satellite` by which of RepeatMasker's two classes covers more of its bases (314,875 of 701,407 arrays are covered by either). The rule "`Simple_repeat` up to T bp of consensus" agrees with that label for most bases at T = 20: 264,503 of the 314,875 arrays (84.0%) and 225.9 of their 300.2 Mb (75.3%), against 245,971 (78.1%) and 223.3 Mb (74.4%) at T = 13 and 292,466 (92.9%) but 202.1 Mb (67.3%) at T = 50. Adding an array-length cap only lowered agreement. Most of the disagreeing bases are RepeatMasker `Simple_repeat` calls inside mmsat arrays of longer units (62.8 Mb); the rest are arrays of units up to 20 bp that RepeatMasker calls `Satellite` (11.5 Mb). RepeatMasker is not consistent there either: it calls `(GAATG)n`, the HSat3 unit, `Satellite` for 9.5 Mb and `Simple_repeat` for 15.2 Mb. `Low_complexity` (A-rich, GA-rich and polypurine stretches) is about composition rather than periodicity, and mmsat leaves it out; `mmft dust` finds such stretches.
 
 ## JSON summary (`--json`)
 
@@ -348,7 +376,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 | `satellites_only` | whether `--satellites-only` was given |
 | `threads`, `seconds` | threads used and wall-clock time |
 
-With `--trf`, `outputs` gains `trf` (the `.dat` file). With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
+With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_out`. With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
 
 ## Exit status and messages
 

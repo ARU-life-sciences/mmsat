@@ -478,3 +478,60 @@ fn trf_writes_the_dat_layout_one_line_per_array() {
         let _: i64 = f[7].parse().unwrap();
     }
 }
+
+/// `--rm-out` writes PREFIX.rm.out in RepeatMasker's .out layout: its header, then one line per
+/// array that a RepeatMasker reader (15 whitespace-separated fields, integer score and ID, as
+/// `rep` reads them) takes; Simple_repeat `(unit)n` up to 20 bp, Satellite named after the
+/// template with `--templates`; no other table changes.
+#[test]
+fn rm_out_writes_repeatmasker_lines_one_per_array() {
+    let d = dir();
+    let input = d.join("rm.fa");
+    std::fs::write(&input, fasta(60, "\n")).unwrap();
+    let inp = input.to_str().unwrap();
+    // the 178 bp satellite of `records` as a template
+    let mut r = Rng(0xc11);
+    r.seq(10_000);
+    let mono = r.seq(178);
+    let tmpl = d.join("rm_templates.fa");
+    std::fs::write(&tmpl, [b">sat178\n".as_slice(), &mono, b"\n"].concat()).unwrap();
+    let out = d.join("rm");
+    let (code, json, err) = run(inp, &out, &["--rm-out", "--templates", tmpl.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(json.contains("\"rm_out\":") && json.contains(".rm.out\""), "{json}");
+    assert_eq!(find(inp, &d.join("rm_again"), &["--rm-out"], None), find(inp, &d.join("rm_plain"), &[], None), "other tables");
+    let text = read_table(&out, ".rm.out");
+    assert!(text.starts_with("   SW  perc perc perc  query      position in query"), "{text}");
+    let lines: Vec<Vec<&str>> = text.lines().skip(3).map(|l| l.split_whitespace().collect()).collect();
+    let arrays = read_table(&out, ".arrays.tsv");
+    let arr: Vec<Vec<&str>> = arrays.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert_eq!(lines.len(), arr.len());
+    let mut named = 0;
+    for (i, (f, a)) in lines.iter().zip(&arr).enumerate() {
+        assert_eq!(f.len(), 15, "{f:?}");
+        assert!(f[0].parse::<u64>().is_ok() && f[14].parse::<usize>().unwrap() == i + 1);
+        let (start, end): (usize, usize) = (a[1].parse().unwrap(), a[2].parse().unwrap());
+        assert_eq!((f[4], f[5].parse::<usize>().unwrap(), f[6].parse::<usize>().unwrap()), (a[0], start + 1, end));
+        for x in &f[1..4] {
+            let p: f64 = x.parse().unwrap();
+            assert!((0.0..=100.0).contains(&p));
+        }
+        let m: usize = a[8].parse().unwrap();
+        if m <= 20 {
+            assert_eq!((f[10], f[8]), ("Simple_repeat", "+"));
+            assert!(f[9].starts_with('(') && f[9].ends_with(")n") && f[9].len() == m + 3, "{}", f[9]);
+            assert_eq!((f[11], f[13]), ("1", "(0)"));
+        } else {
+            assert_eq!(f[10], "Satellite");
+            if f[9] == "sat178" {
+                named += 1;
+            } else {
+                assert_eq!(f[9], a[5], "family name");
+            }
+            // the repeat end column (consensus positions covered) on either strand
+            let covered = f[12];
+            assert!(covered.parse::<u64>().unwrap() > 0);
+        }
+    }
+    assert!(named > 0, "{text}");
+}

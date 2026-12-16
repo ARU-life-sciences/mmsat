@@ -292,6 +292,7 @@ pub mod mask;
 pub mod packed;
 pub mod period;
 pub mod report;
+pub mod rmout;
 pub mod scan;
 pub mod segment;
 pub mod seq;

@@ -53,7 +53,9 @@ More outputs, each only when asked for (none changes the files above):\n  \
 PREFIX.mask.bed       arrays of at least N bp, merged where they overlap or abut, for masking\n                        \
 before alignment (--mask-min N)\n  \
 PREFIX.dat            Tandem Repeats Finder's .dat layout: one line per array with TRF's statistics\n                        \
-(copies, % matches and indels between adjacent copies, score, composition, entropy) (--trf)\n\n\
+(copies, % matches and indels between adjacent copies, score, composition, entropy) (--trf)\n  \
+PREFIX.rm.out         RepeatMasker's .out layout: one line per array, named (CA)n or after its family\n                        \
+or template, class Simple_repeat or Satellite (--rm-out)\n\n\
 Coordinates are 0-based and half-open, as in BED. Every table starts with a provenance line, \
 `#mm {json}` (tool, version, git commit, command line, input fingerprints), then its header \
 line; --no-provenance (or MM_NO_PROVENANCE=1) leaves it out. The --json line on stdout has none. \
@@ -142,6 +144,11 @@ struct FindArgs {
     /// between adjacent copies, score at +2/-7/-7, % A C G T, entropy, consensus, sequence)
     #[arg(long, help_heading = "More outputs")]
     trf: bool,
+    /// Also write PREFIX.rm.out, RepeatMasker's .out layout: one line per array, class
+    /// Simple_repeat (consensus up to 20 bp, named (CA)n) or Satellite (named after its template
+    /// with --templates, else its family, F12), with % divergence, deletions and insertions
+    #[arg(long, help_heading = "More outputs")]
+    rm_out: bool,
     /// Leave out the provenance line (#mm {json}) at the top of every table (also
     /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3
     #[arg(long, help_heading = "Provenance")]
@@ -256,7 +263,7 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         keep_copies: a.monomers,
         batches_in_flight: a.in_flight.max(1),
         analyses,
-        tandem_stats: a.trf,
+        tandem_stats: a.trf || a.rm_out,
         ..base
     };
     let mut e = Engine::new(p);
@@ -296,6 +303,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         // TRF's scores and default probabilities and minimum score, then mmsat's longest period
         let params = format!("2 7 7 80 10 50 {}", a.max_period);
         Out::create(&a.out, ".dat", prov)?.write(|w| mmsat::trf::write_dat(w, &r, &params))?;
+    }
+    if a.rm_out {
+        Out::create(&a.out, ".rm.out", prov)?.write(|w| mmsat::rmout::write_rm_out(w, &r))?;
     }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());
@@ -349,6 +359,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         }
         if a.trf {
             more_out += &format!(",\"trf\":{}", path(".dat"));
+        }
+        if a.rm_out {
+            more_out += &format!(",\"rm_out\":{}", path(".rm.out"));
         }
         if a.mask_min.is_some() {
             more_out += &format!(",\"mask\":{}", path(".mask.bed"));
