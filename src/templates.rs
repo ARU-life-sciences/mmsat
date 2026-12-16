@@ -102,7 +102,7 @@ pub fn circular_distance(a: &[u8], b: &[u8], k: u32) -> Option<(u32, usize)> {
 }
 
 /// [`circular_distance`] with `a` and its reverse prepared, and scratch.
-fn circular_distance_with(
+pub(crate) fn circular_distance_with(
     pa: &Profile,
     pra: &Profile,
     b: &[u8],

@@ -201,6 +201,31 @@ impl MonomerSet {
         ham::<false>(self.planes(i), self.planes(j), self.w, u32::MAX)
     }
 
+    /// Positions where monomer i of this set and monomer j of `other` (of
+    /// the same consensus length) differ.
+    pub fn mismatches_with(&self, i: usize, other: &MonomerSet, j: usize) -> u32 {
+        assert_eq!(self.unit, other.unit);
+        ham::<false>(self.planes(i), other.planes(j), self.w, u32::MAX)
+    }
+
+    /// Unknown positions of monomer i.
+    pub fn unknown(&self, i: usize) -> u32 {
+        self.unknown[i]
+    }
+
+    /// The fewest differences ([`MonomerSet::mismatches`]) between monomer
+    /// `q` and any of the monomers `targets`, leaving out those whose index
+    /// is in `skip`; `u32::MAX` when none is left. One XOR/popcount pass
+    /// per target (AVX2 where the CPU has it).
+    pub fn nearest(&self, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if simd_ok() {
+            // SAFETY: the CPU has AVX2 and POPCNT
+            return unsafe { nearest_avx2(self, q, targets, skip) };
+        }
+        nearest_with::<false>(self, q, targets, skip)
+    }
+
     /// i and i + 1 are neighbours.
     fn next_to(&self, i: usize) -> bool {
         i + 1 < self.track.len() && self.track[i] == self.track[i + 1]
@@ -227,6 +252,35 @@ fn ham<const SIMD: bool>(a: &[u64], b: &[u64], w: usize, t: u32) -> u32 {
         }
     }
     s
+}
+
+/// [`MonomerSet::nearest`] on kernel `SIMD`.
+#[inline(always)]
+fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
+    let pq = set.planes(q);
+    let mut best = u32::MAX;
+    for &j in targets {
+        let j = j as usize;
+        if skip.contains(&j) {
+            continue;
+        }
+        // stops once over `best`: only a smaller count, exact, matters
+        let d = ham::<SIMD>(pq, set.planes(j), set.w, best);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+/// [`nearest_with`] compiled for AVX2 and POPCNT.
+///
+/// # Safety
+/// The CPU must have AVX2 and POPCNT.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn nearest_avx2(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
+    nearest_with::<true>(set, q, targets, skip)
 }
 
 /// [`ham`] four words at a time.
@@ -307,6 +361,33 @@ pub fn find_runs(set: &MonomerSet, p: &HorPairParams) -> Vec<PairRun> {
     find_runs_on(set, p, simd_ok())
 }
 
+/// [`find_runs`] for the runs between groups only: the set holds its
+/// groups' monomers one group after another, group k from `starts[k]`
+/// (increasing, `starts[0]` = 0), and only runs whose two blocks lie in
+/// different groups are found and returned (those of [`find_runs`] with i
+/// and j in different groups, in the same order). Pairs within a group are
+/// never compared, so the work is that of the pairs between groups.
+///
+/// # Panics
+/// If `starts` is not increasing from 0, or a group's start lies past the
+/// set's end.
+pub fn find_runs_between(set: &MonomerSet, p: &HorPairParams, starts: &[usize]) -> Vec<PairRun> {
+    find_runs_with(set, p, simd_ok(), Strategy::Auto, Some(&next_starts(set.len(), starts)))
+}
+
+/// For each monomer, the first monomer of the next group (`n` for the last
+/// group), from the groups' starts.
+fn next_starts(n: usize, starts: &[usize]) -> Vec<u32> {
+    assert!(starts.first().is_none_or(|&s| s == 0), "the first group starts at 0");
+    assert!(starts.windows(2).all(|w| w[0] < w[1]) && starts.last().is_none_or(|&s| s <= n), "group starts increase within the set");
+    let mut next = vec![n as u32; n];
+    for (k, &s) in starts.iter().enumerate() {
+        let e = starts.get(k + 1).copied().unwrap_or(n);
+        next[s..e].fill(e as u32);
+    }
+    next
+}
+
 /// Band edges: `m` contiguous non-empty bands over the positions, cut so
 /// each carries about the same information, −ln P(two monomers agree), from
 /// the symbol frequencies at each position (plus a little per position, so
@@ -371,9 +452,34 @@ struct Ctx<'a> {
     set: &'a MonomerSet,
     t: u32,
     min_run: usize,
+    /// between groups only ([`find_runs_between`]): each monomer's first
+    /// partner, the first monomer of the next group
+    next: Option<&'a [u32]>,
 }
 
 impl Ctx<'_> {
+    /// The first monomer that `i` is compared with.
+    #[inline(always)]
+    fn first_col(&self, i: usize) -> usize {
+        match self.next {
+            Some(v) => v[i] as usize,
+            None => i + 1,
+        }
+    }
+
+    /// The first member after `x` in bucket `v[..e]` (in monomer order)
+    /// that `v[x]` is compared with.
+    #[inline(always)]
+    fn first_in_bucket(&self, v: &[(u64, u32)], x: usize, e: usize) -> usize {
+        match self.next {
+            Some(nx) => {
+                let f = nx[v[x].1 as usize];
+                x + 1 + v[x + 1..e].partition_point(|y| y.1 < f)
+            }
+            None => x + 1,
+        }
+    }
+
     #[inline(always)]
     fn pairs<const SIMD: bool>(&self, i: usize, j: usize) -> u32 {
         ham::<SIMD>(self.set.planes(i), self.set.planes(j), self.set.w, self.t)
@@ -466,7 +572,7 @@ impl Ctx<'_> {
         while c0 < n {
             let c1 = (c0 + TILE).min(n);
             for i in (first..rows.end).step_by(r) {
-                let from = c0.max(i + 1);
+                let from = c0.max(self.first_col(i));
                 if from >= c1 {
                     continue;
                 }
@@ -489,23 +595,23 @@ impl Ctx<'_> {
     #[inline(always)]
     fn bucket<const SIMD: bool>(&self, w: &Work, b: usize, (e, r0, r1): (usize, usize, usize), out: &mut Vec<PairRun>) {
         let (v, keys, m, r) = (&w.sorted[b], &w.keys, w.m, self.min_run);
-        let mut rows = [0usize; ROWS];
+        // each anchor row and the first member it is compared with
+        let mut rows = [(0usize, 0usize); ROWS];
         let mut nr = 0;
         for x in r0..r1 {
             if v[x].1 as usize % r == 0 {
-                rows[nr] = x;
+                rows[nr] = (x, self.first_in_bucket(v, x, e));
                 nr += 1;
             }
         }
         let rows = &rows[..nr];
-        let Some(&x0) = rows.first() else { return };
-        let mut c0 = x0 + 1;
+        let Some(mut c0) = rows.iter().map(|x| x.1).min() else { return };
         while c0 < e {
             let c1 = (c0 + TILE).min(e);
-            for &x in rows {
+            for &(x, y0) in rows {
                 let i = v[x].1 as usize;
                 let ki = &keys[i * m..i * m + b];
-                for y in &v[c0.max(x + 1)..c1] {
+                for y in &v[c0.max(y0).min(c1)..c1] {
                     let j = y.1 as usize;
                     let kj = &keys[j * m..j * m + b];
                     if ki.iter().zip(kj).any(|(&a, &c)| a == c && a != 0) {
@@ -607,17 +713,17 @@ enum Strategy {
 const BAND_COST: u64 = 2;
 
 fn find_runs_on(set: &MonomerSet, p: &HorPairParams, simd: bool) -> Vec<PairRun> {
-    find_runs_with(set, p, simd, Strategy::Auto)
+    find_runs_with(set, p, simd, Strategy::Auto, None)
 }
 
-fn find_runs_with(set: &MonomerSet, p: &HorPairParams, simd: bool, strategy: Strategy) -> Vec<PairRun> {
+fn find_runs_with(set: &MonomerSet, p: &HorPairParams, simd: bool, strategy: Strategy, next: Option<&[u32]>) -> Vec<PairRun> {
     let n = set.len();
     let l = set.unit;
     if n < 2 || l == 0 {
         return Vec::new();
     }
     let t = max_mismatches(l, p.max_div);
-    let c = Ctx { set, t, min_run: p.min_run.max(1) };
+    let c = Ctx { set, t, min_run: p.min_run.max(1), next };
     let m = t as usize + 1;
     let mut work = Work { m, keys: Vec::new(), sorted: Vec::new() };
     let mut units: Vec<Unit> = Vec::new();
@@ -667,8 +773,17 @@ fn find_runs_with(set: &MonomerSet, p: &HorPairParams, simd: bool, strategy: Str
         // the bands' candidates (pairs in a bucket, a pair once per band it
         // shares) against every pair: CEN178-like satellites, homogeneous
         // without a HOR, share a band in most pairs
-        let all = (n as u64) * (n as u64 - 1) / 2;
-        let in_buckets: u64 = units.iter().map(|u| (u.r0..u.r1).map(|x| (u.e - x - 1) as u64).sum::<u64>()).sum();
+        let all = match next {
+            None => (n as u64) * (n as u64 - 1) / 2,
+            Some(nx) => (0..n).map(|i| (n - nx[i] as usize) as u64).sum(),
+        };
+        let in_buckets: u64 = units
+            .iter()
+            .map(|u| {
+                let v = &work.sorted[u.band.expect("bucket units")];
+                (u.r0..u.r1).map(|x| (u.e - c.first_in_bucket(v, x, u.e)) as u64).sum::<u64>()
+            })
+            .sum();
         if strategy == Strategy::Auto && in_buckets.saturating_mul(BAND_COST) > all {
             work = Work { m, keys: Vec::new(), sorted: Vec::new() };
             units.clear();
@@ -820,6 +935,7 @@ pub(crate) mod tests {
     fn runs_match_every_pair() {
         let mut g = Rng(0x40e_9a12);
         let mut seen = [0usize; 4];
+        let mut seen_between = 0usize;
         for case in 0..126 {
             let l = if case < 120 { [20usize, 64, 65, 100, 171, 300][case % 6] } else { 64 };
             // the last few longer than a tile of columns
@@ -845,8 +961,20 @@ pub(crate) mod tests {
                 assert_eq!(find_runs(&set, &p), want, "case {case}, l {l}, {max_div} {min_run}");
                 assert_eq!(find_runs_on(&set, &p, false), want, "case {case} scalar");
                 for st in [Strategy::Bands, Strategy::AllPairs] {
-                    assert_eq!(find_runs_with(&set, &p, simd_ok(), st), want, "case {case} {st:?}");
+                    assert_eq!(find_runs_with(&set, &p, simd_ok(), st, None), want, "case {case} {st:?}");
                 }
+                // between groups: tracks in groups of three, in order
+                let starts: Vec<usize> =
+                    (0..set.len()).filter(|&i| i == 0 || tracks[i] / 3 != tracks[i - 1] / 3).collect();
+                let between: Vec<PairRun> =
+                    want.iter().filter(|r| tracks[r.i as usize] / 3 != tracks[r.j as usize] / 3).copied().collect();
+                assert_eq!(find_runs_between(&set, &p, &starts), between, "case {case} between");
+                let next = next_starts(set.len(), &starts);
+                for st in [Strategy::Bands, Strategy::AllPairs] {
+                    assert_eq!(find_runs_with(&set, &p, simd_ok(), st, Some(&next)), between, "case {case} between {st:?}");
+                    assert_eq!(find_runs_with(&set, &p, false, st, Some(&next)), between, "case {case} between scalar");
+                }
+                seen_between += between.len();
                 seen[0] += want.iter().filter(|r| !r.inverted).count();
                 seen[1] += want.iter().filter(|r| r.inverted).count();
                 seen[2] += want.iter().filter(|r| tracks[r.i as usize] != tracks[r.j as usize]).count();
@@ -855,6 +983,30 @@ pub(crate) mod tests {
         }
         // the inputs exercise every kind of run
         assert!(seen.iter().all(|&x| x > 100), "{seen:?}");
+        assert!(seen_between > 100, "{seen_between} runs between groups");
+    }
+
+    #[test]
+    fn nearest_is_the_least_count() {
+        let mut g = Rng(0x0ea7);
+        for l in [20usize, 64, 171, 300] {
+            let (syms, tracks, strands) = planted(&mut g, l, 200);
+            let set = set_of(&syms, &tracks, &strands);
+            let targets: Vec<u32> = (0..set.len() as u32).filter(|i| i % 3 != 1).collect();
+            for q in (0..set.len()).step_by(7) {
+                let skip = q.saturating_sub(5)..q + 5;
+                let want = targets
+                    .iter()
+                    .map(|&j| j as usize)
+                    .filter(|j| !skip.contains(j))
+                    .map(|j| set.mismatches(q, j))
+                    .min()
+                    .unwrap_or(u32::MAX);
+                assert_eq!(set.nearest(q, &targets, skip.clone()), want, "l {l}, q {q}");
+                assert_eq!(nearest_with::<false>(&set, q, &targets, skip), want);
+            }
+            assert_eq!(set.nearest(0, &[], 0..0), u32::MAX);
+        }
     }
 
     #[test]
@@ -1010,7 +1162,7 @@ pub(crate) mod tests {
             _ => Strategy::Auto,
         };
         let t0 = std::time::Instant::now();
-        let runs = find_runs_with(&set, &p, simd_ok(), st);
+        let runs = find_runs_with(&set, &p, simd_ok(), st, None);
         let el = t0.elapsed().as_secs_f64();
         let h = runs.iter().fold(0u64, |h, r| (h ^ (r.i as u64 * 31 + r.j as u64 * 7 + r.len as u64)).wrapping_mul(0x100_0000_01b3));
         eprintln!(

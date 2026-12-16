@@ -278,6 +278,7 @@
 pub mod align;
 pub mod analyses;
 pub mod array;
+pub mod compare;
 pub mod consensus;
 pub mod diverged;
 pub mod engine;
