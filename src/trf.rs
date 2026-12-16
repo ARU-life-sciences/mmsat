@@ -293,31 +293,42 @@ fn wrap_whole(t: &[u8], c: &[u8], f: &mut impl FnMut(Col)) {
     let mut ptr = vec![0u8; n * m];
     let mut prev = vec![0i32; m];
     let mut cur = vec![NEG; m];
-    let sc = |a: u8, j: usize| if a < NB && a == c[j] { ma } else { -mi };
-    for i in 0..n {
-        let a = t[i];
+    let sc = |a: u8, cj: u8| if a < NB && a == cj { ma } else { -mi };
+    for (i, &a) in t.iter().enumerate() {
         let p = &mut ptr[i * m..(i + 1) * m];
-        // the diagonal reaches every state of the row first, from the state before it
-        cur[0] = prev[m - 1] + sc(a, m - 1);
-        for j in 0..m - 1 {
-            cur[j + 1] = prev[j] + sc(a, j);
+        // each state from the state before it (diagonal) or itself (insertion); the diagonal
+        // wins ties
+        let (d, u) = (prev[m - 1] + sc(a, c[m - 1]), prev[0] - id);
+        (cur[0], p[0]) = if u > d { (u, 2) } else { (d, 1) };
+        for (((x, q), w), &cj) in cur[1..].iter_mut().zip(&mut p[1..]).zip(prev.windows(2)).zip(&c[..m - 1]) {
+            let (d, u) = (w[0] + sc(a, cj), w[1] - id);
+            (*x, *q) = if u > d { (u, 2) } else { (d, 1) };
         }
-        p.fill(1);
-        for j in 0..m {
-            let v = prev[j] - id;
-            let up = v > cur[j];
-            cur[j] = if up { v } else { cur[j] };
-            p[j] = if up { 2 } else { p[j] };
+        // deletions run forward around the ring: once from state 0, then over the wrap from
+        // state m-1 to 0 as far as they still improve, at most once more round (as two
+        // passes over the ring would)
+        let mut run = cur[0];
+        for (x, q) in cur[1..].iter_mut().zip(&mut p[1..]) {
+            let v = run - id;
+            if v > *x {
+                (*x, *q) = (v, 3);
+            }
+            run = *x;
         }
-        // deletions run forward around the ring; two passes reach every position
-        for _ in 0..2 {
-            for j in 0..m {
-                let k = if j + 1 == m { 0 } else { j + 1 };
-                let v = cur[j] - id;
-                if v > cur[k] {
-                    cur[k] = v;
-                    p[k] = 3;
+        if run - id > cur[0] {
+            (cur[0], p[0]) = (run - id, 3);
+            let mut run = cur[0];
+            let mut round = true;
+            for (x, q) in cur[1..].iter_mut().zip(&mut p[1..]) {
+                let v = run - id;
+                if v <= *x {
+                    round = false;
+                    break;
                 }
+                (*x, *q, run) = (v, 3, v);
+            }
+            if round && run - id > cur[0] {
+                (cur[0], p[0]) = (run - id, 3);
             }
         }
         std::mem::swap(&mut prev, &mut cur);
@@ -658,6 +669,32 @@ mod tests {
         let names = ["lines", "whole", "score", "copies", "pct_match", "pct_indel", "composition", "entropy", "phase 0"];
         for (n, v) in names.iter().zip(sum) {
             println!("{n}\t{v}/{}", sum[0]);
+        }
+    }
+
+    /// Time per cell of the whole-array alignment (`cargo test --release -- --ignored --nocapture wrap_speed`).
+    #[test]
+    #[ignore]
+    fn wrap_speed() {
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for &(m, n) in &[(2usize, 100_000usize), (20, 100_000), (171, 98_000), (1000, 16_000), (5000, 3_300)] {
+            let unit: Vec<u8> = (0..m).map(|_| (rnd() % 4) as u8).collect();
+            let s: Vec<u8> = (0..n).map(|i| if rnd() % 100 < 5 { (rnd() % 4) as u8 } else { unit[i % m] }).collect();
+            let a = Array::for_test(0, 0, n, unit.clone(), Detector::Satellite);
+            let t = std::time::Instant::now();
+            let reps = 3;
+            let mut sc = 0;
+            for _ in 0..reps {
+                sc += tandem_stats(&a, &s).score();
+            }
+            let e = t.elapsed().as_secs_f64() / reps as f64;
+            println!("m {m} n {n}: {:.1} ms, {:.2} ns/cell (score {})", e * 1e3, e * 1e9 / (n * m) as f64, sc / reps);
         }
     }
 }
