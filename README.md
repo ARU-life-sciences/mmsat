@@ -54,6 +54,8 @@ Every table starts with a provenance line, `#mm {json}` (mmsat's version and git
 - `--trf` writes `out.dat` in Tandem Repeats Finder's `.dat` layout, with TRF's statistics (copies, percent matches and indels between adjacent copies, score, composition, entropy). On the 4,975 *A. thaliana* Kew-1 arrays both tools call at the same place, the score agrees with TRF's for 4,875 and percent matches for 4,921.
 - `--rm-out` writes `out.rm.out` in RepeatMasker's `.out` layout: `Simple_repeat` named `(CA)n` for units up to 20 bp, `Satellite` named after the template or family above. That line matches RepeatMasker's own class for 84% of the CHM13 arrays it calls either class.
 
+`--trf` and `--rm-out` share the statistics, computed only when one of them is asked for; on CHM13 at 16 threads the two together took 136 s and 2.36 GB against 132 s and 2.24 GB without them (medians of three runs, alternating on one node). Without the new flags, the tables are those of 0.3 byte for byte once the provenance line is removed.
+
 ## Library
 
 ```rust,no_run
