@@ -11,7 +11,11 @@
 //!   and TRF prints the consensus from there. [`TandemStats::score`] is the alignment's score.
 //!   Arrays over [`WHOLE_CELLS`] (length × consensus length) are aligned copy by copy instead,
 //!   each copy at unit cost (bit-parallel, [`crate::align::Profile`]), and the same counts are
-//!   taken from those alignments ([`TandemStats::whole`] is then false).
+//!   taken from those alignments ([`TandemStats::whole`] is then false). An array over
+//!   [`WHOLE_CELLS`] whose copies are gone ([`Array::drop_copies`], as `Params::keep_copies:
+//!   false` leaves them) is aligned with TRF's scores in pieces of at most [`WHOLE_CELLS`]
+//!   cells, each starting at the consensus position where the last ended, so memory stays
+//!   bounded. `mmsat find` computes the statistics before it drops any copies.
 //! - **Copies** are the consensus positions the alignment covers (matches, mismatches and
 //!   deletions) over the consensus length, in single precision.
 //! - **Percent matches and indels** compare *adjacent copies*, not copies with the consensus.
@@ -43,7 +47,8 @@ pub const MISMATCH: i64 = 7;
 pub const INDEL: i64 = 7;
 
 /// Most cells (array length × consensus length) for one wraparound alignment of a whole array:
-/// 16.8 million, which holds 16.8 MB of traceback. Longer arrays are aligned copy by copy.
+/// 16.8 million, which holds 16.8 MB of traceback. Longer arrays are aligned copy by copy, or
+/// in pieces of this many cells when their copies are gone.
 pub const WHOLE_CELLS: usize = 1 << 24;
 
 /// TRF's statistics of one array ([`crate::Report::tandem_stats`]); see the module docs.
@@ -67,8 +72,9 @@ pub struct TandemStats {
     pub adj_indels: u64,
     /// The array's A, C, G, T and other bases.
     pub bases: [u64; 5],
-    /// True when the whole array was aligned at once with TRF's scores; false when copy by
-    /// copy at unit cost (arrays over [`WHOLE_CELLS`]).
+    /// True when the array was aligned with TRF's scores (at once, or in pieces when it is over
+    /// [`WHOLE_CELLS`] and its copies are gone); false when copy by copy at unit cost (arrays
+    /// over [`WHOLE_CELLS`] with their copies).
     pub whole: bool,
 }
 
@@ -283,15 +289,24 @@ impl<'a> Acc<'a> {
     }
 }
 
-/// TRF's wraparound alignment of all of `t` to `c` (start at any position of `c`), its
-/// columns to `f` in sequence order; `c` not empty.
-fn wrap_whole(t: &[u8], c: &[u8], f: &mut impl FnMut(Col)) {
+/// TRF's wraparound alignment of all of `t` to `c`, from consensus position `start` (the state
+/// before `c[start]`), or from any position when `None`; the columns of its first `keep` bases
+/// (and the deletions after them) to `f` in sequence order. Returns the state the alignment is
+/// in there (the consensus position facing base `keep`). `c` not empty, `keep <= t.len()`.
+fn wrap(t: &[u8], c: &[u8], start: Option<usize>, keep: usize, f: &mut impl FnMut(Col)) -> usize {
     const NEG: i32 = i32::MIN / 2;
     let (n, m) = (t.len(), c.len());
     let (ma, mi, id) = (MATCH as i32, MISMATCH as i32, INDEL as i32);
     // pointers of rows 1..=n: 1 diagonal, 2 insertion, 3 deletion
     let mut ptr = vec![0u8; n * m];
-    let mut prev = vec![0i32; m];
+    let mut prev = match start {
+        None => vec![0i32; m],
+        Some(j0) => {
+            let mut v = vec![NEG; m];
+            v[j0 % m] = 0;
+            v
+        }
+    };
     let mut cur = vec![NEG; m];
     let sc = |a: u8, cj: u8| if a < NB && a == cj { ma } else { -mi };
     for (i, &a) in t.iter().enumerate() {
@@ -334,29 +349,38 @@ fn wrap_whole(t: &[u8], c: &[u8], f: &mut impl FnMut(Col)) {
         std::mem::swap(&mut prev, &mut cur);
     }
     let mut j = (0..m).max_by_key(|&j| (prev[j], std::cmp::Reverse(j))).unwrap_or(0);
-    let mut cols = Vec::with_capacity(n + n / 8);
+    let mut cols = Vec::with_capacity(keep + keep / 8);
     let mut i = n;
+    // the columns of bases past `keep` are passed over
+    let mut at_keep = (i == keep).then_some(j);
     while i > 0 {
         let back = if j == 0 { m - 1 } else { j - 1 };
-        match ptr[(i - 1) * m + j] {
+        let col = match ptr[(i - 1) * m + j] {
             1 => {
-                cols.push(Col::Base(back as u32, t[i - 1]));
+                let c = Col::Base(back as u32, t[i - 1]);
                 i -= 1;
                 j = back;
+                c
             }
             2 => {
-                cols.push(Col::Ins(t[i - 1]));
                 i -= 1;
+                Col::Ins(t[i])
             }
             _ => {
-                cols.push(Col::Del(back as u32));
                 j = back;
+                Col::Del(back as u32)
             }
+        };
+        if at_keep.is_some() {
+            cols.push(col);
+        } else if i == keep {
+            at_keep = Some(j);
         }
     }
     for c in cols.into_iter().rev() {
         f(c);
     }
+    at_keep.unwrap_or(j)
 }
 
 /// The array's copies each aligned to the consensus at unit cost, columns to `f` in sequence
@@ -409,51 +433,85 @@ fn per_copy(a: &Array, s: &[u8], f: &mut impl FnMut(Col)) {
     }
 }
 
-/// TRF's statistics of array `a`, whose bases (codes, the sequence's + strand) are `s`.
+/// TRF's statistics of array `a`, whose bases (codes, the sequence's + strand) are `s`. Memory
+/// is bounded by [`WHOLE_CELLS`] bytes of traceback, with or without the array's copies.
 pub fn tandem_stats(a: &Array, s: &[u8]) -> TandemStats {
+    stats_capped(a, s, WHOLE_CELLS).0
+}
+
+/// How [`stats_capped`] aligned an array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    /// at once (at most `cells` cells)
+    Whole,
+    /// over `cells` with no copies: in pieces of at most `cells` cells, each from the state the
+    /// last ended in
+    Pieces,
+    /// over `cells`: copy by copy
+    Copies,
+}
+
+/// [`tandem_stats`] with `cells` for [`WHOLE_CELLS`].
+fn stats_capped(a: &Array, s: &[u8], cells: usize) -> (TandemStats, Path) {
     let mut bases = [0u64; 5];
     for &b in s {
         bases[b.min(NB) as usize] += 1;
     }
     let m = a.consensus.len();
     if m == 0 || s.is_empty() {
-        return TandemStats { bases, insertions: s.len() as u64, whole: true, ..TandemStats::default() };
+        let st = TandemStats { bases, insertions: s.len() as u64, whole: true, ..TandemStats::default() };
+        return (st, Path::Whole);
     }
     let mut acc = Acc::new(&a.consensus);
+    let mut push = |c| acc.push(c);
     let t0 = std::time::Instant::now();
-    let whole = s.len().saturating_mul(m) <= WHOLE_CELLS || a.copies.is_empty();
-    if whole {
-        wrap_whole(s, &a.consensus, &mut |c| acc.push(c));
+    let path = if s.len().saturating_mul(m) <= cells {
+        Path::Whole
+    } else if a.copies.is_empty() {
+        Path::Pieces
     } else {
-        per_copy(a, s, &mut |c| acc.push(c));
+        Path::Copies
+    };
+    match path {
+        Path::Whole => {
+            wrap(s, &a.consensus, None, s.len(), &mut push);
+        }
+        Path::Pieces => {
+            // windows of `w` bases; all but the last keep the columns of their first `w - over`
+            // bases, so each piece ends where the alignment of more bases puts it
+            let w = (cells / m).max(1);
+            let over = (w / 2).min(8 * m);
+            let (mut b, mut start) = (0, None);
+            while b < s.len() {
+                let end = (b + w).min(s.len());
+                let keep = if end == s.len() { end - b } else { (end - b - over).max(1) };
+                start = Some(wrap(&s[b..end], &a.consensus, start, keep, &mut push));
+                b += keep;
+            }
+        }
+        Path::Copies => per_copy(a, s, &mut push),
     }
-    let (t, n, cells) = if whole { (&T_WHOLE, &N_WHOLE, &CELLS_WHOLE) } else { (&T_COPY, &N_COPY, &CELLS_COPY) };
-    t.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-    n.fetch_add(1, Relaxed);
-    cells.fetch_add((s.len() * m) as u64, Relaxed);
-    TandemStats { bases, whole, ..acc.finish() }
+    let k = path as usize;
+    TIMES[k].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    ARRAYS[k].fetch_add(1, Relaxed);
+    CELLS[k].fetch_add((s.len() * m) as u64, Relaxed);
+    (TandemStats { bases, whole: path != Path::Copies, ..acc.finish() }, path)
 }
 
-static T_WHOLE: AtomicU64 = AtomicU64::new(0);
-static N_WHOLE: AtomicU64 = AtomicU64::new(0);
-static CELLS_WHOLE: AtomicU64 = AtomicU64::new(0);
-static T_COPY: AtomicU64 = AtomicU64::new(0);
-static N_COPY: AtomicU64 = AtomicU64::new(0);
-static CELLS_COPY: AtomicU64 = AtomicU64::new(0);
+// totals by [`Path`]: nanoseconds, arrays, cells
+static TIMES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static ARRAYS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static CELLS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Totals of [`tandem_stats`] since the process started (a timing line, `-vv`): arrays, cells
-/// (length × consensus length) and thread-seconds, aligned whole and copy by copy.
+/// (length × consensus length) and thread-seconds, aligned whole, in pieces (no copies) and
+/// copy by copy.
 pub(crate) fn timing_summary() -> String {
-    let f = |a: &AtomicU64| a.load(Relaxed);
-    format!(
-        "tandem stats (thread-seconds): whole {} arrays, {:.0}M cells, {:.2}s; copy by copy {} arrays, {:.0}M cells, {:.2}s",
-        f(&N_WHOLE),
-        f(&CELLS_WHOLE) as f64 / 1e6,
-        f(&T_WHOLE) as f64 / 1e9,
-        f(&N_COPY),
-        f(&CELLS_COPY) as f64 / 1e6,
-        f(&T_COPY) as f64 / 1e9
-    )
+    let f = |k: usize| {
+        let (n, c, t) = (ARRAYS[k].load(Relaxed), CELLS[k].load(Relaxed), TIMES[k].load(Relaxed));
+        format!("{n} arrays, {:.0}M cells, {:.2}s", c as f64 / 1e6, t as f64 / 1e9)
+    };
+    format!("tandem stats (thread-seconds): whole {}; in pieces {}; copy by copy {}", f(0), f(1), f(2))
 }
 
 /// The first lines of a `.dat` file, in TRF's shape (six lines, then two blank ones), naming
@@ -672,6 +730,51 @@ mod tests {
         }
     }
 
+    /// MS-10: an array whose copies were dropped (`Params::keep_copies: false`) was aligned whole
+    /// whatever its size: a 3 Mb array of a 171 bp unit meant 513M cells and 0.5 GB of
+    /// traceback per call. Over the cap it is now aligned in pieces, each from where the last
+    /// ended, giving the whole alignment's numbers on a clean array.
+    #[test]
+    fn ms10_arrays_without_copies_are_aligned_in_bounded_pieces() {
+        let mut x: u64 = 0x2545f4914f6cdd1d;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let m = 20;
+        let unit: Vec<u8> = (0..m).map(|_| (rnd() % 4) as u8).collect();
+        // substitutions only, starting at the consensus's 8th base
+        let s: Vec<u8> = (0..2000).map(|i| if rnd() % 100 < 5 { (rnd() % 4) as u8 } else { unit[(i + 7) % m] }).collect();
+        let with_copies = Array::for_test(0, 0, s.len(), unit.clone(), Detector::Satellite);
+        let mut a = with_copies.clone();
+        a.drop_copies();
+        let (whole, p) = stats_capped(&a, &s, usize::MAX);
+        assert_eq!(p, Path::Whole);
+        // 40,000 cells against a cap of 1,000: windows of 50 bases, 25 kept from each
+        let (pieces, p) = stats_capped(&a, &s, 1000);
+        assert_eq!(p, Path::Pieces);
+        assert_eq!(pieces, whole);
+        assert_eq!((pieces.phase, pieces.matches + pieces.mismatches + pieces.deletions), (7, 2000));
+        assert!(pieces.whole);
+        assert_eq!(stats_capped(&with_copies, &s, 1000).1, Path::Copies);
+        // with indels, the pieces stay in phase: the score is the whole alignment's, near enough
+        let mut t = Vec::new();
+        for (i, &b) in s.iter().enumerate() {
+            match rnd() % 100 {
+                0 => {}
+                1 => t.extend([b, (i % 4) as u8]),
+                _ => t.push(b),
+            }
+        }
+        let (whole, _) = stats_capped(&a, &t, usize::MAX);
+        let (pieces, p) = stats_capped(&a, &t, 1000);
+        assert_eq!(p, Path::Pieces);
+        assert!(pieces.score() <= whole.score() && pieces.score() * 100 >= whole.score() * 98, "{pieces:?} {whole:?}");
+        assert!(pieces.copies(m) > whole.copies(m) * 0.98);
+    }
+
     /// Time per cell of the whole-array alignment (`cargo test --release -- --ignored --nocapture wrap_speed`).
     #[test]
     #[ignore]
@@ -696,5 +799,15 @@ mod tests {
             let e = t.elapsed().as_secs_f64() / reps as f64;
             println!("m {m} n {n}: {:.1} ms, {:.2} ns/cell (score {})", e * 1e3, e * 1e9 / (n * m) as f64, sc / reps);
         }
+        // a 3 Mb array of a 171 bp unit with its copies dropped (MS-10): in pieces
+        let (m, n) = (171usize, 3_000_000usize);
+        let unit: Vec<u8> = (0..m).map(|_| (rnd() % 4) as u8).collect();
+        let s: Vec<u8> = (0..n).map(|i| if rnd() % 100 < 5 { (rnd() % 4) as u8 } else { unit[i % m] }).collect();
+        let mut a = Array::for_test(0, 0, n, unit, Detector::Satellite);
+        a.drop_copies();
+        let t = std::time::Instant::now();
+        let (st, path) = stats_capped(&a, &s, WHOLE_CELLS);
+        let e = t.elapsed().as_secs_f64();
+        println!("m {m} n {n} no copies, {path:?}: {:.1} ms, {:.2} ns/cell (score {})", e * 1e3, e * 1e9 / (n * m) as f64, st.score());
     }
 }
