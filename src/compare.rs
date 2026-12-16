@@ -70,7 +70,7 @@
 //! one pool, two groups apart and a takeover, with 4 or 8 chromosomes per
 //! group and chromosomes 3% or 6% apart within a type, types 12% apart:
 //! the call was right in 1,380 of 1,400; 1.5 times plus 2 gave 1,371,
-//! 1 times plus 4 gave 1,351. Of the 20 wrong calls, 16 were groups drawn
+//! 1 times plus 4 gave 1,350. Of the 20 wrong calls, 16 were groups drawn
 //! at random from one pool of two types, 14 of them with 4 chromosomes per
 //! group, where a group draws one type alone 1 time in 8: the pattern of a
 //! takeover.)
