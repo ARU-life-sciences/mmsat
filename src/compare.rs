@@ -904,7 +904,12 @@ impl Rep {
 /// each column works out the blocks down to the one holding the last row
 /// within k (it moves down at most one row a column), and the rows below
 /// stand in as rising by one a row. A cell within k comes out exact (the
-/// path to it only crosses cells within k), any other above k.
+/// path to it only crosses cells within k), any other above k. Anchored,
+/// the blocks whose rows all lie more than k above the diagonal are
+/// dropped too (a cell there costs at least its distance from the
+/// diagonal, more as the columns go on), and the block below them reads
+/// the row above as rising by one a column: no lower than it is, so again
+/// a cell within k comes out exact.
 struct Pat {
     m: usize,
     w: usize,
@@ -953,8 +958,8 @@ impl Pat {
         // the cost at each block's last row (column 0: the row's index)
         score.clear();
         score.extend((0..w).map(|b| (64 * b + rows(b)) as i64));
-        // the last block computed: the one holding row min(k, m)
-        let mut y = ((k.min(m as i64).max(1) - 1) / 64) as usize;
+        // the blocks computed, from x to the one holding row min(k, m)
+        let (mut x, mut y) = (0, ((k.min(m as i64).max(1) - 1) / 64) as usize);
         let hin0 = i32::from(anchored);
         for (j, &c) in text.iter().enumerate() {
             // the last row within k may move into the next block
@@ -966,7 +971,7 @@ impl Pat {
             }
             let eq = &self.peq[c.min(4) as usize * w..];
             let mut hin = hin0;
-            for b in 0..=y {
+            for b in x..=y {
                 let e = eq[b];
                 let (p, mm) = (pv[b], mv[b]);
                 let xv = e | mm;
@@ -995,12 +1000,17 @@ impl Pat {
                 hin = hout;
             }
             // drop the last block while all its rows are above k
-            while y > 0 && score[y] - (rows(y) as i64 - 1) > k {
+            while y > x && score[y] - (rows(y) as i64 - 1) > k {
                 y -= 1;
             }
             let cost = (y + 1 == w && score[y] <= k).then_some(score[y] as u32);
-            if !each(j, cost) || (anchored && y == 0 && score[0] - (rows(0) as i64 - 1) > k) {
+            if !each(j, cost) || (anchored && y == x && score[y] - (rows(y) as i64 - 1) > k) {
                 return;
+            }
+            // anchored, drop the first block while its last row is more
+            // than k above the diagonal of the next column
+            while anchored && x < y && (64 * x + 64) as i64 + k < j as i64 + 1 {
+                x += 1;
             }
         }
     }
@@ -1059,12 +1069,7 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
         true
     });
     cand.sort_unstable();
-    let mut best: Option<u32> = None;
-    for &(lb, r) in cand.iter() {
-        if best.is_some_and(|c| lb >= c) {
-            break;
-        }
-        let t = best.map_or(k, |c| c - 1);
+    let global = |r: usize, t: u32, cols: &mut Cols| -> Option<u32> {
         let mut cost = None;
         pa.scan(&bb[r..r + l], t, true, cols, |j, c| {
             if j + 1 == l {
@@ -1072,8 +1077,31 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
             }
             true
         });
-        if cost.is_some() {
-            best = cost;
+        cost
+    };
+    let mut best: Option<u32> = None;
+    for (i, &(lb, r)) in cand.iter().enumerate() {
+        if best.is_some_and(|c| lb >= c) {
+            break;
+        }
+        if i >= 2 && cand.len() - i > 8 && la * l >= 1 << 20 {
+            // many long rotations left (repeats within the consensus): on
+            // all threads, each up to the best cost found by any
+            let bound = std::sync::atomic::AtomicU32::new(best.unwrap_or(u32::MAX));
+            cand[i..].par_iter().with_max_len(1).for_each_init(Cols::default, |cols, &(lb, r)| {
+                let cur = bound.load(std::sync::atomic::Ordering::Relaxed);
+                if cur != u32::MAX && lb >= cur {
+                    return;
+                }
+                if let Some(c) = global(r, if cur == u32::MAX { k } else { cur - 1 }, cols) {
+                    bound.fetch_min(c, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let b = bound.into_inner();
+            return (b != u32::MAX).then_some(b);
+        }
+        if let Some(c) = global(r, best.map_or(k, |c| c - 1), cols) {
+            best = Some(c);
         }
     }
     best
@@ -1314,7 +1342,12 @@ thread_local! {
 
 /// [`fit`] with this thread's scratch.
 fn fit_here(q: &Query, r: &[u8], cp: &CompareParams, best: Best, fwd_first: bool) -> Fit {
-    SCRATCH.with_borrow_mut(|sc| fit(q, r, cp, sc, best, fwd_first))
+    // taken out while in use: a fit may run others on this thread while
+    // it waits for its own rotations
+    let mut sc = SCRATCH.take();
+    let f = fit(q, r, cp, &mut sc, best, fwd_first);
+    SCRATCH.set(sc);
+    f
 }
 
 /// Works out the fits of `cands` (in candidate order, none known yet): the
@@ -2491,6 +2524,23 @@ mod tests {
             for k in [0, l as u32 / 20, l as u32 / 8, at.saturating_sub(1), at, at + 1, third] {
                 let want = crate::templates::circular_distance(&a, &b, k).map(|x| x.0);
                 assert_eq!(circ_cost(&pa, &pra, &b, k, &mut sc), want, "case {t}: {l} and {} bp, k {k}", b.len());
+            }
+        }
+        // long consensuses of near-copies of a monomer (a higher-order
+        // repeat): many rotations within reach, aligned on all threads
+        for t in 0..12 {
+            let mono = g.bases(171);
+            let n = 7 + g.below(3) as usize;
+            let a: Vec<u8> = (0..n).flat_map(|_| g.variant(&mono, 2)).collect();
+            let pct = [3, 12, 25][t % 3];
+            let b = g.variant(&a, pct);
+            let ra: Vec<u8> = a.iter().rev().copied().collect();
+            let (pa, pra) = (Pat::new(&a), Pat::new(&ra));
+            let third = (a.len().max(b.len()) as u32 * 3) / 10;
+            let at = crate::templates::circular_distance(&a, &b, third).map_or(third, |x| x.0);
+            for k in [at.saturating_sub(1), at, third] {
+                let want = crate::templates::circular_distance(&a, &b, k).map(|x| x.0);
+                assert_eq!(circ_cost(&pa, &pra, &b, k, &mut sc), want, "repeat case {t}: {} and {} bp, k {k}", a.len(), b.len());
             }
         }
         // the fit on both strands
