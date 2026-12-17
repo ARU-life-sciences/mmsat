@@ -38,10 +38,12 @@
 //! multiple) joins it when it matches that consensus repeated k times
 //! (identity at least [`CompareParams::min_identity`]); one whose
 //! consensus is 1/k of a larger family's joins it when the middle of its
-//! founder's largest array (4,000 bp, or two lengths of that consensus if
-//! more) reads as that consensus at that identity and at least as well as
-//! its own. An array shorter than two of those lengths is not read: a
-//! short repeat inside a longer unit matches part of its consensus. A fraction's consensus
+//! founder's largest array of its own length (the array's unit within 15%
+//! of the family's consensus; 4,000 bp, or two lengths of the larger
+//! consensus if more) reads as that consensus at that identity and at
+//! least as well as its own. An array shorter than two of those lengths is
+//! not read: a short repeat inside a longer unit matches part of its
+//! consensus. Nor is an array of another unit, which a family may hold. A fraction's consensus
 //! blends the parts of the monomer its copies alternate between, so it is
 //! not compared repeated. Candidates come from shared k-mers; a family
 //! joins the candidate it fits best (multiples before fractions) that has
@@ -162,7 +164,8 @@ pub struct CompareParams {
     /// After the matching, a family whose consensus is k times another's
     /// (k ≥ 2) joins it when it matches that consensus repeated k times,
     /// and one whose consensus is 1/k of another's when its largest array
-    /// reads as that consensus (default true; [module notes](self)).
+    /// of its own unit reads as that consensus (default true; [module
+    /// notes](self)).
     pub multiples: bool,
     /// Monomers with a larger fraction of unknown positions are left out of
     /// the nearest neighbours (default 0.1).
@@ -1632,7 +1635,8 @@ fn fold_on(q: &[u8], h: &[u8], k: u32, strand: bool, sc: &mut (Vec<u32>, Vec<(u3
 /// lengths of that consensus if more.
 const STRETCH: usize = 4_000;
 
-/// A family's founder's largest array, for [`fraction_by_arrays`].
+/// A family's founder's largest array of the family's unit, for
+/// [`fraction_by_arrays`].
 struct Stretch {
     bases: Vec<u8>,
     /// the array's strand on the family's consensus
@@ -1644,7 +1648,7 @@ struct Stretch {
 }
 
 /// A family whose consensus `jc` is 1/k of `hc`'s, read on its founder's
-/// largest array `s`: the middle of the array ([`STRETCH`] bases, or two
+/// largest array of its unit, `s`: the middle of the array ([`STRETCH`] bases, or two
 /// lengths of `hc` if more) aligned in full to `hc` read circularly, on
 /// either strand ([`crate::align::circular`]). An array shorter than two
 /// lengths of `hc` is not read: a short array may match a stretch inside
@@ -1704,8 +1708,8 @@ impl Join {
 /// [`CompareParams::min_unit`] to [`CompareParams::max_unit`] bp joins the
 /// larger family it fits best among its candidates ([`fold_candidates`])
 /// that have not joined another: at a multiple by its consensus
-/// ([`fold_fit`]), at a fraction by its founder's largest array
-/// ([`fraction_by_arrays`]; the consensus of a fraction blends the parts
+/// ([`fold_fit`]), at a fraction by its founder's largest array of its
+/// unit ([`fraction_by_arrays`]; the consensus of a fraction blends the parts
 /// of the monomer its copies alternate between). Multiples come before
 /// fractions, then fewer differences per base. Its members move to that
 /// family, each with its own multiple, strand and identity against its
@@ -1725,13 +1729,17 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
     // pairs fitted by consensus and by arrays: how many, and nanoseconds
     let (n_cons, n_arrays) = ([AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]);
     let new_sc = || (Vec::new(), Vec::new());
-    // the largest array of a family's founder
+    // the largest array of a family's founder whose own unit is the
+    // family's length (within the matching's window): a family may hold
+    // arrays of another unit, which say nothing of its consensus
     let stretch = |f: &CrossFamily| -> Option<Stretch> {
         let m = &f.members[0];
         let inp = &inputs[m.input];
+        let lc = f.consensus.len();
         let kp = inp.by_fam[m.family]
             .iter()
             .map(|&k| &inp.kept[k as usize])
+            .filter(|kp| kp.a.consensus.len().abs_diff(lc) as f64 <= cp.max_len_diff * lc as f64 + 1e-9)
             .max_by(|a, b| a.a.len().cmp(&b.a.len()).then((b.a.seq, b.a.start).cmp(&(a.a.seq, a.a.start))))?;
         let mut codes = Vec::new();
         kp.bases.unpack_into(&mut codes);
@@ -2901,7 +2909,9 @@ mod tests {
             s.extend(seq(g, 3000));
             s
         };
-        let run = |g: &mut Rng, cp: CompareParams| {
+        // `recut`: the array recut too; else it keeps its monomer unit, an
+        // array of another unit in a family of half that length
+        let run = |g: &mut Rng, cp: CompareParams, recut: bool| {
             let mut c = Comparer::new(Params::default(), cp);
             for name in ["A", "B"] {
                 let seqs: Vec<Sequence> = (0..3).map(|i| Sequence::from_ascii(format!("{name}{i}"), &chrom(g, 60))).collect();
@@ -2913,15 +2923,17 @@ mod tests {
             let inp = c.inputs.last_mut().expect("C");
             assert_eq!(inp.kept.len(), 1);
             let a = &mut inp.kept[0].a;
-            a.consensus.truncate(a.consensus.len() / 2);
-            a.copies = a
-                .copies
-                .iter()
-                .flat_map(|x| {
-                    let mid = x.start + (x.end - x.start) / 2;
-                    [MonomerCopy { start: x.start, end: mid, cost: x.cost / 2 }, MonomerCopy { start: mid, end: x.end, cost: x.cost - x.cost / 2 }]
-                })
-                .collect();
+            if recut {
+                a.consensus.truncate(a.consensus.len() / 2);
+                a.copies = a
+                    .copies
+                    .iter()
+                    .flat_map(|x| {
+                        let mid = x.start + (x.end - x.start) / 2;
+                        [MonomerCopy { start: x.start, end: mid, cost: x.cost / 2 }, MonomerCopy { start: mid, end: x.end, cost: x.cost - x.cost / 2 }]
+                    })
+                    .collect();
+            }
             let f = &mut inp.fams[a.family];
             f.consensus.truncate(f.consensus.len() / 2);
             for x in f.groups.iter_mut() {
@@ -2930,7 +2942,7 @@ mod tests {
             c.finish()
         };
         let cp = CompareParams { exchange: None, ..CompareParams::default() };
-        let r = run(&mut Rng(0x4a1f), cp.clone());
+        let r = run(&mut Rng(0x4a1f), cp.clone(), true);
         let x = &r.families[0];
         assert!((165..=177).contains(&x.consensus.len()), "{}", x.consensus.len());
         let half = x.members.iter().find(|m| r.inputs[m.input].name == "C").expect("C's family joined");
@@ -2944,11 +2956,18 @@ mod tests {
         assert!((b.monomers as f64 - want).abs() <= 1.5 * b.arrays as f64, "{} {want}", b.monomers);
         // counts: arrays and bases as they are, copies in monomers
         let c_bp = r.arrays.iter().filter(|a| a.input == 2).map(|a| a.end - a.start).sum::<usize>();
-        let alone = run(&mut Rng(0x4a1f), CompareParams { multiples: false, ..cp });
+        let alone = run(&mut Rng(0x4a1f), CompareParams { multiples: false, ..cp.clone() }, true);
         let y = alone.families.iter().find(|f| f.members.iter().any(|m| alone.inputs[m.input].name == "C")).expect("C's family");
         assert_eq!((y.members.len(), y.total().bp), (1, c_bp));
         assert_eq!(x.total().bp, alone.families[0].total().bp + c_bp);
         assert_eq!(x.total().copies, alone.families[0].total().copies + Multiple::Part(2).copies(y.total().copies));
+        // an array of another unit is not read: on clover, a 3.7 kb array
+        // of a 171 bp family read as a 379 bp consensus at 0.71 and as its
+        // own at 0.58, while the family's other arrays read as their own
+        let other = run(&mut Rng(0x4a1f), cp, false);
+        let c = other.families.iter().find(|f| f.members.iter().any(|m| other.inputs[m.input].name == "C")).expect("C's family");
+        assert_eq!(c.members.len(), 1, "{:?}", c.members);
+        assert!(other.families[0].members.iter().all(|m| m.multiple == Multiple::ONE));
     }
 
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
