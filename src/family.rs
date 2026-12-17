@@ -220,12 +220,13 @@ fn qgrams_exclude(la: usize, lb: usize, k: u32, qg: &[[Vec<u32>; 2]; 2], fam: &[
 /// array's consensus may join without aligning it to every one: k = 6 for
 /// consensuses under 64 bp, 8 under 512 bp, 10 from there. Each posting
 /// list holds family indices in increasing order (families are added in
-/// order).
+/// order), with their consensus lengths' bins ([`len_bin`]), so a query
+/// counts only the families its length ratio reaches.
 struct KmerIndex {
     /// posting lists by k-mer: k = 6 and 8 in flat tables, k = 10 hashed
-    p6: Vec<Vec<u32>>,
-    p8: Vec<Vec<u32>>,
-    p10: HashMap<u32, Vec<u32>>,
+    p6: Vec<Postings>,
+    p8: Vec<Postings>,
+    p10: HashMap<u32, Postings>,
     /// longest posting list followed ([`MAX_POST`])
     max_post: usize,
     /// lists (k, k-mer) that grew past `max_post` since the last clear
@@ -238,6 +239,50 @@ struct KmerIndex {
 /// Longest posting list followed (low-complexity k-mers shared by very
 /// many families carry little signal).
 const MAX_POST: usize = 5_000;
+
+/// One k-mer's posting list: the families listed so far (`total`), and,
+/// while there are no more than the longest list followed, which they are,
+/// in increasing order, and their length bins. (A longer list is never
+/// read again: lists only grow.)
+#[derive(Clone, Default)]
+struct Postings {
+    total: u32,
+    fams: Vec<u32>,
+    bins: Vec<u8>,
+}
+
+/// Bin of a consensus length: lengths under 16 each their own, then eight
+/// bins to each doubling (each at most 1/8 wider than the last), 255 from
+/// 2^33. Never decreases as the length grows.
+fn len_bin(len: usize) -> u8 {
+    if len < 16 {
+        return len as u8;
+    }
+    let e = (usize::BITS - 1 - len.leading_zeros()) as usize;
+    let m = (len >> (e - 3)) & 7;
+    (16 + (e - 4) * 8 + m).min(255) as u8
+}
+
+/// The length bins a query of length `la` reaches: those of the shortest
+/// and the longest family lengths within the length ratio
+/// ([`within_ratio`], true on one interval of lengths around la).
+fn bin_range(la: usize) -> (u8, u8) {
+    let mut hi = (la as f64 * 1.3) as usize;
+    while within_ratio(la, hi + 1) {
+        hi += 1;
+    }
+    while hi > la && !within_ratio(la, hi) {
+        hi -= 1;
+    }
+    let mut lo = ((la as f64 / 1.3) as usize).min(la);
+    while lo > 0 && within_ratio(la, lo - 1) {
+        lo -= 1;
+    }
+    while lo < la && !within_ratio(la, lo) {
+        lo += 1;
+    }
+    (len_bin(lo), len_bin(hi))
+}
 
 /// Block sizes for [`assign_blocks`]: a block holds about [`BLOCK_NEW`]
 /// new families, from [`BLOCK_MIN`] to [`BLOCK_MAX`] arrays. Each array is
@@ -369,8 +414,8 @@ fn n_shared(a: &[u32], b: &[u32]) -> usize {
 impl KmerIndex {
     fn new(max_post: usize) -> Self {
         Self {
-            p6: vec![Vec::new(); 1 << 12],
-            p8: vec![Vec::new(); 1 << 16],
+            p6: vec![Postings::default(); 1 << 12],
+            p8: vec![Postings::default(); 1 << 16],
             p10: HashMap::new(),
             max_post,
             crossed: Vec::new(),
@@ -378,7 +423,7 @@ impl KmerIndex {
         }
     }
 
-    fn list(&self, k: usize, x: u32) -> Option<&Vec<u32>> {
+    fn list(&self, k: usize, x: u32) -> Option<&Postings> {
         match k {
             6 => Some(&self.p6[x as usize]),
             8 => Some(&self.p8[x as usize]),
@@ -398,10 +443,15 @@ impl KmerIndex {
         let lb = cons.len() as f64;
         let reach = |lo: f64, hi: f64| lb * 1.3 >= lo && lb / 1.3 < hi;
         let max_post = self.max_post;
-        let push = |k: usize, x: u32, v: &mut Vec<u32>, crossed: &mut Vec<(usize, u32)>| {
-            v.push(fi as u32);
-            if v.len() == max_post + 1 {
+        let bin = len_bin(cons.len());
+        let push = |k: usize, x: u32, v: &mut Postings, crossed: &mut Vec<(usize, u32)>| {
+            v.total += 1;
+            if v.total as usize <= max_post {
+                v.fams.push(fi as u32);
+                v.bins.push(bin);
+            } else if v.total as usize == max_post + 1 {
                 crossed.push((k, x));
+                (v.fams, v.bins) = Default::default();
             }
         };
         let mut kmers: [Vec<u32>; 3] = Default::default();
@@ -430,7 +480,7 @@ impl KmerIndex {
     fn add_newest(&mut self, fi: usize, cons: &[u8]) -> Newest {
         let mut kmers = self.add(fi, cons);
         for (t, k) in [6, 8, 10].into_iter().enumerate() {
-            kmers[t].retain(|&x| self.list(k, x).is_some_and(|v| v.len() <= self.max_post));
+            kmers[t].retain(|&x| self.list(k, x).is_some_and(|v| v.total as usize <= self.max_post));
         }
         Newest { fi, kmers }
     }
@@ -468,6 +518,8 @@ impl KmerIndex {
         let la = q.len;
         let k = index_k(la);
         let (p7, p4) = (0.7f64.powi(k as i32), 4f64.powi(k as i32));
+        // families outside these bins are outside the length ratio
+        let (blo, bhi) = bin_range(la);
         let Scratch { counts, touched, out } = sc;
         if counts.len() < self.lens.len() {
             counts.resize(self.lens.len(), 0);
@@ -476,11 +528,14 @@ impl KmerIndex {
         for (fwd, kmers) in [(true, &q.fwd), (false, &q.rev)] {
             for &x in kmers {
                 let Some(v) = self.list(k, x) else { continue };
-                if v.len() > self.max_post {
+                if v.total as usize > self.max_post {
                     continue;
                 }
                 // the families from `from` on are the list's tail
-                for &fi in v.iter().rev().take_while(|&&fi| fi as usize >= from) {
+                for (&fi, &b) in v.fams.iter().zip(&v.bins).rev().take_while(|&(&fi, _)| fi as usize >= from) {
+                    if b < blo || b > bhi {
+                        continue;
+                    }
                     let n = &mut counts[fi as usize];
                     if *n == 0 {
                         touched.push(fi);
@@ -987,11 +1042,36 @@ mod tests {
         assert!(merged > 0 && redone > 0, "merged {merged}, redone {redone}");
     }
 
+    /// The k-mer index as first written: whole posting lists of family
+    /// indices, kept however long they grow.
+    struct FlatIndex {
+        p: [HashMap<u32, Vec<u32>>; 3],
+        max_post: usize,
+    }
+
+    impl FlatIndex {
+        fn add(&mut self, fi: usize, cons: &[u8]) {
+            let lb = cons.len() as f64;
+            let reach = |lo: f64, hi: f64| lb * 1.3 >= lo && lb / 1.3 < hi;
+            for (t, (k, lo, hi)) in [(6, 0.0, 64.0), (8, 64.0, 512.0), (10, 512.0, f64::INFINITY)].into_iter().enumerate() {
+                if reach(lo, hi) {
+                    for x in circ_kmers(cons, k) {
+                        self.p[t].entry(x).or_default().push(fi as u32);
+                    }
+                }
+            }
+        }
+
+        fn list(&self, k: usize, x: u32) -> Option<&Vec<u32>> {
+            self.p[[6, 8, 10].iter().position(|&y| y == k).expect("k")].get(&x)
+        }
+    }
+
     /// The candidate search as first written (every candidate sorted, then
     /// deduplicated with a set; fresh counters), to check the faster one
-    /// against.
-    /// Also returns how many (family, strand) pairs passed the floor.
-    fn candidates_ref(index: &KmerIndex, q: &Query, fams: &[Family], from: usize) -> (Vec<Cand>, usize) {
+    /// against. Also returns how many (family, strand) pairs passed the
+    /// floor.
+    fn candidates_ref(index: &FlatIndex, q: &Query, fams: &[Family], from: usize) -> (Vec<Cand>, usize) {
         let la = q.len;
         let k = index_k(la);
         let mut counts = vec![0u32; fams.len()];
@@ -1177,6 +1257,32 @@ mod tests {
         assert!(n_joined > n_arrays / 3, "{n_joined} of {n_arrays}");
     }
 
+    /// Length bins never decrease with the length, grow by at most 1/8,
+    /// and a query's bin range holds the bins of every length within its
+    /// length ratio (and the lengths just outside are outside it).
+    #[test]
+    fn length_bins() {
+        let mut prev = 0u8;
+        for len in 1..200_000usize {
+            let b = len_bin(len);
+            assert!(b == prev || b == prev + 1, "{len}");
+            if b == prev + 1 && len >= 16 {
+                // the bin that just ended spans at most an eighth of its start
+                let start = (1..len).rev().take_while(|&l| len_bin(l) == prev).last().unwrap();
+                assert!((len - start) * 8 <= start, "{start}..{len}");
+            }
+            prev = b;
+        }
+        assert_eq!(len_bin(usize::MAX), 255);
+        for la in (0..5000usize).chain([65_535, 1 << 20]) {
+            let (blo, bhi) = bin_range(la);
+            let lo = (0..=la).find(|&lb| within_ratio(la, lb)).unwrap();
+            let hi = (la..).take_while(|&lb| within_ratio(la, lb)).last().unwrap();
+            assert!((lo..=hi).all(|lb| within_ratio(la, lb)), "{la}");
+            assert_eq!((blo, bhi), (len_bin(lo), len_bin(hi)), "{la}");
+        }
+    }
+
     /// The q-gram test never rules out a pair whose circular alignment
     /// (either strand) costs at most k: pairs of 1 bp to 1.2 kb, 0-60%
     /// diverged, with Ns, against every k from 0 to the length; and it
@@ -1293,21 +1399,23 @@ mod tests {
         let (mut n_cands, mut n_newest, mut n_long, mut n_wide) = (0usize, 0usize, 0usize, 0usize);
         for max_post in [MAX_POST, 12, 3] {
             let mut index = KmerIndex::new(max_post);
+            let mut flat = FlatIndex { p: Default::default(), max_post };
             let mut fams: Vec<Family> = Vec::new();
             let mut sc = Scratch::default();
             for (fi, c) in cons.iter().enumerate() {
                 let (canon, _) = canonical_rotation(c);
                 let nw = index.add_newest(fi, &canon);
+                flat.add(fi, &canon);
                 fams.push(Family { consensus: canon, members: vec![fi], total_bp: 0, n_seqs: 0 });
                 for (qi, qc) in queries.iter().enumerate() {
                     let q = Query::new(qc, &revcomp(qc));
-                    let want_new = !candidates_ref(&index, &q, &fams, fi).0.is_empty();
+                    let want_new = !candidates_ref(&flat, &q, &fams, fi).0.is_empty();
                     assert_eq!(index.is_candidate_newest(&q, &nw), want_new, "max_post {max_post}, family {fi}, query {qi}");
                     n_newest += want_new as usize;
                     // the full search now and then (and every query at the end)
                     if (fi + qi) % 7 == 0 || fi + 1 == cons.len() {
                         for from in [0, fi / 2, fi] {
-                            let (want, passed) = candidates_ref(&index, &q, &fams, from);
+                            let (want, passed) = candidates_ref(&flat, &q, &fams, from);
                             assert_eq!(index.candidates(&q, from, &mut sc), want, "max_post {max_post}, family {fi}, query {qi}, from {from}");
                             n_cands += !want.is_empty() as usize;
                             n_long += (want.len() == MAX_CANDIDATES) as usize;
