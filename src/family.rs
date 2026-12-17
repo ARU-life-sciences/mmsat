@@ -187,7 +187,7 @@ const PROBES: usize = 2;
 fn best_family(c: &[u8], rc: &[u8], fams: &[Family], index: &KmerIndex, min_identity: f64, scratches: &Scratches, tally: &Tally) -> Option<Best> {
     let la = c.len() as f64;
     let cands = index.candidates(&Query::new(c, rc), 0, &mut scratches.get());
-    let probed: Vec<(usize, Fit)> = cands.iter().take(PROBES).map(|&(_, fi, _)| (fi, fit(c, rc, &fams[fi], min_identity))).collect();
+    let probed: Vec<(usize, Fit)> = cands.iter().take(PROBES).map(|&(_, fi, fwd)| (fi, fit_from(c, rc, &fams[fi], min_identity, fwd))).collect();
     let floor = probed.iter().filter_map(|p| p.1.map(|f| f.0)).max_by(f64::total_cmp);
     // the best identity so far (identities are at least 0, so their bits
     // order as they do); 0 stands for none
@@ -813,9 +813,14 @@ type Fit = Option<(f64, bool, usize)>;
 
 /// Aligns both strands of `c` to family `f`'s consensus.
 fn fit(c: &[u8], rc: &[u8], f: &Family, min_identity: f64) -> Fit {
+    fit_from(c, rc, f, min_identity, true)
+}
+
+/// [`fit`], aligning the forward strand first or not ([`best_strand_from`]).
+fn fit_from(c: &[u8], rc: &[u8], f: &Family, min_identity: f64, fwd_first: bool) -> Fit {
     let (la, lb) = (c.len() as f64, f.consensus.len() as f64);
     let k = max_cost(c.len(), f.consensus.len(), min_identity)?;
-    let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
+    let (cost, strand, off) = best_strand_from(c, rc, &f.consensus, k, fwd_first);
     let id = 1.0 - cost as f64 / la.max(lb);
     (id >= min_identity).then_some((id, strand, off))
 }
@@ -824,11 +829,25 @@ fn fit(c: &[u8], rc: &[u8], f: &Family, min_identity: f64) -> Fit {
 /// `rc`) on the family consensus `fc`, ties to the forward strand, as two
 /// [`circular`](crate::align::circular) alignments would give it whenever
 /// the cost is at most `k`; above k some cost above k. Only costs within
-/// the identity threshold matter, and the reverse strand only below the
-/// forward one's cost, which bounds its alignment more tightly.
+/// the identity threshold matter, and the strand aligned second only up to
+/// the first one's cost, which bounds its alignment more tightly.
 fn best_strand(c: &[u8], rc: &[u8], fc: &[u8], k: u32) -> (u32, bool, usize) {
-    let (cf, of) = circular_within(c, fc, k);
-    let (cr, or) = circular_within(rc, fc, k.min(cf));
+    best_strand_from(c, rc, fc, k, true)
+}
+
+/// [`best_strand`], aligning the forward strand first or the reverse
+/// (better first when one is likelier to fit, as the strand sharing more
+/// k-mers). The same either way: the strand aligned second is exact up to
+/// the first one's cost (or k), where it wins only below it (forward) or
+/// at it (reverse), so whichever strand wins is worked out exactly.
+fn best_strand_from(c: &[u8], rc: &[u8], fc: &[u8], k: u32, fwd_first: bool) -> (u32, bool, usize) {
+    let ((cf, of), (cr, or)) = if fwd_first {
+        let f = circular_within(c, fc, k);
+        (f, circular_within(rc, fc, k.min(f.0)))
+    } else {
+        let r = circular_within(rc, fc, k);
+        (circular_within(c, fc, k.min(r.0)), r)
+    };
     if cf <= cr {
         (cf, true, of)
     } else {
@@ -850,13 +869,14 @@ enum Fitted {
 /// of the same array on another family) it is aligned only up to the cost
 /// that reaches the floor (exact when within it), or ruled out by the
 /// q-gram test ([`qgrams_exclude`]), and is otherwise recorded as below
-/// it. `bits` is scratch for the q-gram test; `tally` counts fits in full
-/// (0), up to a floor (1) and ruled out (2).
+/// it. The strand `fwd_first` says is aligned first ([`best_strand_from`]);
+/// `bits` is scratch for the q-gram test; `tally` counts fits in full (0),
+/// up to a floor (1) and ruled out (2).
 #[allow(clippy::too_many_arguments)]
-fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>, min_identity: f64, bits: &mut Vec<u64>, tally: &Tally) -> Fitted {
+fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>, min_identity: f64, fwd_first: bool, bits: &mut Vec<u64>, tally: &Tally) -> Fitted {
     let Some(b) = floor else {
         tally.add(0);
-        return Fitted::Done(fit(c, rc, f, min_identity));
+        return Fitted::Done(fit_from(c, rc, f, min_identity, fwd_first));
     };
     let Some(k) = max_cost(c.len(), f.consensus.len(), b) else {
         tally.add(2);
@@ -867,7 +887,7 @@ fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>,
         return Fitted::Below(b);
     }
     tally.add(1);
-    let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
+    let (cost, strand, off) = best_strand_from(c, rc, &f.consensus, k, fwd_first);
     if cost > k {
         return Fitted::Below(b);
     }
@@ -876,16 +896,17 @@ fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>,
 }
 
 /// The fits of `c` (reverse complement `rc`) on the candidate families
-/// `cands`, in that order, by [`fit_floored`], the floor the best identity
-/// so far once one fits. (While the family that set the floor is among the
-/// candidates, those below it cannot win.)
+/// `cands`, in that order, by [`fit_floored`] (the strand sharing more
+/// k-mers first), the floor the best identity so far once one fits. (While
+/// the family that set the floor is among the candidates, those below it
+/// cannot win.)
 fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identity: f64, bits: &mut Vec<u64>, tally: &Tally) -> Vec<Fitted> {
     let mut floor: Option<f64> = None;
     let qg = QGrams::new(c, rc);
     cands
         .iter()
-        .map(|&(_, fi, _)| {
-            let r = fit_floored(c, rc, &qg, &fams[fi], floor, min_identity, bits, tally);
+        .map(|&(_, fi, fwd)| {
+            let r = fit_floored(c, rc, &qg, &fams[fi], floor, min_identity, fwd, bits, tally);
             if let Fitted::Done(Some((id, _, _))) = r {
                 floor = Some(floor.map_or(id, |b| b.max(id)));
             }
@@ -1013,7 +1034,7 @@ fn assign_blocks(
             } else if index.reads_crossed(&q) {
                 n_redo += 1;
                 let all = index.candidates(&q, 0, &mut sc);
-                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, _)| fit(&c, &rc, &fams[fi], min_identity)).collect();
+                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, fwd)| fit_from(&c, &rc, &fams[fi], min_identity, fwd)).collect();
                 best_fit(all.iter().map(|x| x.1).zip(fits))
             } else {
                 // old candidates with their fits, and the families founded
@@ -1035,7 +1056,7 @@ fn assign_blocks(
                     .map(|(x, f)| {
                         let f = f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1)).unwrap_or_else(|| {
                             n_missed += 1;
-                            Fitted::Done(fit(&c, &rc, &fams[x.1], min_identity))
+                            Fitted::Done(fit_from(&c, &rc, &fams[x.1], min_identity, x.2))
                         });
                         (x.1, f)
                     })
@@ -1090,7 +1111,9 @@ fn assign_blocks(
                             })
                             .max_by(f64::total_cmp);
                         let c = &arr[blk[j]].consensus;
-                        let f = fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, &mut scratches.get().bits, &tally_ahead);
+                        // the strand its candidate entry is on
+                        let fwd = entries.iter().min_by(|a, b| cand_order(a, b)).is_some_and(|x| x.2);
+                        let f = fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, fwd, &mut scratches.get().bits, &tally_ahead);
                         Some((j, entries, f))
                     };
                     let later = bi + 1..blk.len();
@@ -1459,7 +1482,8 @@ mod tests {
                 for i in (1..fams.len()).rev() {
                     fams.swap(i, (r.next() % (i as u64 + 1)) as usize);
                 }
-                let cands: Vec<Cand> = (0..fams.len()).map(|fi| (1, fi, true)).collect();
+                // either strand first
+                let cands: Vec<Cand> = (0..fams.len()).map(|fi| (1, fi, r.next().is_multiple_of(2))).collect();
                 for min_identity in [0.7, 0.9] {
                     let floored = fits_floored(&c, &rc, &cands, &fams, min_identity, &mut bits, &Tally::new());
                     let full: Vec<Fit> = cands.iter().map(|&(_, fi, _)| fit(&c, &rc, &fams[fi], min_identity)).collect();
@@ -1485,6 +1509,50 @@ mod tests {
         }
         eprintln!("floored_fits_match_full: {n_lists} lists, {n_below} fits only bounded, {n_refit} fitted again");
         assert!(n_below > 100 && n_refit > 20, "{n_below} {n_refit}");
+    }
+
+    /// Aligning the reverse strand first gives what aligning the forward
+    /// strand first gives (cost, strand and offset) whenever the cost is
+    /// within k, otherwise a cost above k: pairs of 3 bp to 1.2 kb related
+    /// on either strand (0-40% diverged, so both strands sometimes within
+    /// k, and ties), palindromic units, unrelated pairs, every k up to past
+    /// the cost.
+    #[test]
+    fn strand_order_is_exact() {
+        let mut r = Rng(0xfa_0400);
+        let (mut n_within, mut n_rev) = (0usize, 0usize);
+        for t in 0..1500 {
+            let len = [3usize, 6, 10, 20, 40, 90, 171, 400, 1200][t % 9];
+            let mut c = r.seq(len);
+            if t % 11 == 0 {
+                // a palindrome: both strands alike
+                let h = c[..len / 2].to_vec();
+                c = h.iter().copied().chain(revcomp(&h)).collect();
+                if c.is_empty() {
+                    c.push(0);
+                }
+            }
+            let rc = revcomp(&c);
+            let mut f = if t % 5 == 4 { r.seq(len) } else { r.mutate(if t % 2 == 0 { &c } else { &rc }, [0, 3, 10, 20, 40][t % 5]) };
+            if f.is_empty() {
+                f.push(1);
+            }
+            let rot = (r.next() % f.len() as u64) as usize;
+            f.rotate_left(rot);
+            let lmax = c.len().max(f.len()) as u32;
+            for k in [0, 1, 2, 5, lmax / 10, lmax / 4, lmax / 3, lmax / 2, lmax] {
+                let want = best_strand(&c, &rc, &f, k);
+                let got = best_strand_from(&c, &rc, &f, k, false);
+                if want.0 <= k {
+                    assert_eq!(got, want, "t {t}, len {len}, k {k}");
+                    n_within += 1;
+                    n_rev += !want.1 as usize;
+                } else {
+                    assert!(got.0 > k, "t {t}, len {len}, k {k}: {got:?} vs {want:?}");
+                }
+            }
+        }
+        assert!(n_within > 3000 && n_rev > 1000, "{n_within} {n_rev}");
     }
 
     /// The k-mer index as first written: whole posting lists of family
@@ -1783,14 +1851,14 @@ mod tests {
         // sequences with Ns
         let mut bits = Vec::new();
         for _ in 0..3000 {
-            let rand_seq = |r: &mut Rng, n: usize| -> Vec<u8> { (0..n).map(|_| if r.next() % 15 == 0 { 4 } else { (r.next() % 4) as u8 }).collect() };
+            let rand_seq = |r: &mut Rng, n: usize| -> Vec<u8> { (0..n).map(|_| if r.next().is_multiple_of(15) { 4 } else { (r.next() % 4) as u8 }).collect() };
             let la = 1 + (r.next() % 60) as usize;
             let lb = 1 + (r.next() % 40) as usize;
             let a = rand_seq(&mut r, la);
             let ra = revcomp(&a);
             // a family made of the query's bases now and then, so that
             // q-grams are shared
-            let b = if r.next() % 2 == 0 { rand_seq(&mut r, lb) } else { a[..lb.min(la)].iter().rev().copied().chain(a.iter().copied()).take(lb).collect() };
+            let b = if r.next().is_multiple_of(2) { rand_seq(&mut r, lb) } else { a[..lb.min(la)].iter().rev().copied().chain(a.iter().copied()).take(lb).collect() };
             let k = (r.next() % 8) as u32;
             let qg = QGrams::new(&a, &ra);
             let Some((t, need)) = qgram_choice(la, b.len(), k) else {
