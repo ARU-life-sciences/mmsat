@@ -1350,13 +1350,16 @@ fn folds(lj: usize, lh: usize, d: f64) -> Vec<u32> {
 }
 
 /// Positions of the longer consensus whose k-mer the shorter has, for a
-/// pair to be fitted: half what two at the matching identity share, but
-/// no more than twice what random sequence shares (as the matching's
-/// floor, over positions).
+/// pair to be fitted: half what two at the matching identity share, and
+/// more than twice what random sequence shares. (The matching asks for
+/// either; pairs of every length ratio would then be too many: on
+/// *A. thaliana* Kew-1, 83,095 pairs and 32 s of fits, summed over
+/// threads, against 54,235 pairs and 4 s, for one join fewer, at identity
+/// 0.706.)
 fn fold_floor(ls: usize, lg: usize, k: usize, min_identity: f64) -> u32 {
     let expect = min_identity.powi(k as i32) * lg as f64;
     let random = ls as f64 * lg as f64 / 4f64.powi(k as i32);
-    (0.5 * expect).floor().min((2.0 * random + 1.0).ceil()).max(1.0) as u32
+    (0.5 * expect).floor().max((2.0 * random + 1.0).ceil()).max(1.0) as u32
 }
 
 /// Short consensuses' distinct k-mers, by k (entries are ranks in length
@@ -1537,69 +1540,78 @@ fn fold_candidates(fams: &[CrossFamily], cp: &CompareParams) -> Vec<(usize, Vec<
             index.list_mut(k, x).push(r as u32);
         }
     }
+    // each family's best candidates so far, best first: (share of the
+    // longer's positions, the larger family); a total order, so the lists
+    // do not depend on the order pairs come in
+    let tops: Vec<std::sync::Mutex<Vec<(f64, usize)>>> = (0..fams.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let before = |a: &(f64, usize), b: &(f64, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+    let keep = |j: usize, x: (f64, usize)| {
+        let mut t = tops[j].lock().expect("candidates");
+        if t.len() == FOLD_CAND && t.last().is_some_and(|y| before(&x, y).is_ge()) {
+            return;
+        }
+        let at = t.partition_point(|y| before(y, &x).is_lt());
+        t.insert(at, x);
+        t.truncate(FOLD_CAND);
+    };
     // each as the longer: its k-mers at every position, on both strands,
     // counted against the consensuses short enough to fit twice or more
-    let found: Vec<(usize, usize, f64)> = (0..by_len.len())
-        .into_par_iter()
-        .map_init(
-            || (vec![[0u32; 2]; by_len.len()], Vec::new(), Vec::new()),
-            |(cnt, touched, km), rg| {
-                let (g, lg) = (by_len[rg], lens[rg]);
-                let max_s = (lg as f64 / (2.0 * (1.0 - d))).max(lg as f64 * (1.0 + d) / 2.0).floor() as usize;
-                let top = lens.partition_point(|&l| l <= max_s.min(lg.saturating_sub(1)));
-                if top == 0 {
-                    return Vec::new();
-                }
-                let cons = &fams[g].consensus;
-                let rc = revcomp(cons);
-                // the k-mer lengths of the consensuses short enough
-                let (k_lo, k_hi) = (fold_k(lens[0]), fold_k(lens[top - 1]));
-                for k in [6, 8, 10].into_iter().filter(|k| (k_lo..=k_hi).contains(k)) {
-                    for (s, c) in [cons, &rc].into_iter().enumerate() {
-                        kmers_at(c, k, km);
-                        for &x in km.iter() {
-                            let Some(v) = index.list(k, x) else { continue };
-                            if v.len() > FOLD_POST {
-                                continue;
+    (0..by_len.len()).into_par_iter().for_each_init(
+        || (vec![[0u32; 2]; by_len.len()], Vec::new(), Vec::new()),
+        |(cnt, touched, km), rg| {
+            let (g, lg) = (by_len[rg], lens[rg]);
+            let max_s = (lg as f64 / (2.0 * (1.0 - d))).max(lg as f64 * (1.0 + d) / 2.0).floor() as usize;
+            let top = lens.partition_point(|&l| l <= max_s.min(lg.saturating_sub(1)));
+            if top == 0 {
+                return;
+            }
+            let cons = &fams[g].consensus;
+            let rc = revcomp(cons);
+            // the k-mer lengths of the consensuses short enough
+            let (k_lo, k_hi) = (fold_k(lens[0]), fold_k(lens[top - 1]));
+            for k in [6, 8, 10].into_iter().filter(|k| (k_lo..=k_hi).contains(k)) {
+                for (s, c) in [cons, &rc].into_iter().enumerate() {
+                    kmers_at(c, k, km);
+                    for &x in km.iter() {
+                        let Some(v) = index.list(k, x) else { continue };
+                        if v.len() > FOLD_POST {
+                            continue;
+                        }
+                        for &r in v {
+                            if r as usize >= top {
+                                break;
                             }
-                            for &r in v {
-                                if r as usize >= top {
-                                    break;
-                                }
-                                let e = &mut cnt[r as usize];
-                                if e[0] == 0 && e[1] == 0 {
-                                    touched.push(r);
-                                }
-                                e[s] += 1;
+                            let e = &mut cnt[r as usize];
+                            if e[0] == 0 && e[1] == 0 {
+                                touched.push(r);
                             }
+                            e[s] += 1;
                         }
                     }
                 }
-                let mut out = Vec::new();
-                for &r in touched.iter() {
-                    let e = std::mem::take(&mut cnt[r as usize]);
-                    let ls = lens[r as usize];
-                    let n = e[0].max(e[1]);
-                    if n < fold_floor(ls, lg, fold_k(ls), cp.min_identity) {
-                        continue;
-                    }
-                    let f = by_len[r as usize];
-                    let (j, h) = (f.max(g), f.min(g));
-                    if !folds(fams[j].consensus.len(), fams[h].consensus.len(), d).is_empty() {
-                        out.push((j, h, n as f64 / lg as f64));
-                    }
+            }
+            for &r in touched.iter() {
+                let e = std::mem::take(&mut cnt[r as usize]);
+                let ls = lens[r as usize];
+                let n = e[0].max(e[1]);
+                if n < fold_floor(ls, lg, fold_k(ls), cp.min_identity) {
+                    continue;
                 }
-                touched.clear();
-                out
-            },
-        )
-        .flatten()
-        .collect();
-    let mut found = found;
-    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.total_cmp(&a.2)).then(a.1.cmp(&b.1)));
-    found
-        .chunk_by(|a, b| a.0 == b.0)
-        .map(|c| (c[0].0, c.iter().take(FOLD_CAND).map(|x| x.1).collect()))
+                let f = by_len[r as usize];
+                let (j, h) = (f.max(g), f.min(g));
+                if !folds(fams[j].consensus.len(), fams[h].consensus.len(), d).is_empty() {
+                    keep(j, (n as f64 / lg as f64, h));
+                }
+            }
+            touched.clear();
+        },
+    );
+    tops.into_iter()
+        .enumerate()
+        .filter_map(|(j, t)| {
+            let t = t.into_inner().expect("candidates");
+            (!t.is_empty()).then(|| (j, t.into_iter().map(|x| x.1).collect()))
+        })
         .collect()
 }
 
@@ -2806,7 +2818,7 @@ mod tests {
             let k = 2 + t % 5;
             let b = unit.repeat(k);
             // a near b (some substitutions, rotated), or unrelated
-            let mut a: Vec<u8> = if t % 3 == 2 { seq(b.len() + t % 11, &mut g) } else { b.iter().map(|&c| if g.next() % 6 == 0 { (g.next() % 4) as u8 } else { c }).collect() };
+            let mut a: Vec<u8> = if t % 3 == 2 { seq(b.len() + t % 11, &mut g) } else { b.iter().map(|&c| if g.next() % 6 == 5 { (g.next() % 4) as u8 } else { c }).collect() };
             let n = a.len();
             a.rotate_left(t % n);
             let ra: Vec<u8> = a.iter().rev().copied().collect();
