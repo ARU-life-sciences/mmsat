@@ -238,7 +238,8 @@ pub fn search(pat: &[u8], text: &[u8]) -> (u32, usize) {
 /// cells above k, and the last row within k moves down at most one a
 /// column, so each column computes the blocks down to the one holding that
 /// row. Rows below it stand in as rising by one a row (an overestimate:
-/// cells within k come out exact, the rest above k).
+/// cells within k come out exact, the rest above k). The search stops once
+/// the last row is out of reach within k for the rest of the text.
 pub fn search_within(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
     let m = pat.len();
     let w = m.div_ceil(64);
@@ -308,6 +309,13 @@ pub fn search_within(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
         if y == w - 1 && score[y] < best.0 as i64 {
             best = (score[y] as u32, j + 1);
         }
+        // stop once the last row cannot come within k: rows within k end
+        // by the last of block y, and move down at most one a column
+        // (costs never fall along a diagonal), so the columns left cannot
+        // take them to the last row; their costs there are above k
+        if y + 1 < w && 64 * (y + 1) + (text.len() - 1 - j) < m {
+            break;
+        }
     }
     best
 }
@@ -339,6 +347,13 @@ pub fn circular_within(a: &[u8], b: &[u8], k: u32) -> (u32, usize) {
     while bb.len() < b.len() + a.len() + a.len() / 4 + 1 {
         bb.extend_from_slice(b);
     }
+    // [`circular`]'s text, cut where no first best end within k can lie:
+    // an alignment of cost c <= k spans at most |a| + c of the text, and
+    // one starting past the first copy of `b` repeats one a copy earlier
+    // (ending earlier), so the first best end is by |b| + |a| + k. Each
+    // column depends only on the text before it, so the columns kept come
+    // out as before.
+    bb.truncate(b.len() + a.len() + k as usize);
     let (cost, end) = search_within(a, &bb, k);
     let start = end.saturating_sub(a.len()) % b.len();
     (cost, start)
@@ -909,6 +924,100 @@ mod tests {
                 assert!(if want.0 <= k { got == want } else { got.0 > k }, "short {trial}: m {m}, k {k}: {got:?} vs {want:?}");
             }
         }
+    }
+
+    /// [`search_within`] where it stops early (long patterns, long text
+    /// after the best end): what [`search`] gives whenever that cost is at
+    /// most k, otherwise a cost above k. Patterns of 64 bp to 2 kb, a copy
+    /// 0-40% changed (or none) amid up to three pattern lengths of random
+    /// text either side, k from 0 past the cost.
+    #[test]
+    fn search_within_stops_exactly() {
+        let mut x = 0x5eed_0e0du64;
+        let (mut within, mut above) = (0, 0);
+        for trial in 0..300 {
+            let m = 64 + (xs(&mut x) % 1937) as usize;
+            let p: Vec<u8> = (0..m).map(|_| (xs(&mut x) % 4) as u8).collect();
+            let mut t: Vec<u8> = (0..xs(&mut x) as usize % (3 * m)).map(|_| (xs(&mut x) % 4) as u8).collect();
+            if trial % 4 != 0 {
+                let rate = xs(&mut x) % 41;
+                for &c in &p {
+                    match if xs(&mut x) % 100 < rate { xs(&mut x) % 3 } else { 3 } {
+                        0 => t.push((xs(&mut x) % 4) as u8),
+                        1 => t.extend([c, (xs(&mut x) % 4) as u8]),
+                        2 => {}
+                        _ => t.push(c),
+                    }
+                }
+            }
+            t.extend((0..xs(&mut x) as usize % (3 * m)).map(|_| (xs(&mut x) % 5) as u8));
+            let want = search(&p, &t);
+            let mf = m as f64;
+            for k in [0, (0.02 * mf) as u32, (0.05 * mf) as u32, (0.1 * mf) as u32, (0.2 * mf) as u32, (0.3 * mf) as u32, want.0.saturating_sub(1), want.0, want.0 + 1] {
+                let got = search_within(&p, &t, k);
+                if want.0 <= k {
+                    assert_eq!(got, want, "trial {trial}: m {m}, n {}, k {k}", t.len());
+                    within += 1;
+                } else {
+                    assert!(got.0 > k, "trial {trial}: m {m}, n {}, k {k}: {got:?} vs {want:?}", t.len());
+                    above += 1;
+                }
+            }
+        }
+        assert!(within > 400 && above > 400, "{within} within, {above} above");
+    }
+
+    /// [`circular_within`] (text cut after |b| + |a| + k) gives what
+    /// [`circular`] gives (cost and start) whenever that cost is at most k,
+    /// otherwise a cost above k: patterns of 1 bp to 1.5 kb against
+    /// rotated, mutated copies (0-40%) on either side of the length ratio,
+    /// unrelated sequences, units much shorter than the pattern, Ns, and k
+    /// from 0 past the length.
+    #[test]
+    fn circular_within_matches_circular() {
+        let mut x = 0x5eed_0c1cu64;
+        let (mut within, mut above) = (0, 0);
+        for trial in 0..2000 {
+            let m = 1 + (xs(&mut x) % if trial % 20 == 0 { 1500 } else { 300 }) as usize;
+            let a: Vec<u8> = (0..m).map(|_| (xs(&mut x) % if trial % 7 == 0 { 5 } else { 4 }) as u8).collect();
+            let mut b: Vec<u8> = match trial % 4 {
+                // unrelated, of about the same length
+                0 => (0..1 + xs(&mut x) as usize % (m + m / 2 + 1)).map(|_| (xs(&mut x) % 4) as u8).collect(),
+                // a short unit
+                1 => (0..1 + xs(&mut x) as usize % 6).map(|_| (xs(&mut x) % 4) as u8).collect(),
+                // a mutated copy (substitutions, insertions, deletions)
+                _ => {
+                    let rate = xs(&mut x) % 41;
+                    let mut b = Vec::new();
+                    for &c in &a {
+                        match if xs(&mut x) % 100 < rate { xs(&mut x) % 3 } else { 3 } {
+                            0 => b.push((xs(&mut x) % 4) as u8),
+                            1 => b.extend([c, (xs(&mut x) % 4) as u8]),
+                            2 => {}
+                            _ => b.push(c),
+                        }
+                    }
+                    b
+                }
+            };
+            if b.is_empty() {
+                b.push(2);
+            }
+            let rot = xs(&mut x) as usize % b.len();
+            b.rotate_left(rot);
+            let want = circular(&a, &b);
+            for k in [0u32, 3, 30, 100, 300, 3000, want.0.saturating_sub(1), want.0, want.0 + 1] {
+                let got = circular_within(&a, &b, k);
+                if want.0 <= k {
+                    assert_eq!(got, want, "trial {trial}: m {m}, |b| {}, k {k}", b.len());
+                    within += 1;
+                } else {
+                    assert!(got.0 > k, "trial {trial}: m {m}, |b| {}, k {k}: {got:?} vs {want:?}", b.len());
+                    above += 1;
+                }
+            }
+        }
+        assert!(within > 5_000 && above > 5_000, "{within} within, {above} above");
     }
 
     #[test]
