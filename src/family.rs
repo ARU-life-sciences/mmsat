@@ -55,8 +55,6 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
     let mut fams: Vec<Family> = Vec::new();
     let mut index = KmerIndex::new(MAX_POST);
     let mut sc = Scratch::default();
-    // each family's circular q-grams, for q in QS
-    let mut grams: Vec<[Vec<u32>; 2]> = Vec::new();
     for &ai in &order {
         let c = arrays[ai].consensus.clone();
         let rc = revcomp(&c);
@@ -68,12 +66,12 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
             .map(|&(_, fi, _)| (fi, fit(&c, &rc, &fams[fi], min_identity)))
             .collect();
         let floor = probed.iter().filter_map(|p| p.1.map(|f| f.0)).max_by(f64::total_cmp);
-        let qg = floor.map(|_| QS.map(|q| [lin_qgrams(&c, q), lin_qgrams(&rc, q)]));
+        let qg = floor.map(|_| QGrams::new(&c, &rc));
         // best family at or above the threshold; ties to the older family
         let best: Option<(usize, f64, bool, usize)> = fams
             .par_iter()
             .enumerate()
-            .filter_map(|(fi, f)| {
+            .map_init(Vec::new, |bits, (fi, f)| {
                 if let Some(p) = probed.iter().find(|p| p.0 == fi) {
                     return p.1.map(|(id, strand, off)| (fi, id, strand, off));
                 }
@@ -85,7 +83,7 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
                 // identity below it loses to the probe that set it)
                 let k = max_cost(c.len(), f.consensus.len(), floor.unwrap_or(min_identity))?;
                 if let Some(qg) = &qg
-                    && qgrams_exclude(c.len(), f.consensus.len(), k, qg, &grams[fi])
+                    && qgrams_exclude(c.len(), k, qg, &f.consensus, bits)
                 {
                     return None;
                 }
@@ -93,6 +91,7 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
                 let id = 1.0 - cost as f64 / la.max(lb);
                 (id >= min_identity).then_some((fi, id, strand, off))
             })
+            .flatten()
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
         match best {
             Some((fi, _, strand, off)) => {
@@ -113,7 +112,6 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
                 a.family = fams.len();
                 a.strand = strand;
                 index.add(fams.len(), &canon);
-                grams.push(QS.map(|q| circ_kmers(&canon, q)));
                 fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
             }
         }
@@ -145,75 +143,106 @@ pub fn cluster(arrays: &mut [Array], min_identity: f64) -> Vec<Family> {
 /// their best identity is the floor the others must reach.
 const PROBES: usize = 2;
 
-/// q-gram lengths for [`cluster`]'s q-gram test.
+/// q-gram lengths for the q-gram test ([`qgrams_exclude`]).
 const QS: [usize; 2] = [6, 8];
 
-/// The q-grams of `c` at each position (over N skipped), sorted, repeats
-/// kept.
+/// A query's q-grams for [`qgrams_exclude`]: for each q in [`QS`], the
+/// q-gram at each position of the consensus and of its reverse complement
+/// (positions over N left out).
+struct QGrams([[Vec<u32>; 2]; 2]);
+
+impl QGrams {
+    fn new(c: &[u8], rc: &[u8]) -> Self {
+        Self(QS.map(|q| [lin_qgrams(c, q), lin_qgrams(rc, q)]))
+    }
+}
+
+/// The q-grams of `c` at each position (over N skipped).
 fn lin_qgrams(c: &[u8], q: usize) -> Vec<u32> {
-    if c.len() < q {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(c.len() - q + 1);
-    'pos: for w in c.windows(q) {
-        let mut x = 0u32;
-        for &b in w {
-            if b > 3 {
-                continue 'pos;
-            }
-            x = (x << 2) | b as u32;
+    let mask = (1u32 << (2 * q)) - 1;
+    let (mut x, mut run) = (0u32, 0usize);
+    let mut out = Vec::with_capacity(c.len());
+    for &b in c {
+        if b > 3 {
+            run = 0;
+            continue;
         }
-        out.push(x);
+        x = ((x << 2) | b as u32) & mask;
+        run += 1;
+        if run >= q {
+            out.push(x);
+        }
     }
-    out.sort_unstable();
     out
 }
 
-/// Whether at least `need` entries of the sorted `a` (repeats counted)
-/// are in the sorted, distinct `b`.
-fn found_at_least(a: &[u32], b: &[u32], need: usize) -> bool {
-    let (mut j, mut n) = (0, 0);
-    for &x in a {
-        while j < b.len() && b[j] < x {
-            j += 1;
+/// Sets (or clears) the bit of every q-gram of `fc` read circularly (the
+/// q-grams of `fc` repeated; those over N left out).
+fn circ_qgram_bits(fc: &[u8], q: usize, bits: &mut [u64], set: bool) {
+    let n = fc.len();
+    if n == 0 {
+        return;
+    }
+    let mask = (1u32 << (2 * q)) - 1;
+    let (mut x, mut run) = (0u32, 0usize);
+    for i in 0..n + q - 1 {
+        let b = fc[i % n];
+        if b > 3 {
+            run = 0;
+            continue;
         }
-        if j == b.len() {
-            break;
-        }
-        if b[j] == x {
-            n += 1;
-            if n >= need {
-                return true;
+        x = ((x << 2) | b as u32) & mask;
+        run += 1;
+        if run >= q {
+            let (w, m) = (x as usize / 64, 1u64 << (x % 64));
+            if set {
+                bits[w] |= m;
+            } else {
+                bits[w] &= !m;
             }
         }
     }
-    false
 }
 
 /// Whether the q-gram lemma rules out a circular alignment (as
 /// [`best_strand`] makes it) of cost at most `k` of either strand of a
-/// consensus of length `la` to one of length `lb`: `qg` holds the query's
-/// q-grams by position ([`lin_qgrams`]) for each q in [`QS`], forward then
-/// reverse, and `fam` the family's circular q-grams ([`circ_kmers`]).
+/// query, of length `la` and q-grams `qg`, to the family consensus `fc`.
+/// `bits` is scratch space, all zero between calls.
 ///
 /// Each edit spoils at most q of the query's la − q + 1 q-grams; one left
-/// whole lies, unchanged, in the family consensus read circularly (and has
-/// no N, which matches nothing). So an alignment of cost at most k keeps at
-/// least la − q + 1 − qk of the query's q-grams in the family's set; fewer,
-/// on both strands, rule it out. The longest q for which that floor is
-/// still a third of la is used (the test only saves time when it rules
-/// families out).
-fn qgrams_exclude(la: usize, lb: usize, k: u32, qg: &[[Vec<u32>; 2]; 2], fam: &[Vec<u32>; 2]) -> bool {
+/// whole lies, unchanged, in `fc` read circularly (and has no N, which
+/// matches nothing). So an alignment of cost at most k keeps at least
+/// la − q + 1 − qk of the query's q-grams in the set of `fc`'s; fewer, on
+/// both strands, rule it out. The longest q in [`QS`] for which that floor
+/// is still a third of la is used, else the shortest while the floor is
+/// positive (the test only saves time when it rules families out).
+fn qgrams_exclude(la: usize, k: u32, qg: &QGrams, fc: &[u8], bits: &mut Vec<u64>) -> bool {
     let need = |q: usize| (la as i64 - q as i64 + 1) - q as i64 * k as i64;
-    let t = if lb >= QS[1] && need(QS[1]) >= la as i64 / 3 {
+    let t = if need(QS[1]) >= la as i64 / 3 {
         1
-    } else if lb >= QS[0] && need(QS[0]) >= 1 {
+    } else if need(QS[0]) >= 1 {
         0
     } else {
         return false;
     };
-    let need = need(QS[t]) as usize;
-    !found_at_least(&qg[t][0], &fam[t], need) && !found_at_least(&qg[t][1], &fam[t], need)
+    let (q, need) = (QS[t], need(QS[t]) as usize);
+    if bits.len() < (1 << (2 * QS[1])) / 64 {
+        bits.resize((1 << (2 * QS[1])) / 64, 0);
+    }
+    circ_qgram_bits(fc, q, bits, true);
+    let reaches = |grams: &[u32]| {
+        let mut n = 0;
+        for &x in grams {
+            n += (bits[x as usize / 64] >> (x % 64)) as usize & 1;
+            if n >= need {
+                return true;
+            }
+        }
+        false
+    };
+    let out = !reaches(&qg.0[t][0]) && !reaches(&qg.0[t][1]);
+    circ_qgram_bits(fc, q, bits, false);
+    out
 }
 
 /// Families' k-mers (circular, distinct), for finding the families an
@@ -344,6 +373,8 @@ struct Scratch {
     counts: Vec<u32>,
     touched: Vec<u32>,
     out: Vec<Cand>,
+    /// for [`qgrams_exclude`]
+    bits: Vec<u64>,
 }
 
 /// A [`Scratch`] for each thread of the rayon pool, kept from block to
@@ -520,7 +551,7 @@ impl KmerIndex {
         let (p7, p4) = (0.7f64.powi(k as i32), 4f64.powi(k as i32));
         // families outside these bins are outside the length ratio
         let (blo, bhi) = bin_range(la);
-        let Scratch { counts, touched, out } = sc;
+        let Scratch { counts, touched, out, .. } = sc;
         if counts.len() < self.lens.len() {
             counts.resize(self.lens.len(), 0);
         }
@@ -627,14 +658,87 @@ fn best_strand(c: &[u8], rc: &[u8], fc: &[u8], k: u32) -> (u32, bool, usize) {
     }
 }
 
+/// A candidate's fit as [`fits_floored`] leaves it: worked out, or known
+/// only to be below an identity (that of a candidate of the same array
+/// fitted before it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fitted {
+    Done(Fit),
+    Below(f64),
+}
+
+/// The fits of `c` (reverse complement `rc`) on the candidate families
+/// `cands`, in that order, as [`fit`] gives them, except that once one
+/// fits, the best identity so far is a floor: a later family is aligned
+/// only up to the cost that reaches it (exact when within it), or is ruled
+/// out by the q-gram test ([`qgrams_exclude`]), and is otherwise recorded
+/// as below it. (While the family that set the floor is among the
+/// candidates, those below it cannot win.) `bits` is scratch for the
+/// q-gram test.
+fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identity: f64, bits: &mut Vec<u64>) -> Vec<Fitted> {
+    let mut floor: Option<f64> = None;
+    let mut qg: Option<QGrams> = None;
+    let la = c.len() as f64;
+    cands
+        .iter()
+        .map(|&(_, fi, _)| {
+            let f = &fams[fi];
+            let Some(b) = floor else {
+                let r = fit(c, rc, f, min_identity);
+                floor = r.map(|x| x.0);
+                return Fitted::Done(r);
+            };
+            let Some(k) = max_cost(c.len(), f.consensus.len(), b) else {
+                return Fitted::Below(b);
+            };
+            if qgrams_exclude(c.len(), k, qg.get_or_insert_with(|| QGrams::new(c, rc)), &f.consensus, bits) {
+                return Fitted::Below(b);
+            }
+            let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
+            if cost > k {
+                return Fitted::Below(b);
+            }
+            let id = 1.0 - cost as f64 / la.max(f.consensus.len() as f64);
+            floor = Some(b.max(id));
+            Fitted::Done(Some((id, strand, off)))
+        })
+        .collect()
+}
+
 /// An array's reverse complement, query, candidates and their fits.
-type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fit>);
+type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fitted>);
 
 /// The best fit among the first [`MAX_CANDIDATES`] candidates: highest
 /// identity, ties to the older family.
 fn best_fit(fits: impl Iterator<Item = (usize, Fit)>) -> Option<(usize, f64, bool, usize)> {
     fits.filter_map(|(fi, f)| f.map(|(id, strand, off)| (fi, id, strand, off)))
         .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+}
+
+/// [`best_fit`] over candidates fitted by [`fits_floored`]: one recorded as
+/// below an identity no higher than the best worked out cannot win; any
+/// other (the candidate that set its floor no longer among them) is fitted
+/// in full first. Returns the best and how many were fitted again.
+fn best_fitted(c: &[u8], rc: &[u8], fits: &[(usize, Fitted)], fams: &[Family], min_identity: f64) -> (Option<(usize, f64, bool, usize)>, usize) {
+    let done = |&(fi, f): &(usize, Fitted)| match f {
+        Fitted::Done(f) => Some((fi, f)),
+        Fitted::Below(_) => None,
+    };
+    let best = best_fit(fits.iter().filter_map(done));
+    let m = best.map_or(f64::NEG_INFINITY, |b| b.1);
+    let open = fits.iter().filter(|x| matches!(x.1, Fitted::Below(b) if b > m)).count();
+    if open == 0 {
+        return (best, 0);
+    }
+    let all = fits.iter().map(|&(fi, f)| {
+        let f = match f {
+            Fitted::Done(f) => f,
+            Fitted::Below(b) if b > m => fit(c, rc, &fams[fi], min_identity),
+            Fitted::Below(_) => None,
+        };
+        (fi, f)
+    });
+    (best_fit(all), open)
 }
 
 /// Puts the arrays `idx` (largest first) into the families `fams` by
@@ -679,7 +783,7 @@ fn assign_blocks(
     let timing = crate::timing::on();
     let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
     let (mut t_ser, mut t_new, mut t_found, mut n_newfits) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
-    let (mut t_ahead, mut n_ahead, mut n_missed) = (std::time::Duration::ZERO, 0usize, 0usize);
+    let (mut t_ahead, mut n_ahead, mut n_missed, mut n_refit) = (std::time::Duration::ZERO, 0usize, 0usize, 0usize);
     let mut sc = Scratch::default();
     let (mut next, mut size, mut n_blocks) = (0usize, block.unwrap_or(BLOCK_MIN).max(1), 0usize);
     while next < order.len() {
@@ -695,8 +799,9 @@ fn assign_blocks(
                 let c = &arrays[ai].consensus;
                 let rc = revcomp(c);
                 let q = Query::new(c, &rc);
-                let cands = index.candidates(&q, 0, &mut scratches.get());
-                let fits = cands.iter().map(|&(_, fi, _)| fit(c, &rc, &fams[fi], min_identity)).collect();
+                let mut sc = scratches.get();
+                let cands = index.candidates(&q, 0, &mut sc);
+                let fits = fits_floored(c, &rc, &cands, fams, min_identity, &mut sc.bits);
                 Some((rc, q, cands, fits))
             })
             .collect();
@@ -710,7 +815,9 @@ fn assign_blocks(
             let (rc, q, cands, fits) = pre[bi].take().expect("each array once");
             let c = arrays[ai].consensus.clone();
             let best = if fams.len() == nf0 && index.crossed.is_empty() {
-                best_fit(cands.iter().map(|x| x.1).zip(fits))
+                let (best, n) = best_fitted(&c, &rc, &cands.iter().map(|x| x.1).zip(fits).collect::<Vec<_>>(), fams, min_identity);
+                n_refit += n;
+                best
             } else if index.reads_crossed(&q) {
                 n_redo += 1;
                 let all = index.candidates(&q, 0, &mut sc);
@@ -723,22 +830,25 @@ fn assign_blocks(
                 let t2 = std::time::Instant::now();
                 let new = index.candidates(&q, nf0, &mut sc);
                 n_newfits += new.len();
-                let mut all: Vec<(Cand, Option<Fit>)> =
+                let mut all: Vec<(Cand, Option<Fitted>)> =
                     cands.into_iter().zip(fits).map(|(x, f)| (x, Some(f))).chain(new.into_iter().map(|x| (x, None))).collect();
                 all.sort_by(|a, b| cand_order(&a.0, &b.0));
                 all.truncate(MAX_CANDIDATES);
                 let mine = &ahead[bi];
-                let fits: Vec<Fit> = all
+                let fits: Vec<(usize, Fitted)> = all
                     .iter()
                     .map(|(x, f)| {
-                        f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1)).unwrap_or_else(|| {
+                        let f = f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| Fitted::Done(y.1))).unwrap_or_else(|| {
                             n_missed += 1;
-                            fit(&c, &rc, &fams[x.1], min_identity)
-                        })
+                            Fitted::Done(fit(&c, &rc, &fams[x.1], min_identity))
+                        });
+                        (x.1, f)
                     })
                     .collect();
+                let (best, n) = best_fitted(&c, &rc, &fits, fams, min_identity);
+                n_refit += n;
                 t_new += t2.elapsed();
-                best_fit(all.iter().map(|x| x.0.1).zip(fits))
+                best
             };
             match best {
                 Some((fi, _, strand, off)) => {
@@ -793,7 +903,10 @@ fn assign_blocks(
         }
     }
     if timing {
-        crate::timing::line(format_args!("families: candidates and fits on all threads {:.2}s; {n_merge} merged, {n_redo} redone", t_par.as_secs_f64()));
+        crate::timing::line(format_args!(
+            "families: candidates and fits on all threads {:.2}s; {n_merge} merged, {n_redo} redone, {n_refit} fits below a floor worked out",
+            t_par.as_secs_f64()
+        ));
         crate::timing::line(format_args!(
             "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits); {n_blocks} blocks",
             t_ser.as_secs_f64(),
@@ -1014,7 +1127,7 @@ mod tests {
         }
         // families already there: those of the first five units
         let mut pre: Vec<Array> = cons[..30].iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
-        let pre_fams = cluster(&mut pre, 0.7);
+        let pre_fams = cluster_ref(&mut pre, 0.7);
         let rest: Vec<usize> = (30..cons.len()).collect();
         let run = |block: Option<usize>, max_post: usize| {
             let mut arrays: Vec<Array> = cons.iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
@@ -1027,10 +1140,17 @@ mod tests {
         };
         let (mut merged, mut redone) = (0, 0);
         for max_post in [MAX_POST, 4, 1] {
-            let (want, want_fams, _) = run(Some(1), max_post);
+            // one at a time, with the original candidate search and every
+            // candidate fitted in full
+            let mut arrays: Vec<Array> = cons.iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
+            let mut want_fams = pre_fams.clone();
+            assign_ref(&mut arrays, &rest, &mut want_fams, 0.7, max_post);
+            let want: Vec<(usize, bool, Vec<u8>)> =
+                rest.iter().map(|&i| (arrays[i].family, arrays[i].strand, arrays[i].consensus_family.clone())).collect();
+            let want_fams: Vec<(Vec<u8>, Vec<usize>)> = want_fams.into_iter().map(|f| (f.consensus, f.members)).collect();
             assert!(want_fams.len() > pre_fams.len() + 20, "{} families", want_fams.len());
             // fixed sizes, and sized by the families founded
-            for block in [Some(2), Some(5), Some(16), Some(1000), None] {
+            for block in [Some(1), Some(2), Some(5), Some(16), Some(1000), None] {
                 let (got, got_fams, (m, d)) = run(block, max_post);
                 assert_eq!(got, want, "block {block:?}, max_post {max_post}");
                 assert_eq!(got_fams, want_fams, "block {block:?}, max_post {max_post}");
@@ -1040,6 +1160,114 @@ mod tests {
         }
         // both the merge and the redo paths ran
         assert!(merged > 0 && redone > 0, "merged {merged}, redone {redone}");
+    }
+
+    /// [`assign_blocks`] as first written, one array at a time (block size
+    /// 1): the original candidate search ([`candidates_ref`]) and every
+    /// candidate fitted in full.
+    fn assign_ref(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, min_identity: f64, max_post: usize) {
+        let mut order = idx.to_vec();
+        order.sort_by(|&a, &b| {
+            arrays[b]
+                .len()
+                .cmp(&arrays[a].len())
+                .then(arrays[a].seq.cmp(&arrays[b].seq))
+                .then(arrays[a].start.cmp(&arrays[b].start))
+        });
+        let mut flat = FlatIndex { p: Default::default(), max_post };
+        for (fi, f) in fams.iter().enumerate() {
+            flat.add(fi, &f.consensus);
+        }
+        for &ai in &order {
+            let c = arrays[ai].consensus.clone();
+            let rc = revcomp(&c);
+            let q = Query::new(&c, &rc);
+            let cands = candidates_ref(&flat, &q, fams, 0).0;
+            let best = best_fit(cands.iter().map(|&(_, fi, _)| (fi, fit(&c, &rc, &fams[fi], min_identity))));
+            match best {
+                Some((fi, _, strand, off)) => {
+                    let lb = fams[fi].consensus.len();
+                    let oriented = if strand { c } else { rc };
+                    let shift = ((lb - off % lb) % lb) as f64 * oriented.len() as f64 / lb as f64;
+                    let a = &mut arrays[ai];
+                    a.consensus_family = rotate(&oriented, shift.round() as usize);
+                    a.family = fi;
+                    a.strand = strand;
+                    fams[fi].members.push(ai);
+                }
+                None => {
+                    let (canon, strand) = canonical_rotation(&c);
+                    let a = &mut arrays[ai];
+                    a.consensus_family = canon.clone();
+                    a.family = fams.len();
+                    a.strand = strand;
+                    flat.add(fams.len(), &canon);
+                    fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
+                }
+            }
+        }
+    }
+
+    /// Fits against a floor ([`fits_floored`]), resolved by
+    /// [`best_fitted`], pick what fitting every candidate in full picks,
+    /// for every tail of the candidate list (the candidates that set the
+    /// floors dropped, as when families founded later in a block push them
+    /// out): queries of 10 bp to 1.5 kb against families 0-40% diverged
+    /// from them, at thresholds 0.7 and 0.9.
+    #[test]
+    fn floored_fits_match_full() {
+        let mut r = Rng(0xfa_0300);
+        let (mut n_below, mut n_refit, mut n_lists) = (0usize, 0usize, 0usize);
+        let mut bits = Vec::new();
+        for len in [10usize, 25, 40, 64, 100, 171, 300, 700, 1500] {
+            for _ in 0..6 {
+                let unit = r.seq(len);
+                let c = r.mutate(&unit, 3);
+                let rc = revcomp(&c);
+                let mut fams: Vec<Family> = (0..12)
+                    .map(|i| {
+                        let mut f = if i % 4 == 3 { r.seq(len) } else { r.mutate(&unit, [0, 5, 10, 20, 25, 30, 35, 40][(i + len) % 8]) };
+                        if f.is_empty() {
+                            f.push(0);
+                        }
+                        if r.next() % 2 == 1 {
+                            f = revcomp(&f);
+                        }
+                        let rot = (r.next() % f.len() as u64) as usize;
+                        f.rotate_left(rot);
+                        Family { consensus: f, members: Vec::new(), total_bp: 0, n_seqs: 0 }
+                    })
+                    .collect();
+                // candidate order: shuffled
+                for i in (1..fams.len()).rev() {
+                    fams.swap(i, (r.next() % (i as u64 + 1)) as usize);
+                }
+                let cands: Vec<Cand> = (0..fams.len()).map(|fi| (1, fi, true)).collect();
+                for min_identity in [0.7, 0.9] {
+                    let floored = fits_floored(&c, &rc, &cands, &fams, min_identity, &mut bits);
+                    let full: Vec<Fit> = cands.iter().map(|&(_, fi, _)| fit(&c, &rc, &fams[fi], min_identity)).collect();
+                    for (f, g) in floored.iter().zip(&full) {
+                        match f {
+                            Fitted::Done(f) => assert_eq!(f, g),
+                            Fitted::Below(b) => {
+                                assert!(g.is_none_or(|g| g.0 < *b));
+                                n_below += 1;
+                            }
+                        }
+                    }
+                    for from in 0..cands.len() {
+                        let tail: Vec<(usize, Fitted)> = cands[from..].iter().map(|x| x.1).zip(floored[from..].iter().copied()).collect();
+                        let (got, n) = best_fitted(&c, &rc, &tail, &fams, min_identity);
+                        let want = best_fit(cands[from..].iter().map(|x| x.1).zip(full[from..].iter().copied()));
+                        assert_eq!(got, want, "len {len}, from {from}");
+                        n_refit += n;
+                        n_lists += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("floored_fits_match_full: {n_lists} lists, {n_below} fits only bounded, {n_refit} fitted again");
+        assert!(n_below > 100 && n_refit > 20, "{n_below} {n_refit}");
     }
 
     /// The k-mer index as first written: whole posting lists of family
@@ -1312,11 +1540,12 @@ mod tests {
                 }
                 let ra = revcomp(&a);
                 let cost = circular(&a, &b).0.min(circular(&ra, &b).0);
-                let qg = QS.map(|q| [lin_qgrams(&a, q), lin_qgrams(&ra, q)]);
-                let fam = QS.map(|q| circ_kmers(&b, q));
+                let qg = QGrams::new(&a, &ra);
+                let mut bits = Vec::new();
                 let ks: Vec<u32> = if len > 100 { (0..=len as u32).step_by(7).chain([cost.saturating_sub(1), cost]).collect() } else { (0..=len as u32).collect() };
                 for k in ks {
-                    let out = qgrams_exclude(a.len(), b.len(), k, &qg, &fam);
+                    let out = qgrams_exclude(a.len(), k, &qg, &b, &mut bits);
+                    assert!(bits.iter().all(|&w| w == 0));
                     assert!(!out || cost > k, "len {len}, div {div}: cost {cost} ruled out at k {k}");
                     n_tests += 1;
                     n_excluded += out as usize;
@@ -1327,20 +1556,35 @@ mod tests {
                 }
             }
         }
-        // found_at_least against a plain count
-        for _ in 0..200 {
-            let a: Vec<u32> = {
-                let mut v: Vec<u32> = (0..r.next() % 40).map(|_| (r.next() % 30) as u32).collect();
-                v.sort_unstable();
-                v
+        // the bit-set count against a plain one: the q-grams at each
+        // position of the query (and of its reverse complement) found among
+        // all windows of the family consensus repeated, over short random
+        // sequences with Ns
+        let mut bits = Vec::new();
+        for _ in 0..3000 {
+            let rand_seq = |r: &mut Rng, n: usize| -> Vec<u8> { (0..n).map(|_| if r.next() % 15 == 0 { 4 } else { (r.next() % 4) as u8 }).collect() };
+            let la = 1 + (r.next() % 60) as usize;
+            let lb = 1 + (r.next() % 40) as usize;
+            let a = rand_seq(&mut r, la);
+            let ra = revcomp(&a);
+            // a family made of the query's bases now and then, so that
+            // q-grams are shared
+            let b = if r.next() % 2 == 0 { rand_seq(&mut r, lb) } else { a[..lb.min(la)].iter().rev().copied().chain(a.iter().copied()).take(lb).collect() };
+            let k = (r.next() % 8) as u32;
+            let qg = QGrams::new(&a, &ra);
+            let need = |q: usize| (la as i64 - q as i64 + 1) - q as i64 * k as i64;
+            let q = if need(8) >= la as i64 / 3 {
+                8
+            } else if need(6) >= 1 {
+                6
+            } else {
+                assert!(!qgrams_exclude(la, k, &qg, &b, &mut bits));
+                continue;
             };
-            let mut b: Vec<u32> = (0..r.next() % 40).map(|_| (r.next() % 30) as u32).collect();
-            b.sort_unstable();
-            b.dedup();
-            let n = a.iter().filter(|x| b.contains(x)).count();
-            for need in 1..=a.len() + 1 {
-                assert_eq!(found_at_least(&a, &b, need), n >= need);
-            }
+            let windows: Vec<Vec<u8>> = (0..b.len()).map(|i| (0..q).map(|t| b[(i + t) % b.len()]).collect()).collect();
+            let found = |s: &[u8]| s.len() >= q && s.windows(q).filter(|w| w.iter().all(|&x| x < 4) && windows.iter().any(|v| v == w)).count() as i64 >= need(q);
+            assert_eq!(qgrams_exclude(la, k, &qg, &b, &mut bits), !found(&a) && !found(&ra), "{a:?} {b:?} {k}");
+            assert!(bits.iter().all(|&w| w == 0));
         }
         eprintln!("qgram_test_is_exact: {n_tests} tests, {n_excluded} ruled out; unrelated at k <= 5%: {n_unrelated_out} of {n_unrelated}");
         assert!(
