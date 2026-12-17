@@ -187,7 +187,7 @@ const PROBES: usize = 2;
 fn best_family(c: &[u8], rc: &[u8], fams: &[Family], index: &KmerIndex, min_identity: f64, scratches: &Scratches, tally: &Tally) -> Option<Best> {
     let la = c.len() as f64;
     let cands = index.candidates(&Query::new(c, rc), 0, &mut scratches.get());
-    let probed: Vec<(usize, Fit)> = cands.iter().take(PROBES).map(|&(_, fi, fwd)| (fi, fit_from(c, rc, &fams[fi], min_identity, fwd))).collect();
+    let probed: Vec<(usize, Fit)> = cands.iter().take(PROBES).map(|&(_, fi, fwd)| (fi, fit_from(c, rc, &fams[fi].consensus, min_identity, fwd))).collect();
     let floor = probed.iter().filter_map(|p| p.1.map(|f| f.0)).max_by(f64::total_cmp);
     // the best identity so far (identities are at least 0, so their bits
     // order as they do); 0 stands for none
@@ -833,14 +833,15 @@ type Fit = Option<(f64, bool, usize)>;
 
 /// Aligns both strands of `c` to family `f`'s consensus.
 fn fit(c: &[u8], rc: &[u8], f: &Family, min_identity: f64) -> Fit {
-    fit_from(c, rc, f, min_identity, true)
+    fit_from(c, rc, &f.consensus, min_identity, true)
 }
 
-/// [`fit`], aligning the forward strand first or not ([`best_strand_from`]).
-fn fit_from(c: &[u8], rc: &[u8], f: &Family, min_identity: f64, fwd_first: bool) -> Fit {
-    let (la, lb) = (c.len() as f64, f.consensus.len() as f64);
-    let k = max_cost(c.len(), f.consensus.len(), min_identity)?;
-    let (cost, strand, off) = best_strand_from(c, rc, &f.consensus, k, fwd_first);
+/// [`fit`] on the family consensus `fc`, aligning the forward strand first
+/// or not ([`best_strand_from`]).
+fn fit_from(c: &[u8], rc: &[u8], fc: &[u8], min_identity: f64, fwd_first: bool) -> Fit {
+    let (la, lb) = (c.len() as f64, fc.len() as f64);
+    let k = max_cost(c.len(), fc.len(), min_identity)?;
+    let (cost, strand, off) = best_strand_from(c, rc, fc, k, fwd_first);
     let id = 1.0 - cost as f64 / la.max(lb);
     (id >= min_identity).then_some((id, strand, off))
 }
@@ -884,8 +885,8 @@ enum Fitted {
     Below(f64),
 }
 
-/// The fit of `c` (reverse complement `rc`, q-grams `qg`) on family `f`
-/// as [`fit`] gives it, except that with a `floor` (the identity of a fit
+/// The fit of `c` (reverse complement `rc`, q-grams `qg`) on the family
+/// consensus `fc` as [`fit`] gives it, except that with a `floor` (the identity of a fit
 /// of the same array on another family) it is aligned only up to the cost
 /// that reaches the floor (exact when within it), or ruled out by the
 /// q-gram test ([`qgrams_exclude`]), and is otherwise recorded as below
@@ -893,25 +894,25 @@ enum Fitted {
 /// `bits` is scratch for the q-gram test; `tally` counts fits in full (0),
 /// up to a floor (1) and ruled out (2).
 #[allow(clippy::too_many_arguments)]
-fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>, min_identity: f64, fwd_first: bool, bits: &mut Vec<u64>, tally: &Tally) -> Fitted {
+fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, fc: &[u8], floor: Option<f64>, min_identity: f64, fwd_first: bool, bits: &mut Vec<u64>, tally: &Tally) -> Fitted {
     let Some(b) = floor else {
         tally.add(0);
-        return Fitted::Done(fit_from(c, rc, f, min_identity, fwd_first));
+        return Fitted::Done(fit_from(c, rc, fc, min_identity, fwd_first));
     };
-    let Some(k) = max_cost(c.len(), f.consensus.len(), b) else {
+    let Some(k) = max_cost(c.len(), fc.len(), b) else {
         tally.add(2);
         return Fitted::Below(b);
     };
-    if qgrams_exclude(c.len(), k, qg, &f.consensus, bits) {
+    if qgrams_exclude(c.len(), k, qg, fc, bits) {
         tally.add(2);
         return Fitted::Below(b);
     }
     tally.add(1);
-    let (cost, strand, off) = best_strand_from(c, rc, &f.consensus, k, fwd_first);
+    let (cost, strand, off) = best_strand_from(c, rc, fc, k, fwd_first);
     if cost > k {
         return Fitted::Below(b);
     }
-    let id = 1.0 - cost as f64 / (c.len() as f64).max(f.consensus.len() as f64);
+    let id = 1.0 - cost as f64 / (c.len() as f64).max(fc.len() as f64);
     Fitted::Done(Some((id, strand, off)))
 }
 
@@ -926,7 +927,7 @@ fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identi
     cands
         .iter()
         .map(|&(_, fi, fwd)| {
-            let r = fit_floored(c, rc, &qg, &fams[fi], floor, min_identity, fwd, bits, tally);
+            let r = fit_floored(c, rc, &qg, &fams[fi].consensus, floor, min_identity, fwd, bits, tally);
             if let Fitted::Done(Some((id, _, _))) = r {
                 floor = Some(floor.map_or(id, |b| b.max(id)));
             }
@@ -937,6 +938,47 @@ fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identi
 
 /// An array's reverse complement, query, candidates and their fits.
 type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fitted>);
+
+/// An array that may found a family: the family's consensus, the later
+/// arrays of its block sharing enough of its k-mers (index, k-mers shared
+/// by the forward and reverse strands) and how many it has to share in
+/// each table ([`sharing`]).
+type Founder = (Vec<u8>, Vec<(usize, u32, u32)>, [usize; 3]);
+
+/// The arrays among `later` (index, query) that share enough k-mers with a
+/// family consensus `fc` on either strand to have it among their candidates
+/// were it added to `index` now or later ([`KmerIndex::newest_cands`]'s
+/// test with its k-mers whose lists are not yet at the longest followed:
+/// lists only grow, so those it finds are among these), each with the
+/// k-mers its forward and reverse strands share; and how many k-mers of
+/// `fc` there are to share in each table (k = 6, 8, 10; 0 for one no array
+/// within the length ratio uses).
+fn sharing<'a>(fc: &[u8], index: &KmerIndex, later: impl Iterator<Item = (usize, &'a Query)>) -> (Vec<(usize, u32, u32)>, [usize; 3]) {
+    let lb = fc.len();
+    let mut kmers: [Option<Vec<u32>>; 3] = Default::default();
+    let mut out = Vec::new();
+    for (j, q) in later {
+        let la = q.len;
+        if !within_ratio(la, lb) {
+            continue;
+        }
+        let k = index_k(la);
+        let mine = kmers[(k - 6) / 2].get_or_insert_with(|| {
+            let mut v = circ_kmers(fc, k);
+            v.retain(|&x| index.list(k, x).is_none_or(|l| (l.total as usize) < index.max_post));
+            v
+        });
+        if mine.is_empty() {
+            continue;
+        }
+        let thr = floor_shared(0.7f64.powi(k as i32), 4f64.powi(k as i32), la, lb);
+        let (nf, nr) = (n_shared(&q.fwd, mine), n_shared(&q.rev, mine));
+        if nf as f64 >= thr || nr as f64 >= thr {
+            out.push((j, nf as u32, nr as u32));
+        }
+    }
+    (out, kmers.map(|v| v.map_or(0, |v| v.len())))
+}
 
 /// The best fit among the first [`MAX_CANDIDATES`] candidates: highest
 /// identity, ties to the older family.
@@ -982,12 +1024,15 @@ fn best_fitted(c: &[u8], rc: &[u8], fits: &[(usize, Fitted)], fams: &[Family], m
 /// list that grew past [`MAX_POST`] within its block (it would have been
 /// skipped) is redone from scratch.
 fn assign_indexed(arrays: &mut [Array], idx: &[usize], fams: &mut Vec<Family>, min_identity: f64) {
-    assign_blocks(arrays, idx, fams, min_identity, None, MAX_POST);
+    assign_blocks(arrays, idx, fams, min_identity, None, MAX_POST, true);
 }
 
 /// [`assign_indexed`] with its block size (None: sized by [`BLOCK_NEW`])
-/// and posting-list limit; returns how many arrays merged in families
-/// founded in their block, and how many were redone.
+/// and posting-list limit, and whether later arrays are fitted to the
+/// families arrays may found ahead of founding (`fit_ahead`; otherwise when
+/// they are founded); returns how many arrays merged in families founded
+/// in their block, how many were redone, and how many founded a family
+/// with its later arrays fitted ahead of founding, and otherwise.
 fn assign_blocks(
     arrays: &mut [Array],
     idx: &[usize],
@@ -995,7 +1040,8 @@ fn assign_blocks(
     min_identity: f64,
     block: Option<usize>,
     max_post: usize,
-) -> (usize, usize) {
+    fit_ahead: bool,
+) -> (usize, usize, usize, usize) {
     let mut order = idx.to_vec();
     order.sort_by(|&a, &b| {
         arrays[b]
@@ -1010,7 +1056,8 @@ fn assign_blocks(
     }
     index.crossed.clear();
     let scratches = Scratches::new();
-    let (tally, tally_ahead) = (Tally::new(), Tally::new());
+    let (tally, tally_ahead, tally_spec) = (Tally::new(), Tally::new(), Tally::new());
+    let (mut t_spec, mut n_spec, mut n_spec_fits, mut n_founded_spec, mut n_founded_other) = (std::time::Duration::ZERO, 0usize, 0usize, 0usize, 0usize);
     let timing = crate::timing::on();
     let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
     let (mut t_ser, mut t_new, mut t_found, mut n_newfits) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
@@ -1037,9 +1084,55 @@ fn assign_blocks(
             })
             .collect();
         t_par += t0.elapsed();
-        // fits of the later arrays of the block on the families founded
-        // in it, worked out when each is founded (a fit depends only on the
-        // two consensuses)
+        // fits of the later arrays of the block on the families founded in
+        // it (a fit depends only on the two consensuses), worked out on all
+        // threads before the block is taken in order: an array that fits no
+        // family before the block founds one, unless a family founded
+        // earlier in the block takes it, and the new family's consensus is
+        // its canonical rotation, so the later arrays that may have it among
+        // their candidates are fitted to it now, floored by the best each
+        // has on the families before the block
+        let t4 = std::time::Instant::now();
+        let spec: Vec<Option<Founder>> = (0..blk.len())
+            .into_par_iter()
+            .map(|i| {
+                let (_, _, _, fits) = pre[i].as_ref().expect("all arrays");
+                if !fit_ahead || fits.iter().any(|f| matches!(f, Fitted::Done(Some(_)))) {
+                    return None;
+                }
+                let (canon, _) = canonical_rotation(&arrays[blk[i]].consensus);
+                let (pairs, lens) = sharing(&canon, &index, (i + 1..blk.len()).map(|j| (j, &pre[j].as_ref().expect("all arrays").1)));
+                Some((canon, pairs, lens))
+            })
+            .collect();
+        let jobs: Vec<(usize, usize, bool)> =
+            spec.iter().enumerate().flat_map(|(i, x)| x.iter().flat_map(move |(_, p, _)| p.iter().map(move |&(j, nf, nr)| (i, j, nf >= nr)))).collect();
+        let fitted: Vec<Fitted> = jobs
+            .par_iter()
+            .map(|&(i, j, fwd)| {
+                // the strand sharing more first
+                let (rc, _, _, fits) = pre[j].as_ref().expect("all arrays");
+                let c = &arrays[blk[j]].consensus;
+                let floor = fits
+                    .iter()
+                    .filter_map(|f| match f {
+                        Fitted::Done(Some((id, _, _))) => Some(*id),
+                        _ => None,
+                    })
+                    .max_by(f64::total_cmp);
+                let fc = &spec[i].as_ref().expect("a founder's").0;
+                fit_floored(c, rc, &QGrams::new(c, rc), fc, floor, min_identity, fwd, &mut scratches.get().bits, &tally_spec)
+            })
+            .collect();
+        // by founder: its later arrays' fits (in the order found)
+        let mut spec_fits: Vec<Vec<Fitted>> = vec![Vec::new(); blk.len()];
+        for (&(i, _, _), f) in jobs.iter().zip(fitted) {
+            spec_fits[i].push(f);
+        }
+        n_spec += spec.iter().filter(|x| x.is_some()).count();
+        n_spec_fits += jobs.len();
+        t_spec += t4.elapsed();
+        // fits of the later arrays on the families founded in the block
         let mut ahead: Vec<Vec<(usize, Fitted)>> = vec![Vec::new(); blk.len()];
         // and their entries as candidates of those families
         let mut newc: Vec<Vec<Cand>> = vec![Vec::new(); blk.len()];
@@ -1054,7 +1147,7 @@ fn assign_blocks(
             } else if index.reads_crossed(&q) {
                 n_redo += 1;
                 let all = index.candidates(&q, 0, &mut sc);
-                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, fwd)| fit_from(&c, &rc, &fams[fi], min_identity, fwd)).collect();
+                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, fwd)| fit_from(&c, &rc, &fams[fi].consensus, min_identity, fwd)).collect();
                 best_fit(all.iter().map(|x| x.1).zip(fits))
             } else {
                 // old candidates with their fits, and the families founded
@@ -1076,7 +1169,7 @@ fn assign_blocks(
                     .map(|(x, f)| {
                         let f = f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1)).unwrap_or_else(|| {
                             n_missed += 1;
-                            Fitted::Done(fit_from(&c, &rc, &fams[x.1], min_identity, x.2))
+                            Fitted::Done(fit_from(&c, &rc, &fams[x.1].consensus, min_identity, x.2))
                         });
                         (x.1, f)
                     })
@@ -1115,6 +1208,38 @@ fn assign_blocks(
                     // candidates, the fit is worked out again)
                     let t3 = std::time::Instant::now();
                     let fnew = fams.len() - 1;
+                    if let Some((fc, pairs, lens)) = &spec[bi] {
+                        // fitted ahead: only the arrays found sharing its
+                        // k-mers can have entries
+                        n_founded_spec += 1;
+                        debug_assert!(
+                            (bi + 1..blk.len()).all(|j| pairs.iter().any(|x| x.0 == j) || index.newest_cands(&pre[j].as_ref().expect("later").1, &newest).is_empty()),
+                            "an array with entries not fitted ahead"
+                        );
+                        for (&(j, nf, nr), &f) in pairs.iter().zip(&spec_fits[bi]) {
+                            let (_, q, _, _) = pre[j].as_ref().expect("later arrays not taken yet");
+                            let k = index_k(q.len);
+                            // its entries: from the k-mers counted ahead when
+                            // no list of the family's grew past the longest
+                            // followed since (the same k-mers)
+                            let entries = if newest.kmers[(k - 6) / 2].len() == lens[(k - 6) / 2] {
+                                let thr = floor_shared(0.7f64.powi(k as i32), 4f64.powi(k as i32), q.len, fc.len());
+                                [(nf, true), (nr, false)].into_iter().filter(|&(n, _)| n as f64 >= thr).map(|(n, fwd)| (n, fnew, fwd)).collect()
+                            } else {
+                                index.newest_cands(q, &newest)
+                            };
+                            debug_assert_eq!(entries, index.newest_cands(q, &newest));
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            n_ahead += 1;
+                            newc[j].extend(entries);
+                            ahead[j].push((fnew, f));
+                        }
+                        t_ahead += t3.elapsed();
+                        continue;
+                    }
+                    n_founded_other += 1;
                     let (arr, fams_r, pre_r, ahead_r, index_r) = (&*arrays, &*fams, &pre, &ahead, &index);
                     let fit_j = |j: usize| {
                         let (rc, q, _, fits) = pre_r[j].as_ref().expect("later arrays not taken yet");
@@ -1133,7 +1258,7 @@ fn assign_blocks(
                         let c = &arr[blk[j]].consensus;
                         // the strand its candidate entry is on
                         let fwd = entries.iter().min_by(|a, b| cand_order(a, b)).is_some_and(|x| x.2);
-                        let f = fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, fwd, &mut scratches.get().bits, &tally_ahead);
+                        let f = fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew].consensus, floor, min_identity, fwd, &mut scratches.get().bits, &tally_ahead);
                         Some((j, entries, f))
                     };
                     let later = bi + 1..blk.len();
@@ -1165,7 +1290,14 @@ fn assign_blocks(
             tally.sum(2)
         ));
         crate::timing::line(format_args!(
-            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits: {} in full, {} up to a floor, {} ruled out); {n_blocks} blocks",
+            "families: fits ahead of founding on all threads {:.2}s ({n_spec} arrays fitting no family before their block, {n_founded_spec} of them founding one; {n_spec_fits} fits: {} in full, {} up to a floor, {} ruled out)",
+            t_spec.as_secs_f64(),
+            tally_spec.sum(0),
+            tally_spec.sum(1),
+            tally_spec.sum(2)
+        ));
+        crate::timing::line(format_args!(
+            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits; at founding: {} in full, {} up to a floor, {} ruled out); {n_blocks} blocks",
             t_ser.as_secs_f64(),
             t_new.as_secs_f64(),
             t_found.as_secs_f64(),
@@ -1175,7 +1307,7 @@ fn assign_blocks(
             tally_ahead.sum(2)
         ));
     }
-    (n_merge, n_redo)
+    (n_merge, n_redo, n_founded_spec, n_founded_other)
 }
 
 /// Families of all arrays: satellite arrays by [`cluster`]; diverged
@@ -1389,16 +1521,16 @@ mod tests {
         let mut pre: Vec<Array> = cons[..30].iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
         let pre_fams = cluster_ref(&mut pre, 0.7);
         let rest: Vec<usize> = (30..cons.len()).collect();
-        let run = |block: Option<usize>, max_post: usize| {
+        let run = |block: Option<usize>, max_post: usize, ahead: bool| {
             let mut arrays: Vec<Array> = cons.iter().enumerate().map(|(i, c)| array(i, c.clone())).collect();
             let mut fams = pre_fams.clone();
-            let stats = assign_blocks(&mut arrays, &rest, &mut fams, 0.7, block, max_post);
+            let stats = assign_blocks(&mut arrays, &rest, &mut fams, 0.7, block, max_post, ahead);
             let got: Vec<(usize, bool, Vec<u8>)> =
                 rest.iter().map(|&i| (arrays[i].family, arrays[i].strand, arrays[i].consensus_family.clone())).collect();
             let fams: Vec<(Vec<u8>, Vec<usize>)> = fams.into_iter().map(|f| (f.consensus, f.members)).collect();
             (got, fams, stats)
         };
-        let (mut merged, mut redone) = (0, 0);
+        let (mut merged, mut redone, mut spec, mut other) = (0, 0, 0, 0);
         for max_post in [MAX_POST, 4, 1] {
             // one at a time, with the original candidate search and every
             // candidate fitted in full
@@ -1410,16 +1542,20 @@ mod tests {
             let want_fams: Vec<(Vec<u8>, Vec<usize>)> = want_fams.into_iter().map(|f| (f.consensus, f.members)).collect();
             assert!(want_fams.len() > pre_fams.len() + 20, "{} families", want_fams.len());
             // fixed sizes, and sized by the families founded
-            for block in [Some(1), Some(2), Some(5), Some(16), Some(1000), None] {
-                let (got, got_fams, (m, d)) = run(block, max_post);
-                assert_eq!(got, want, "block {block:?}, max_post {max_post}");
-                assert_eq!(got_fams, want_fams, "block {block:?}, max_post {max_post}");
+            for (block, ahead) in [Some(1), Some(2), Some(5), Some(16), Some(1000), None].into_iter().flat_map(|b| [(b, true), (b, false)]) {
+                let (got, got_fams, (m, d, sp, ot)) = run(block, max_post, ahead);
+                assert_eq!(got, want, "block {block:?}, max_post {max_post}, ahead {ahead}");
+                assert_eq!(got_fams, want_fams, "block {block:?}, max_post {max_post}, ahead {ahead}");
                 merged += m;
                 redone += d;
+                spec += sp;
+                other += ot;
             }
         }
-        // both the merge and the redo paths ran
-        assert!(merged > 0 && redone > 0, "merged {merged}, redone {redone}");
+        // both the merge and the redo paths ran, and families were founded
+        // with their later arrays fitted ahead of founding and otherwise
+        eprintln!("blocks_match_one_at_a_time: merged {merged}, redone {redone}, founded {spec} fitted ahead, {other} not");
+        assert!(merged > 0 && redone > 0 && spec > 0 && other > 0, "merged {merged}, redone {redone}, founded {spec} fitted ahead, {other} not");
     }
 
     /// [`assign_blocks`] as first written, one array at a time (block size
