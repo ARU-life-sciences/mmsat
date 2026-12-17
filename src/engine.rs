@@ -530,6 +530,9 @@ pub struct Engine {
     done_tx: std::sync::mpsc::Sender<Done>,
     done_rx: std::sync::mpsc::Receiver<Done>,
     in_flight: usize,
+    /// for [`crate::compare`]: keep the bases and copies of arrays whose
+    /// consensus length is in this range ([`Engine::keep_bases`])
+    keep: Option<(usize, usize)>,
 }
 
 /// A batch's results: its arrays, timings, sequence count and length, and
@@ -537,15 +540,30 @@ pub struct Engine {
 type Done = (Vec<Array>, Timings, usize, usize, (Vec<Packed>, Vec<TandemStats>));
 
 /// The bases of every array (sequence indices offset by `offset`), packed,
-/// when `p`'s analyses or TRF's statistics need them, and the statistics
-/// when asked for; else nothing.
-fn pack_bases(arrays: &[Array], seqs: &[Sequence], offset: usize, p: &Params) -> (Vec<Packed>, Vec<TandemStats>) {
+/// when `p`'s analyses or TRF's statistics need them; else, with `keep` (a
+/// range of consensus lengths, for [`crate::compare`]), those of the arrays
+/// whose consensus length is in it (others empty); else nothing. And the
+/// statistics, when asked for.
+fn pack_bases(
+    arrays: &[Array],
+    seqs: &[Sequence],
+    offset: usize,
+    p: &Params,
+    keep: Option<(usize, usize)>,
+) -> (Vec<Packed>, Vec<TandemStats>) {
     let codes = |a: &Array| &seqs[a.seq - offset].codes[a.start..a.end];
+    let pack = |a: &Array| Packed::new(codes(a));
     let stats = if p.tandem_stats { arrays.par_iter().map(|a| trf::tandem_stats(a, codes(a))).collect() } else { Vec::new() };
-    if !p.analyses.needs_bases() && !p.tandem_stats {
-        return (Vec::new(), stats);
+    if p.analyses.needs_bases() || p.tandem_stats {
+        return (arrays.par_iter().map(pack).collect(), stats);
     }
-    (arrays.par_iter().map(|a| Packed::new(codes(a))).collect(), stats)
+    let bases = match keep {
+        Some((lo, hi)) => {
+            arrays.par_iter().map(|a| if (lo..=hi).contains(&a.consensus.len()) { pack(a) } else { Packed::default() }).collect()
+        }
+        None => Vec::new(),
+    };
+    (bases, stats)
 }
 
 impl Engine {
@@ -563,7 +581,14 @@ impl Engine {
             done_tx,
             done_rx,
             in_flight: 0,
+            keep: None,
         }
+    }
+
+    /// Keeps the bases and copies of every array whose consensus length is
+    /// in `lo..=hi`, for [`Engine::finish_with_bases`] ([`crate::compare`]).
+    pub(crate) fn keep_bases(&mut self, lo: usize, hi: usize) {
+        self.keep = Some((lo, hi));
     }
 
     /// Records a batch's sequences; returns the index of its first one.
@@ -587,7 +612,7 @@ impl Engine {
         let offset = self.register(batch_seqs);
         let (arrays, t) = batch(batch_seqs, offset, &self.p);
         let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
-        let bases = pack_bases(&arrays, batch_seqs, offset, &self.p);
+        let bases = pack_bases(&arrays, batch_seqs, offset, &self.p, self.keep);
         self.take_in((arrays, t, batch_seqs.len(), bp, bases));
     }
 
@@ -604,7 +629,7 @@ impl Engine {
         while self.in_flight >= self.p.batches_in_flight.max(1) {
             self.wait_one();
         }
-        let (p, tx) = (self.p.clone(), self.done_tx.clone());
+        let (p, tx, keep) = (self.p.clone(), self.done_tx.clone(), self.keep);
         self.in_flight += 1;
         rayon::spawn(move || {
             let t0 = since_start();
@@ -613,7 +638,7 @@ impl Engine {
             arrays.shrink_to_fit();
             let bp: usize = batch_seqs.iter().map(|s| s.len()).sum();
             let n = batch_seqs.len();
-            let bases = pack_bases(&arrays, &batch_seqs, offset, &p);
+            let bases = pack_bases(&arrays, &batch_seqs, offset, &p, keep);
             drop(batch_seqs);
             // the receiver lives as long as the engine, which waits for
             // every batch in flight
@@ -637,10 +662,12 @@ impl Engine {
             t.diverged_s,
             t.short_s
         );
-        // the analyses need the copies until finish
+        // the analyses need the copies until finish, as compare does those
+        // of the arrays whose bases it keeps
         let keep = self.p.keep_copies || self.p.analyses.needs_bases();
+        let kept = |a: &Array| self.keep.is_some_and(|(lo, hi)| (lo..=hi).contains(&a.consensus.len()));
         for a in arrays.iter_mut() {
-            if keep {
+            if keep || kept(a) {
                 a.copies.shrink_to_fit();
             } else {
                 a.drop_copies();
@@ -653,7 +680,15 @@ impl Engine {
     }
 
     /// Groups all arrays into families (once every batch is in).
-    pub fn finish(mut self) -> Report {
+    pub fn finish(self) -> Report {
+        self.finish_with_bases().0
+    }
+
+    /// [`Engine::finish`], with the bases [`Engine::keep_bases`] kept,
+    /// parallel to the report's arrays (empty for the others; all gone when
+    /// the analyses took them, and in [`Report::bases`] instead with
+    /// [`Params::tandem_stats`]).
+    pub(crate) fn finish_with_bases(mut self) -> (Report, Vec<Packed>) {
         while self.in_flight > 0 {
             self.wait_one();
         }
@@ -693,6 +728,9 @@ impl Engine {
         if self.p.analyses.any() {
             crate::timing::timing!("analyses_start\t{:.1}s", since_start());
             let x = analyses::run(&r.arrays, &r.families, &bases, &self.p.analyses, self.p.keep_copies);
+            if !self.p.tandem_stats {
+                bases = Vec::new();
+            }
             (r.divergence, r.templates, r.hor_pairs) = (x.divergence, x.templates, x.hor_pairs);
             (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s) = (x.divergence_s, x.templates_s, x.hor_pairs_s);
             if !self.p.keep_copies {
@@ -701,9 +739,9 @@ impl Engine {
         }
         if self.p.tandem_stats {
             crate::timing::timing!("{}", trf::timing_summary());
-            (r.tandem_stats, r.bases) = (Some(stats), Some(bases));
+            (r.tandem_stats, r.bases) = (Some(stats), Some(std::mem::take(&mut bases)));
         }
-        r
+        (r, bases)
     }
 }
 

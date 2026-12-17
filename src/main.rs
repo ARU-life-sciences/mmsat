@@ -9,6 +9,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod compare_cmd;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -30,6 +32,10 @@ enum Cmd {
     /// Find tandem arrays: writes PREFIX.tandem.bed, PREFIX.arrays.tsv and PREFIX.families.tsv
     #[command(long_about = FIND_LONG, after_long_help = FIND_AFTER)]
     Find(FindArgs),
+    /// Compare tandem repeats across genomes, haplotypes or subgenomes: shared and missing
+    /// families, divergence within and between groups, and recent exchange
+    #[command(long_about = compare_cmd::COMPARE_LONG, after_long_help = compare_cmd::COMPARE_AFTER)]
+    Compare(compare_cmd::CompareArgs),
 }
 
 const FIND_LONG: &str = "Find tandem arrays of every period (1 bp to 10 kb) and group them into families.\n\n\
@@ -426,29 +432,40 @@ fn json_str(s: &str) -> String {
 fn main() {
     let cli = Cli::parse();
     match &cli.cmd {
-        Cmd::Find(a) => run_find(&cli.log, a),
+        Cmd::Find(a) => {
+            let mut inputs = vec![a.fasta.clone()];
+            inputs.extend(a.templates.clone());
+            let nt = threads(a.threads);
+            run_logged(&cli.log, "find", nt, &inputs, (a.no_provenance, a.provenance_full), |prov| find(a, nt, prov));
+        }
+        Cmd::Compare(a) => compare_cmd::run(&cli.log, a),
     }
 }
 
-/// `mmsat find` under mm-io's run log: the start line now, the summary at the end (or the
-/// error, and exit status 1).
-fn run_find(la: &LogArgs, a: &FindArgs) {
-    let nt = threads(a.threads);
+/// A command under mm-io's run log: the start line now, the summary at the end (or the error,
+/// and exit status 1). `inputs` are fingerprinted for the provenance line (`prov`: whether it
+/// is off, and whether whole files are fingerprinted), which `body` writes atop its tables.
+fn run_logged(
+    la: &LogArgs,
+    command: &str,
+    nt: usize,
+    inputs: &[PathBuf],
+    (off, full): (bool, bool),
+    body: impl FnOnce(&mmio::Provenance) -> Result<()>,
+) {
     // MMSAT_TIMING, which printed timing lines before the run log, still does: as -vv
     let mut level = la.level();
     if std::env::var_os("MMSAT_TIMING").is_some() && level != Level::Quiet {
         level = Level::Debug;
     }
-    let mut inputs = vec![a.fasta.clone()];
-    inputs.extend(a.templates.clone());
     // the inputs are fingerprinted now, before anything is written
-    let prov = mmio::provenance!().args(std::env::args_os().skip(1)).off(a.no_provenance).full(a.provenance_full).inputs(&inputs);
-    let run = log::init(log::config!().command("find").level(level).log_file(la.file()).threads(nt).provenance(&prov).inputs(&inputs))
+    let prov = mmio::provenance!().args(std::env::args_os().skip(1)).off(off).full(full).inputs(inputs);
+    let run = log::init(log::config!().command(command).level(level).log_file(la.file()).threads(nt).provenance(&prov).inputs(inputs))
         .unwrap_or_else(|e| {
             eprintln!("mmsat: error: --log: {e}");
             std::process::exit(1)
         });
-    match find(a, nt, &prov) {
+    match body(&prov) {
         Ok(()) => drop(run),
         // the reader of the --json line went away (`| head`): status 0, as every mm* tool
         Err(e) if is_broken_pipe(&e) => run.exit(0),

@@ -576,3 +576,102 @@ fn rm_out_writes_repeatmasker_lines_one_per_array() {
     }
     assert!(named > 0, "{text}");
 }
+
+/// Two genomes of three chromosomes, each with an array of a 171 bp
+/// satellite: A's of one variant, B's of another 15% apart.
+fn compare_genomes(d: &Path) -> (PathBuf, PathBuf) {
+    let mut r = Rng(0xc0_3ba7e);
+    let a = r.seq(171);
+    let b = r.array(&a, 1, 200);
+    let genome = |r: &mut Rng, name: &str, v: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in 1..=3 {
+            let founder = r.array(v, 1, 20);
+            let mut s = r.seq(3000);
+            s.extend(r.array(&founder, 40, 10));
+            s.extend(r.seq(3000));
+            out.extend(format!(">{name}{c}\n").bytes());
+            out.extend(s);
+            out.push(b'\n');
+        }
+        out
+    };
+    let (pa, pb) = (d.join("cmpA.fa"), d.join("cmpB.fasta"));
+    std::fs::write(&pa, genome(&mut r, "a", &a)).unwrap();
+    std::fs::write(&pb, genome(&mut r, "b", &b)).unwrap();
+    (pa, pb)
+}
+
+fn compare_run(args: &[&str]) -> (Option<i32>, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_mmsat")).arg("compare").args(args).args(["-j", "2"]).stdin(Stdio::null()).output().unwrap();
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[test]
+fn compare_writes_its_tables_and_calls_two_variants_separate() {
+    let d = dir();
+    let (pa, pb) = compare_genomes(&d);
+    let out = d.join("cmp");
+    let (code, json, err) = compare_run(&[pa.to_str().unwrap(), pb.to_str().unwrap(), "-o", out.to_str().unwrap(), "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    // every table starts with the provenance line, then its header
+    let read = |suf: &str| {
+        let mut p = out.as_os_str().to_owned();
+        p.push(suf);
+        let t = std::fs::read_to_string(p).unwrap();
+        assert!(t.starts_with("#mm {\"tool\":\"mmsat\"") && t.contains("\"cmd\":[\"compare\","), "{suf}: {t}");
+        body(t)
+    };
+    let fams = read(".compare_families.tsv");
+    assert!(fams.starts_with("#family\tcons_len\tgroups\t") && fams.lines().next().unwrap().ends_with("\tcmpA.bp\tcmpB.arrays\tcmpB.copies\tcmpB.bp"), "{fams}");
+    let pairs = read(".compare_pairs.tsv");
+    let rows: Vec<Vec<&str>> = pairs.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    let head: Vec<&str> = pairs.lines().next().unwrap().split('\t').collect();
+    let col = |name: &str| head.iter().position(|h| *h == name).unwrap();
+    assert_eq!(rows.len(), 1, "{pairs}");
+    assert_eq!((rows[0][col("group1")], rows[0][col("group2")], rows[0][col("call")]), ("cmpA", "cmpB", "separate"), "{pairs}");
+    for suf in [".compare_members.tsv", ".compare_groups.tsv", ".compare_arrays.tsv", ".compare_exchange.tsv"] {
+        assert!(read(suf).starts_with('#'), "{suf}");
+    }
+    assert_eq!(read(".compare_arrays.tsv").lines().count(), 7);
+    assert!(json.contains("\"command\":\"compare\"") && json.contains("\"separate\":1"), "{json}");
+    assert_eq!(json_num(&json, "analysed"), 1);
+    assert!(err.contains(" compare · started ") && err.contains(" analysed; ") && err.contains("\nmmsat done in "), "{err}");
+
+    // the same genomes as one input split by --groups: the same pair
+    let both = d.join("cmpAB.fa");
+    let mut all = std::fs::read(&pa).unwrap();
+    all.extend(std::fs::read(&pb).unwrap());
+    std::fs::write(&both, all).unwrap();
+    let groups = d.join("cmp_groups.tsv");
+    std::fs::write(&groups, "# sequence\tgroup\na1\tcmpA\na2\tcmpA\na3\tcmpA\ncmpAB\tb1\tcmpB\nb2\tcmpB\nb3\tcmpB\n").unwrap();
+    let out2 = d.join("cmp2");
+    let (code, _, err) = compare_run(&[both.to_str().unwrap(), "--groups", groups.to_str().unwrap(), "-o", out2.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{err}");
+    let mut p = out2.as_os_str().to_owned();
+    p.push(".compare_pairs.tsv");
+    let pairs2 = body(std::fs::read_to_string(p).unwrap());
+    let cut = |s: &str| s.lines().map(|l| l.split('\t').take(13).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>();
+    assert_eq!(cut(&pairs2), cut(&pairs));
+}
+
+#[test]
+fn compare_rejects_bad_arguments() {
+    let d = dir();
+    let (pa, pb) = compare_genomes(&d);
+    let (a, b, o) = (pa.to_str().unwrap(), pb.to_str().unwrap(), d.join("cmpbad"));
+    let o = o.to_str().unwrap();
+    // one input and no groups; names that do not fit; the same name twice
+    for (args, msg) in [
+        (vec![a, "-o", o], "one input"),
+        (vec![a, b, "-o", o, "--names", "x"], "1 names for 2 inputs"),
+        (vec![a, a, "-o", o], "two inputs are named cmpA"),
+        (vec![a, b, "-o", o, "--groups", "/nonexistent/g.tsv"], "/nonexistent/g.tsv"),
+    ] {
+        let (code, out, err) = compare_run(&args);
+        assert_eq!(code, Some(1), "{args:?}");
+        assert!(out.is_empty() && err.contains(msg), "{args:?}: {err}");
+    }
+    let (code, _, _) = compare_run(&[a, b, "-o", o, "--match-identity", "0"]);
+    assert_eq!(code, Some(2));
+}

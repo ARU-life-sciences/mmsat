@@ -353,13 +353,28 @@ pub(crate) struct Results {
 
 /// An array's monomers for HOR pairs: their symbols ([`MonomerSet`]) and
 /// spans in the sequence.
-type Projected = (MonomerSet, Vec<(usize, usize)>);
+pub(crate) type Projected = (MonomerSet, Vec<(usize, usize)>);
 
 /// An array's copies against its family's consensus, and their projection
 /// when `hor` (the family's length is within its range).
 fn one_array(a: &Array, f: &Family, bases: &Packed, keep_costs: bool, hor: bool, track: u32) -> (ArrayDivergence, Option<Projected>) {
-    let l = f.consensus.len();
-    let fo = if a.strand { f.consensus.clone() } else { revcomp(&f.consensus) };
+    project(a, a.strand, &f.consensus, bases, keep_costs, hor, track)
+}
+
+/// [`one_array`] against any consensus `cons`, the array lying on `strand`
+/// relative to it (as [`Array::strand`] to its family's); compare uses it
+/// with a family consensus shared across inputs.
+pub(crate) fn project(
+    a: &Array,
+    strand: bool,
+    cons: &[u8],
+    bases: &Packed,
+    keep_costs: bool,
+    hor: bool,
+    track: u32,
+) -> (ArrayDivergence, Option<Projected>) {
+    let l = cons.len();
+    let fo = if strand { cons.to_vec() } else { revcomp(cons) };
     let (ccost, off) = circular_start(&a.consensus, &fo);
     let prof = Profile::new(&rotate(&fo, off));
     let mut codes = Vec::new();
@@ -396,11 +411,11 @@ fn one_array(a: &Array, f: &Family, bases: &Packed, keep_costs: bool, hor: bool,
                         }
                         None => DELETED,
                     };
-                    let (p, sym) = if a.strand { (x, sym) } else { (l - 1 - x, if sym < 4 { 3 - sym } else { sym }) };
+                    let (p, sym) = if strand { (x, sym) } else { (l - 1 - x, if sym < 4 { 3 - sym } else { sym }) };
                     syms[p] = if sym == crate::seq::NB { UNKNOWN } else { sym };
                 });
                 // the current monomer is complete
-                push_monomer(set, spans, &mut cur, track, a.strand, at);
+                push_monomer(set, spans, &mut cur, track, strand, at);
                 std::mem::swap(&mut cur, &mut nxt);
                 cost
             }
@@ -412,7 +427,7 @@ fn one_array(a: &Array, f: &Family, bases: &Packed, keep_costs: bool, hor: bool,
         // the last copy's bases before `off`, if any
         if cur.0.iter().any(|&x| x != UNKNOWN) {
             let end = spans.last().map_or(a.start, |x| x.1);
-            push_monomer(set, spans, &mut cur, track, a.strand, end);
+            push_monomer(set, spans, &mut cur, track, strand, end);
         }
     }
     // the same statistics as the array's own identity and median

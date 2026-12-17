@@ -409,3 +409,159 @@ The second-last line holds what 0.3's one summary line held (sequences, arrays a
 | `-vv` | `MM_LOG=debug` | also timing lines: per batch, per stage, per sequence for the slow ones, and every 2 s the cores in use |
 
 `MMSAT_TIMING=1`, which printed the timing lines in 0.3, now sets `-vv`. `--log FILE` writes everything at the debug level, with clock times and the provenance line at the top, whatever stderr shows. Flags come before or after `find`: `mmsat -q find …` and `mmsat find … -q` are the same.
+
+## mmsat compare
+
+`mmsat compare A.fa B.fa … -o PREFIX` compares tandem repeats across **groups**: genomes, haplotypes or subgenomes. Each input is one group, named after its file without extensions (or `--names a,b,…`); or `--groups TSV` maps sequences to groups, one per line as `sequence<TAB>group`, or `input<TAB>sequence<TAB>group` for one input's sequences, and leaves out sequences it does not list (unplaced contigs, say). One input with `--groups` splits a polyploid assembly into subgenomes.
+
+Each input goes through `mmsat find` in turn, with the same detectors and the same settings (`--min-len`, `--min-copies`, `--max-period`, `--min-identity`, `--satellites-only`). Only what the comparison needs is kept between inputs: every family's consensus and counts, and the copies and bases of arrays whose consensus is within reach of the analysed lengths.
+
+**Families across inputs.** The inputs' families are matched by the rule of `--templates`: identity = 1 − circular edit distance / longer length ≥ `--match-identity` (0.7), over every rotation and both strands, consensus lengths within `--match-len-diff` (15%). Largest family first (bases in groups), each joins the family across inputs whose founder it matches best, or founds one. Candidates are the founders sharing the most k-mers with it (up to 32); the decision is the exact distance. Families shorter than `--min-unit` (50 bp) match only by identical canonical unit, as `find` groups short arrays. The result does not depend on the order of the inputs except in ties, nor on the threads.
+
+**Analysed families.** Families of `--min-unit` to `--max-unit` bp (50 to 5,000) with arrays in two groups or more. Every copy of every array is aligned to the family's shared consensus (the founder's), in the array's strand and phase, and put on its coordinates as for [HOR pairs](#hor-pairs-prefixhor_pairstsv-prefixhor_summarytsv): a base, a deletion or unknown at each position, the copies cut again where the shared consensus starts (n copies give n + 1 monomers). Every group's monomers then read in the same coordinates.
+
+**Statistics.** A satellite array is a clonal expansion: the copies of one array, and the arrays of one sequence, are near-copies of each other whatever the groups. Diversity within a group is therefore measured between monomers on *different* sequences, like divergence between groups, and the nearest relatives of a monomer are looked for on other sequences only. From symbol counts at each position (A, C, G, T, deletion; unknown left out), without comparing monomers pair by pair:
+
+- `diversity` (π): mean differences per position between two monomers of one group on different sequences, averaged over the positions where there are such pairs (Nei's nucleotide diversity, with a deletion as a fifth state);
+- `array_diversity`: the same between two monomers of one sequence;
+- `dxy`: mean differences per position between a monomer of each group;
+- `fst` = 1 − mean(π₁, π₂) / d_xy, from sums over positions (Hudson, Slatkin & Maddison 1992, Genetics 132:583; the estimator Bhatia et al. 2013, Genome Res 23:1514, recommend): about 0 for one pool, towards 1 for groups apart, and below 0 when the groups hold the same chromosomes (two haplotypes or accessions) and arrays are closer to their orthologue in the other group than to the arrays of other chromosomes at home;
+- `net_divergence` = d_xy − mean(π₁, π₂) (Nei & Li 1979).
+
+**Nearest relatives.** Up to `--sample` monomers of each group (500, evenly spaced, among those with known bases at 90% of positions or more) are compared with every such monomer of the family, one XOR and popcount per pair: their fewest differences to the other group (`nn_between`), and to their own group on another sequence (`nn_within`). Differences are counted only at positions known in both monomers: a position unknown in either (a partial copy) is left out rather than counted as a difference at home and away alike. A monomer is **private** to its group when its nearest relative in the other group has at least `--private-ratio` (1.25) times the differences of its nearest at home, plus `--private-add` (3). `mixing` is the share of a group's monomers nearer the other group than home (ties a half), over the share expected if both groups' monomers were one pool (the other group's share of the monomers, leaving out the monomer's own sequence): about 1 for one pool, 0 for groups apart (after Hudson's 2000 nearest-neighbour statistic, Genetics 155:2011).
+
+**Call**, from the two groups' private shares, in order:
+
+| Call | Rule | Reading |
+|---|---|---|
+| `few` | a group has fewer than 20 eligible monomers, or all on one sequence | too little to say |
+| `separate` | both private shares ≥ 0.5 | each group's monomers have their nearest relatives at home |
+| `homogenised` | both < 0.2 | one pool |
+| `takeover` | one < 0.2, the other 0.2–0.5 | the first group's type (`donor`) is found throughout the second, which keeps a remnant of its own |
+| `partial` | anything else | each keeps much of its own, or one has taken in some of the other's type |
+
+The thresholds were set on simulations (50 replicates each of one pool, two groups apart, and a takeover leaving two fifths of the receiving group's chromosomes of its own type, at 4 or 8 chromosomes per group and 3% or 6% between chromosomes within a type, types 12% apart): 1,380 of 1,400 calls were right. Of the 20 wrong calls, 16 were groups drawn at random from one pool of two types, called `partial` or `takeover` (14 with 4 chromosomes per group, where a group draws one type alone 1 time in 8, which is the pattern of a takeover), and 4 were takeovers called `homogenised`. A takeover that left nothing of the replaced type is one pool and reads as `homogenised`: only a third group with the replaced type (a diploid progenitor, say) tells the two apart, as `separate` from both.
+
+The call compares a group with the other group, not with time: two species whose arrays stayed with their chromosomes since they split read as one pool when an array's orthologue in the other species is closer than its paralogues at home. Use `nn_between`, `dxy` and `net_divergence` to order pairs of groups by divergence.
+
+Calls are sound for families of tight copies and noisy for loose ones. Between two accessions of einkorn (*Triticum monococcum* TA299 and TA10622), where every shared family should read as one pool, all 104 calls on families whose two groups' mean `diversity` is under 0.15 were `homogenised`, and 213 of the 215 under 0.2. Of the 194 calls that were not, 192 were on families of diversity 0.2 or more, and 189 on families whose copies are far from the shared consensus (`family_identity` under 0.8 in `compare_groups.tsv`): degenerate copies, whose nearest relatives at home and away are both distant, so that the private margin is crossed by chance. Satellites with higher-order repeats are an exception: human alpha-satellite monomers on different chromosomes differ at 27% of positions on average (diversity 0.274), but a monomer's nearest relative on another chromosome is much closer (`nn_within` 0 to 0.08 in CHM13 and six T2T apes), and the calls follow the species tree (README). In *A. thaliana* Kew-1 (chromosomes 1–2 against 3–5), a 65 bp AT-rich family of 81 short `diverged` arrays has diversity 0.60 and 0.59: its statistics measure the scatter of the copies.
+
+**Exchange.** Runs of monomers that pair one to one between arrays of two groups, in every analysed family (whatever `--min-unit` and `--max-unit` are), as `--hor-pairs` finds them (each pair differs at no more than `--exchange-div` of the positions, 0.03; at least `--exchange-min` pairs, 10), between groups only: stretches copied between groups too recently to have diverged. `--no-exchange` skips them.
+
+The six tables follow the text format of `find`'s (above): the [provenance line](#provenance-line) first (left out with `--no-provenance` or `MM_NO_PROVENANCE=1`), then one header line starting with `#`. stderr is the same run log as `find`'s (`-q`, `-v`, `-vv`, `--log FILE`): a line per input once it is found, then a summary of families, calls and time per stage.
+
+### PREFIX.compare_families.tsv
+
+One row per family across inputs, largest first (bases in groups):
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2 | `cons_len` | length of the founder's consensus |
+| 3 | `groups` | groups with arrays of the family |
+| 4–6 | `arrays`, `copies`, `bp` | over all groups |
+| 7 | `inputs` | inputs with arrays of the family |
+| 8 | `analysed` | `yes` or `no` (above) |
+| 9 | `consensus` | the founder's consensus, canonical (least rotation over both strands, as in `families.tsv`) |
+| 10… | `G.arrays`, `G.copies`, `G.bp` | for each group G in order of first appearance; 0 where the group has none |
+
+### PREFIX.compare_members.tsv
+
+One row per input family that has arrays in a group:
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2 | `input` | the input's name |
+| 3 | `input_family` | its number in that input's own run, `F…`, as `mmsat find` with the same settings numbers it |
+| 4 | `strand` | `+` when its consensus matches the founder's as given, `-` its reverse complement |
+| 5 | `identity` | to the founder's consensus (1 for the founder) |
+| 6 | `cons_len` | its consensus length |
+
+### PREFIX.compare_groups.tsv
+
+One row per analysed family and group that has it:
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2 | `group` | group name |
+| 3 | `arrays` | arrays |
+| 4 | `sequences` | sequences with them |
+| 5 | `monomers` | monomers on the shared consensus |
+| 6 | `eligible` | of which with known bases at 90% of positions or more |
+| 7 | `bp` | bases in the arrays |
+| 8 | `diversity` | π between sequences (above); `NA` with one sequence |
+| 9 | `array_diversity` | the same within sequences |
+| 10 | `family_identity` | length-weighted mean copy identity to the shared consensus |
+| 11 | `cons_identity` | positions where the group's consensus has the shared consensus's symbol, over those it knows |
+| 12 | `consensus` | the group's consensus: the most common symbol at each position of the shared consensus, deletions left out, `N` where no monomer has a base |
+
+### PREFIX.compare_pairs.tsv
+
+One row per analysed family and pair of groups that both have it. Columns ending in 1 are for `group1`, in 2 for `group2`; `NA` where there was nothing to measure.
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2 | `cons_len` | shared consensus length |
+| 3–4 | `group1`, `group2` | in order of first appearance |
+| 5–6 | `monomers1`, `monomers2` | eligible monomers |
+| 7 | `sites` | positions with pairs on different sequences in both groups |
+| 8–9 | `diversity1`, `diversity2` | π over those positions |
+| 10 | `dxy` | d_xy |
+| 11 | `net_divergence` | d_xy − mean(π) |
+| 12 | `fst` | Hudson's F_ST |
+| 13 | `cons_identity` | positions where the two groups' consensuses agree, over those both know |
+| 14–15 | `sampled1`, `sampled2` | monomers whose nearest relatives were looked for |
+| 16–17 | `nn_within1`, `nn_within2` | median differences per consensus position (at positions known in both) to the nearest monomer of the same group on another sequence |
+| 18–19 | `nn_between1`, `nn_between2` | median differences per consensus position (at positions known in both) to the nearest monomer of the other group |
+| 20–21 | `mixing1`, `mixing2` | above |
+| 22–23 | `private1`, `private2` | share of sampled monomers private to their group |
+| 24 | `call` | `homogenised`, `separate`, `takeover`, `partial` or `few` |
+| 25 | `donor` | for `takeover`, the group whose type is in both; else `-` |
+| 26 | `runs` | runs of paired monomers between the groups (exchange) |
+| 27 | `run_monomers` | monomer pairs in them |
+| 28 | `longest` | pairs in the longest |
+| 29 | `run_divergence` | differences per position over all the pairs |
+
+### PREFIX.compare_arrays.tsv
+
+One row per array of an analysed family, by family, group, input, sequence and start:
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2 | `array` | `C…`, numbered over the whole table |
+| 3–4 | `group`, `input` | |
+| 5–7 | `seq`, `start`, `end` | 0-based, half-open |
+| 8 | `strand` | relative to the shared consensus |
+| 9 | `copies` | copies |
+| 10 | `identity` | length-weighted mean copy identity to the array's own consensus |
+| 11 | `family_identity` | the same to the shared consensus |
+| 12 | `family_identity_median` | median over interior copies, to the shared consensus |
+| 13 | `cons_identity` | identity of the array's consensus to the shared one (circular) |
+| 14 | `detector` | `satellite`, `short` or `diverged` |
+
+### PREFIX.compare_exchange.tsv
+
+One row per pair of arrays, of two groups, with runs between them:
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `family` | `X…` |
+| 2–6 | `array1`, `group1`, `seq1`, `start1`, `end1` | the array of the earlier group (`C…` as in `compare_arrays.tsv`) |
+| 7–11 | `array2` … `end2` | the other |
+| 12 | `runs` | runs |
+| 13 | `inverted` | of which inverted (opposite strands) |
+| 14 | `monomers` | monomer pairs in them |
+| 15 | `longest` | pairs in the longest |
+| 16 | `longest_divergence` | differences per position in the longest (the fewest among runs as long) |
+| 17 | `mismatches` | differences summed over all pairs |
+| 18 | `divergence` | mismatches / (monomers × consensus length) |
+
+Arrays whose copies differ from each other by less than `--exchange-div` give runs at many offsets, not only the copied one: `longest` and `longest_divergence` single out the copy.
+
+### JSON summary (`mmsat compare --json`)
+
+One object on one line on stdout: `mmsat` (version), `command` (`"compare"`), `inputs` (per input: `name`, `path`, `sequences`, `bp`, `grouped_bp` in a group, `arrays` on sequences in a group, `families` of its own run, `seconds` for its `find`), `groups` (names), `outputs` (the six tables' paths), `families` (rows of `compare_families.tsv`), `shared` (families in two groups or more), `analysed`, `pairs` (rows of `compare_pairs.tsv`), `calls` (pairs per call), `exchange` (rows of `compare_exchange.tsv`), `stage_seconds` (`find`, summed over inputs; `match`; `project`, the copies aligned to the shared consensuses; `stats`; `nearest`; `exchange`), `threads` and `seconds`.
