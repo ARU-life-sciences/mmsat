@@ -37,9 +37,11 @@
 //! consensus is k times a larger family's (k ≥ 2, within 15% of the
 //! multiple) joins it when it matches that consensus repeated k times
 //! (identity at least [`CompareParams::min_identity`]); one whose
-//! consensus is 1/k of a larger family's joins it when a stretch of its
-//! founder's largest array (up to 8 monomers) reads as that consensus at
-//! that identity and at least as well as its own. A fraction's consensus
+//! consensus is 1/k of a larger family's joins it when the middle of its
+//! founder's largest array (4,000 bp, or two lengths of that consensus if
+//! more) reads as that consensus at that identity and at least as well as
+//! its own. An array shorter than two of those lengths is not read: a
+//! short repeat inside a longer unit matches part of its consensus. A fraction's consensus
 //! blends the parts of the monomer its copies alternate between, so it is
 //! not compared repeated. Candidates come from shared k-mers; a family
 //! joins the candidate it fits best (multiples before fractions) that has
@@ -128,7 +130,7 @@
 //! too recently for the copies to have diverged. Only pairs between groups
 //! are compared.
 
-use crate::align::{Profile, max_cost};
+use crate::align::{Ends, Profile, circular_within, max_cost};
 use crate::analyses::{self, Analyses, ArrayDivergence};
 use crate::array::{Array, Detector, MonomerCopy};
 use crate::engine::{Engine, Params, Report};
@@ -1408,11 +1410,65 @@ impl Fold {
     }
 }
 
+/// [`circular_distance_with`] for `b` made of a unit of length `period`
+/// repeated: the same result, from the rotations of `b` before `period`
+/// only (the others repeat them, so the least cost and the least rotation
+/// giving it are among these).
+fn circular_distance_periodic(
+    pa: &Profile,
+    pra: &Profile,
+    b: &[u8],
+    period: usize,
+    k: u32,
+    sc: &mut Vec<u32>,
+    cand: &mut Vec<(u32, usize)>,
+) -> Option<(u32, usize)> {
+    let (la, l) = (pa.len(), b.len());
+    if l == 0 {
+        return (la as u32 <= k).then_some((la as u32, 0));
+    }
+    // bb = b + b[..l-1]: rotation r is bb[r..r + l]
+    let mut bb = Vec::with_capacity(2 * l);
+    bb.extend_from_slice(b);
+    bb.extend_from_slice(&b[..l - 1]);
+    // reversed a over reversed bb, free start: the score at reversed end
+    // n - r is the least cost of a against bb[r..e] for any e, a lower
+    // bound for rotation r
+    let rb: Vec<u8> = bb.iter().rev().copied().collect();
+    pra.scores(&rb, false, sc);
+    let n = bb.len();
+    let floor = la.abs_diff(l) as u32;
+    cand.clear();
+    for r in 0..period.min(l) {
+        let lb = sc[n - r - 1].max(floor);
+        if lb <= k {
+            cand.push((lb, r));
+        }
+    }
+    cand.sort_unstable();
+    let mut best: Option<(u32, usize)> = None;
+    for &(lb, r) in cand.iter() {
+        if let Some((c, br)) = best {
+            if lb > c {
+                break;
+            }
+            if lb == c && r > br {
+                continue;
+            }
+        }
+        let c = pa.cost(&bb[r..r + l], Ends::Global);
+        if c <= k && best.is_none_or(|(bc, br)| (c, r) < (bc, br)) {
+            best = Some((c, r));
+        }
+    }
+    best
+}
+
 /// Exact fit of consensus `q` to consensus `h` at each multiple in `ks`:
 /// `q` against `h` repeated k times when `q` is the longer, `q` repeated k
 /// times against `h` when it is the shorter; the least circular edit
 /// distance over every rotation and both strands, at identity
-/// `min_identity` or more ([`circular_distance_with`], as the matching).
+/// `min_identity` or more ([`circular_distance_periodic`], as the matching).
 /// The best k by differences per base; ties to the earlier in `ks`.
 fn fold_fit_at(q: &[u8], h: &[u8], ks: &[u32], min_identity: f64, sc: &mut (Vec<u32>, Vec<(u32, usize)>)) -> Option<Fold> {
     let host_short = h.len() < q.len();
@@ -1429,13 +1485,13 @@ fn fold_fit_at(q: &[u8], h: &[u8], ks: &[u32], min_identity: f64, sc: &mut (Vec<
         if a.len().abs_diff(b.len()) as u64 > cap as u64 {
             continue;
         }
-        let f = circular_distance_with(&Profile::new(&a), &Profile::new(&rev(&a)), &b, cap, &mut sc.0, &mut sc.1).map(|x| x.0);
+        let f = circular_distance_periodic(&Profile::new(&a), &Profile::new(&rev(&a)), &b, h.len(), cap, &mut sc.0, &mut sc.1).map(|x| x.0);
         // the reverse strand only when strictly better
         let ra = revcomp(&a);
         let r = match f {
             Some(0) => None,
-            Some(c) => circular_distance_with(&Profile::new(&ra), &Profile::new(&rev(&ra)), &b, c - 1, &mut sc.0, &mut sc.1),
-            None => circular_distance_with(&Profile::new(&ra), &Profile::new(&rev(&ra)), &b, cap, &mut sc.0, &mut sc.1),
+            Some(c) => circular_distance_periodic(&Profile::new(&ra), &Profile::new(&rev(&ra)), &b, h.len(), c - 1, &mut sc.0, &mut sc.1),
+            None => circular_distance_periodic(&Profile::new(&ra), &Profile::new(&rev(&ra)), &b, h.len(), cap, &mut sc.0, &mut sc.1),
         }
         .map(|x| x.0);
         let (cost, strand) = match (f, r) {
@@ -1555,36 +1611,58 @@ fn fold_on(q: &[u8], h: &[u8], k: u32, strand: bool, sc: &mut (Vec<u32>, Vec<(u3
     let a = if strand { a } else { revcomp(&a) };
     let l = a.len().max(b.len());
     let ra: Vec<u8> = a.iter().rev().copied().collect();
-    let cost = circular_distance_with(&Profile::new(&a), &Profile::new(&ra), &b, l as u32, &mut sc.0, &mut sc.1).map_or(l as u32, |x| x.0);
+    let cost = circular_distance_periodic(&Profile::new(&a), &Profile::new(&ra), &b, h.len(), l as u32, &mut sc.0, &mut sc.1).map_or(l as u32, |x| x.0);
     Fold { multiple: if host_short { Multiple::Times(k) } else { Multiple::Part(k) }, cost, len: l, strand }
 }
 
-/// Longest stretch of an array read against a longer consensus in
-/// [`fraction_by_arrays`].
-const STRETCH_MAX: usize = 20_000;
+/// Bases of an array read against a longer consensus in
+/// [`fraction_by_arrays`]: the middle of the array, this many, or two
+/// lengths of that consensus if more.
+const STRETCH: usize = 4_000;
 
-/// A family whose consensus `jc` is 1/k of `hc`'s, read on an array of it:
-/// the middle of the array's bases `bases` (up to 8 lengths of `hc`, at
-/// most [`STRETCH_MAX`]) aligned in full to `hc` read circularly, on either
-/// strand ([`crate::align::circular_start`]). When that has identity
-/// `min_identity` or more, and at least its identity to `jc` read the same
-/// way, the cost, the stretch's length, and the strand of `jc` against
-/// `hc` (`array_strand`: the array on `jc`'s strand).
-fn fraction_by_arrays(bases: &[u8], array_strand: bool, jc: &[u8], hc: &[u8], min_identity: f64) -> Option<(u32, usize, bool)> {
-    let want = bases.len().min(8 * hc.len()).min(STRETCH_MAX);
-    if want == 0 {
+/// A family's founder's largest array, for [`fraction_by_arrays`].
+struct Stretch {
+    bases: Vec<u8>,
+    /// the array's strand on the family's consensus
+    strand: bool,
+    /// by length read: the cost of the middle of the array against the
+    /// family's consensus read circularly, on its better strand, when at
+    /// most the cost allowed at that length (else above it)
+    own: Vec<(usize, u32)>,
+}
+
+/// A family whose consensus `jc` is 1/k of `hc`'s, read on its founder's
+/// largest array `s`: the middle of the array ([`STRETCH`] bases, or two
+/// lengths of `hc` if more) aligned in full to `hc` read circularly, on
+/// either strand ([`crate::align::circular`]). An array shorter than two
+/// lengths of `hc` is not read: a short array may match a stretch inside
+/// a longer consensus (a repeat within a longer unit) as well as its own
+/// consensus, but not the rest of it. When the identity is `min_identity`
+/// or more, and the cost no more than against `jc`, the cost, the stretch's
+/// length, and the strand of `jc` against `hc`.
+fn fraction_by_arrays(s: &mut Stretch, jc: &[u8], hc: &[u8], min_identity: f64) -> Option<(u32, usize, bool)> {
+    let n = s.bases.len();
+    if n < 2 * hc.len() {
         return None;
     }
-    let at = (bases.len() - want) / 2;
-    let a = &bases[at..at + want];
-    let best = |c: &[u8]| -> (u32, bool) {
-        let f = crate::align::circular_start(a, c).0;
-        let r = crate::align::circular_start(a, &revcomp(c)).0;
-        if r < f { (r, false) } else { (f, true) }
+    let want = n.min(STRETCH.max(2 * hc.len()));
+    let at = (n - want) / 2;
+    let a = &s.bases[at..at + want];
+    let cap = max_cost(want, want, min_identity)?;
+    // costs above the cap come back as some cost above it
+    let own = match s.own.iter().find(|x| x.0 == want) {
+        Some(x) => x.1,
+        None => {
+            let c = circular_within(a, jc, cap).0.min(circular_within(a, &revcomp(jc), cap).0);
+            s.own.push((want, c));
+            c
+        }
     };
-    let ((ch, sh), (cj, _)) = (best(hc), best(jc));
-    let ok = 1.0 - ch as f64 / want as f64 >= min_identity && ch <= cj;
-    ok.then_some((ch, want, sh == array_strand))
+    let k = cap.min(own);
+    let f = circular_within(a, hc, k).0;
+    let r = circular_within(a, &revcomp(hc), k).0;
+    let (ch, sh) = if r < f { (r, false) } else { (f, true) };
+    (ch <= k).then_some((ch, want, sh == s.strand))
 }
 
 /// A family's way into a larger one ([`match_multiples`]).
@@ -1627,10 +1705,16 @@ impl Join {
 /// ([`Multiple::copies`]). Returns the families, largest first (ties in
 /// their order before), and how many joined.
 fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>) -> (Vec<CrossFamily>, usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let timing = std::env::var_os("MMSAT_TIMING").is_some();
+    let t0 = Instant::now();
     let cands = fold_candidates(&fams, cp);
+    let (n_pairs, t_cands) = (cands.iter().map(|c| c.1.len()).sum::<usize>(), t0.elapsed().as_secs_f64());
+    // pairs fitted by consensus and by arrays: how many, and nanoseconds
+    let (n_cons, n_arrays) = ([AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]);
     let new_sc = || (Vec::new(), Vec::new());
-    // the bases of the largest array of a family's founder, and its strand
-    let largest = |f: &CrossFamily| -> Option<(Vec<u8>, bool)> {
+    // the largest array of a family's founder
+    let stretch = |f: &CrossFamily| -> Option<Stretch> {
         let m = &f.members[0];
         let inp = &inputs[m.input];
         let kp = inp.by_fam[m.family]
@@ -1639,33 +1723,42 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
             .max_by(|a, b| a.a.len().cmp(&b.a.len()).then((b.a.seq, b.a.start).cmp(&(a.a.seq, a.a.start))))?;
         let mut codes = Vec::new();
         kp.bases.unpack_into(&mut codes);
-        Some((codes, kp.a.strand))
+        Some(Stretch { bases: codes, strand: kp.a.strand, own: Vec::new() })
     };
     // each candidate's way in, best first, ties to the earlier family
+    let t1 = Instant::now();
     let fits: Vec<(usize, Vec<(usize, Join)>)> = cands
         .into_par_iter()
         .with_max_len(1)
         .map_init(new_sc, |sc, (j, hosts)| {
             let jc = &fams[j].consensus;
-            let mut arr: Option<Option<(Vec<u8>, bool)>> = None;
+            let mut arr: Option<Option<Stretch>> = None;
             let mut v: Vec<(usize, Join)> = Vec::new();
             for h in hosts {
                 let hc = &fams[h].consensus;
+                let t = Instant::now();
                 if jc.len() > hc.len() {
                     if let Some(fold) = fold_fit(jc, hc, cp, sc) {
                         v.push((h, Join { fold, arrays: None }));
                     }
-                } else if let Some((bases, st)) = arr.get_or_insert_with(|| largest(&fams[j]))
-                    && let Some((cost, len, strand)) = fraction_by_arrays(bases, *st, jc, hc, cp.min_identity)
-                {
-                    let k = folds(jc.len(), hc.len(), cp.max_len_diff)[0];
-                    v.push((h, Join { fold: fold_on(jc, hc, k, strand, sc), arrays: Some((cost, len)) }));
+                    n_cons[0].fetch_add(1, Relaxed);
+                    n_cons[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                } else {
+                    if let Some(s) = arr.get_or_insert_with(|| stretch(&fams[j]))
+                        && let Some((cost, len, strand)) = fraction_by_arrays(s, jc, hc, cp.min_identity)
+                    {
+                        let k = folds(jc.len(), hc.len(), cp.max_len_diff)[0];
+                        v.push((h, Join { fold: fold_on(jc, hc, k, strand, sc), arrays: Some((cost, len)) }));
+                    }
+                    n_arrays[0].fetch_add(1, Relaxed);
+                    n_arrays[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 }
             }
             v.sort_by(|a, b| a.1.order(&b.1).then(a.0.cmp(&b.0)));
             (j, v)
         })
         .collect();
+    let t_fits = t1.elapsed().as_secs_f64();
     // in order: the best family that has not joined another
     let mut host_of: Vec<Option<(usize, Join)>> = vec![None; fams.len()];
     for (j, v) in &fits {
@@ -1675,6 +1768,7 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
     }
     let joined: Vec<usize> = (0..fams.len()).filter(|&j| host_of[j].is_some()).collect();
     // each member against its new family's consensus
+    let t2 = Instant::now();
     let moved: Vec<Vec<Member>> = joined
         .par_iter()
         .with_max_len(1)
@@ -1707,6 +1801,16 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
         })
         .collect();
     let n_joined = joined.len();
+    if timing {
+        eprintln!(
+            "compare: multiples: {n_pairs} candidate pairs in {t_cands:.2}s; fits in {t_fits:.2}s: {} by consensus ({:.2}s of threads), {} by arrays ({:.2}s); members in {:.2}s",
+            n_cons[0].load(Relaxed),
+            n_cons[1].load(Relaxed) as f64 * 1e-9,
+            n_arrays[0].load(Relaxed),
+            n_arrays[1].load(Relaxed) as f64 * 1e-9,
+            t2.elapsed().as_secs_f64()
+        );
+    }
     let mut slots: Vec<Option<CrossFamily>> = fams.into_iter().map(Some).collect();
     for (j, ms) in joined.into_iter().zip(moved) {
         let (h, _) = host_of[j].expect("joined");
@@ -2688,6 +2792,54 @@ mod tests {
         let s = split_monomers(&set, l, 3);
         let pieces: Vec<(u8, u32, bool)> = (0..s.len()).map(|i| (s.symbol(i, 0), s.track(i), s.strand(i))).collect();
         assert_eq!(pieces, [(1, 0, true), (2, 0, true), (0, 0, true), (1, 0, true), (2, 0, true), (2, 1, false), (0, 1, false)]);
+    }
+
+    /// Rotations of a repeated unit past the unit repeat the earlier ones:
+    /// the search over the earlier ones finds what the full one finds.
+    #[test]
+    fn periodic_search_equals_the_full_circular_distance() {
+        let mut g = Rng(0x9e71);
+        let seq = |n: usize, g: &mut Rng| -> Vec<u8> { (0..n).map(|_| (g.next() % 4) as u8).collect() };
+        let (mut s1, mut s2, mut s3, mut s4) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for t in 0..60 {
+            let unit = seq(20 + (t % 7) * 9, &mut g);
+            let k = 2 + t % 5;
+            let b = unit.repeat(k);
+            // a near b (some substitutions, rotated), or unrelated
+            let mut a: Vec<u8> = if t % 3 == 2 { seq(b.len() + t % 11, &mut g) } else { b.iter().map(|&c| if g.next() % 6 == 0 { (g.next() % 4) as u8 } else { c }).collect() };
+            let n = a.len();
+            a.rotate_left(t % n);
+            let ra: Vec<u8> = a.iter().rev().copied().collect();
+            let (pa, pra) = (Profile::new(&a), Profile::new(&ra));
+            for cap in [a.len() as u32, a.len() as u32 / 4] {
+                let want = circular_distance_with(&pa, &pra, &b, cap, &mut s1, &mut s2);
+                assert_eq!(circular_distance_periodic(&pa, &pra, &b, unit.len(), cap, &mut s3, &mut s4), want, "case {t}, cap {cap}");
+            }
+        }
+    }
+
+    /// An array of half a monomer reads as the monomer's consensus; a
+    /// short repeat found inside a longer unit does not read as that unit,
+    /// however long its array, and an array shorter than two of the
+    /// longer's lengths is not read at all.
+    #[test]
+    fn a_fraction_reads_as_the_longer_consensus_only_over_two_lengths() {
+        let mut g = Rng(0xf2ac);
+        let mut seq = |n: usize| -> Vec<u8> { crate::seq::encode(&(0..n).map(|_| b"ACGT"[(g.next() % 4) as usize]).collect::<Vec<u8>>()) };
+        let m = seq(171);
+        let half = m[..85].to_vec();
+        let stretch = |unit: &[u8], n: usize| Stretch { bases: unit.repeat(n), strand: true, own: Vec::new() };
+        let (cost, len, strand) = fraction_by_arrays(&mut stretch(&m, 40), &half, &m, 0.7).expect("half of the monomer");
+        assert_eq!((cost, len, strand), (0, STRETCH, true));
+        let rc = revcomp(&m);
+        assert!(!fraction_by_arrays(&mut stretch(&rc, 40), &half, &m, 0.7).expect("the other strand").2);
+        // a 50 bp unit, six times inside a 900 bp unit
+        let u = seq(50);
+        let long = [seq(300), u.repeat(6), seq(300)].concat();
+        assert_eq!(fraction_by_arrays(&mut stretch(&u, 30), &u, &long, 0.7), None, "1,500 bp, under two lengths");
+        let mut s = stretch(&u, 100);
+        assert_eq!(fraction_by_arrays(&mut s, &u, &long, 0.7), None, "5,000 bp read against the whole unit");
+        assert_eq!(s.own, [(STRETCH, 0)]);
     }
 
     #[test]
