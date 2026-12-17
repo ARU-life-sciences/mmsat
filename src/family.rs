@@ -531,6 +531,29 @@ fn cand_order(a: &Cand, b: &Cand) -> std::cmp::Ordering {
     b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2))
 }
 
+/// The first [`MAX_CANDIDATES`] families of the entries `out` (shared
+/// k-mers, family, strand; at most one a strand) in [`cand_order`], each on
+/// its first entry. (`out` is left reordered and cut.)
+fn first_per_family(out: &mut Vec<Cand>) -> Vec<Cand> {
+    // a family comes at most twice (once a strand), so they are among the
+    // first 2 * MAX_CANDIDATES entries
+    if out.len() > 2 * MAX_CANDIDATES {
+        out.select_nth_unstable_by(2 * MAX_CANDIDATES - 1, cand_order);
+        out.truncate(2 * MAX_CANDIDATES);
+    }
+    out.sort_unstable_by(cand_order);
+    let mut best: Vec<Cand> = Vec::with_capacity(MAX_CANDIDATES);
+    for &x in out.iter() {
+        if best.len() == MAX_CANDIDATES {
+            break;
+        }
+        if !best.iter().any(|y| y.1 == x.1) {
+            best.push(x);
+        }
+    }
+    best
+}
+
 /// Per-thread counters for [`KmerIndex::candidates`]: a counter for every
 /// family, all zero between calls, and the candidates found.
 #[derive(Default)]
@@ -681,17 +704,18 @@ impl KmerIndex {
         Newest { fi, kmers }
     }
 
-    /// Whether `candidates(q, fams, nw.fi, _)` is not empty, for the
-    /// newest family `nw.fi`: its own k-mers met in the query's instead of
-    /// counters for every family. (`fi` is the last entry of each list it
-    /// is in, so from `fi` on a query counts exactly its k-mers in
-    /// `nw.kmers` whose lists are followed.)
-    fn is_candidate_newest(&self, q: &Query, nw: &Newest) -> bool {
+    /// What `candidates(q, nw.fi, _)` counts for the newest family `nw.fi`
+    /// before it keeps one entry a family: an entry (shared k-mers, family,
+    /// strand) for each strand sharing enough, from its own k-mers met in
+    /// the query's instead of counters for every family. (`fi` is the last
+    /// entry of each list it is in, so from `fi` on a query counts exactly
+    /// its k-mers in `nw.kmers` whose lists are followed.)
+    fn newest_cands(&self, q: &Query, nw: &Newest) -> Vec<Cand> {
         let la = q.len;
         let k = index_k(la);
         let lb = self.lens[nw.fi] as usize;
         if !within_ratio(la, lb) {
-            return false;
+            return Vec::new();
         }
         let mine = &nw.kmers[match k {
             6 => 0,
@@ -699,10 +723,16 @@ impl KmerIndex {
             _ => 2,
         }];
         if mine.is_empty() {
-            return false;
+            return Vec::new();
         }
         let thr = floor_shared(0.7f64.powi(k as i32), 4f64.powi(k as i32), la, lb);
-        [&q.fwd, &q.rev].into_iter().any(|kmers| n_shared(kmers, mine) as f64 >= thr)
+        [(true, &q.fwd), (false, &q.rev)]
+            .into_iter()
+            .filter_map(|(fwd, kmers)| {
+                let n = n_shared(kmers, mine);
+                (n as f64 >= thr).then_some((n as u32, nw.fi, fwd))
+            })
+            .collect()
     }
 
     /// Families `from` onwards sharing enough k-mers with either strand of
@@ -751,24 +781,7 @@ impl KmerIndex {
             }
             touched.clear();
         }
-        // the first MAX_CANDIDATES families in candidate order: a family
-        // comes at most twice (once a strand), so they are among the first
-        // 2 * MAX_CANDIDATES entries
-        if out.len() > 2 * MAX_CANDIDATES {
-            out.select_nth_unstable_by(2 * MAX_CANDIDATES - 1, cand_order);
-            out.truncate(2 * MAX_CANDIDATES);
-        }
-        out.sort_unstable_by(cand_order);
-        let mut best: Vec<Cand> = Vec::with_capacity(MAX_CANDIDATES);
-        for &x in out.iter() {
-            if best.len() == MAX_CANDIDATES {
-                break;
-            }
-            if !best.iter().any(|y| y.1 == x.1) {
-                best.push(x);
-            }
-        }
-        best
+        first_per_family(out)
     }
 
     /// Whether a list that query `q` reads crossed `max_post` since the
@@ -987,6 +1000,8 @@ fn assign_blocks(
         // in it, worked out when each is founded (a fit depends only on the
         // two consensuses)
         let mut ahead: Vec<Vec<(usize, Fitted)>> = vec![Vec::new(); blk.len()];
+        // and their entries as candidates of those families
+        let mut newc: Vec<Vec<Cand>> = vec![Vec::new(); blk.len()];
         let t1 = std::time::Instant::now();
         for (bi, &ai) in blk.iter().enumerate() {
             let (rc, q, cands, fits) = pre[bi].take().expect("each array once");
@@ -1005,7 +1020,10 @@ fn assign_blocks(
                 // in this block, merged in candidate order
                 n_merge += 1;
                 let t2 = std::time::Instant::now();
-                let new = index.candidates(&q, nf0, &mut sc);
+                // as `index.candidates(&q, nf0, _)`: no list this array reads
+                // grew past MAX_POST in the block, so it counts what each
+                // new family's founding counted
+                let new = first_per_family(&mut newc[bi]);
                 n_newfits += new.len();
                 let mut all: Vec<(Cand, Option<Fitted>)> =
                     cands.into_iter().zip(fits).map(|(x, f)| (x, Some(f))).chain(new.into_iter().map(|x| (x, None))).collect();
@@ -1049,19 +1067,20 @@ fn assign_blocks(
                     fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
                     t_found += t2.elapsed();
                     // the later arrays that have the new family among their
-                    // candidates, and their fits on it (on all threads when
-                    // there are several), floored by the best each has so
-                    // far (as in the parallel step: should the family that
-                    // set the floor drop out of the candidates, the fit is
-                    // worked out again)
+                    // candidates, their entries, and their fits on it (on
+                    // all threads when there are several), floored by the
+                    // best each has so far (as in the parallel step: should
+                    // the family that set the floor drop out of the
+                    // candidates, the fit is worked out again)
                     let t3 = std::time::Instant::now();
                     let fnew = fams.len() - 1;
-                    let later: Vec<usize> = (bi + 1..blk.len())
-                        .filter(|&j| index.is_candidate_newest(&pre[j].as_ref().expect("later arrays not taken yet").1, &newest))
-                        .collect();
-                    let (arr, fams_r, pre_r, ahead_r) = (&*arrays, &*fams, &pre, &ahead);
+                    let (arr, fams_r, pre_r, ahead_r, index_r) = (&*arrays, &*fams, &pre, &ahead, &index);
                     let fit_j = |j: usize| {
-                        let (rc, _, _, fits) = pre_r[j].as_ref().expect("later arrays not taken yet");
+                        let (rc, q, _, fits) = pre_r[j].as_ref().expect("later arrays not taken yet");
+                        let entries = index_r.newest_cands(q, &newest);
+                        if entries.is_empty() {
+                            return None;
+                        }
                         let floor = fits
                             .iter()
                             .chain(ahead_r[j].iter().map(|x| &x.1))
@@ -1071,12 +1090,15 @@ fn assign_blocks(
                             })
                             .max_by(f64::total_cmp);
                         let c = &arr[blk[j]].consensus;
-                        (j, fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, &mut scratches.get().bits, &tally_ahead))
+                        let f = fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, &mut scratches.get().bits, &tally_ahead);
+                        Some((j, entries, f))
                     };
-                    let found: Vec<(usize, Fitted)> =
-                        if later.len() > 1 { later.par_iter().map(|&j| fit_j(j)).collect() } else { later.iter().map(|&j| fit_j(j)).collect() };
+                    let later = bi + 1..blk.len();
+                    let found: Vec<(usize, Vec<Cand>, Fitted)> =
+                        if later.len() > 1 { later.into_par_iter().filter_map(fit_j).collect() } else { later.filter_map(fit_j).collect() };
                     n_ahead += found.len();
-                    for (j, f) in found {
+                    for (j, entries, f) in found {
+                        newc[j].extend(entries);
                         ahead[j].push((fnew, f));
                     }
                     t_ahead += t3.elapsed();
@@ -1825,8 +1847,8 @@ mod tests {
     }
 
     /// Candidates (persistent counters, partial selection) match the
-    /// original search, and the test for the newest family matches whether
-    /// it is a candidate from itself on, for consensuses of 4 bp to 2 kb
+    /// original search, and the newest family's entries match the search
+    /// from itself on, for consensuses of 4 bp to 2 kb
     /// (all three k-mer tables), with posting lists cut at several
     /// lengths, from the first family on and from later ones.
     #[test]
@@ -1848,9 +1870,9 @@ mod tests {
                 fams.push(Family { consensus: canon, members: vec![fi], total_bp: 0, n_seqs: 0 });
                 for (qi, qc) in queries.iter().enumerate() {
                     let q = Query::new(qc, &revcomp(qc));
-                    let want_new = !candidates_ref(&flat, &q, &fams, fi).0.is_empty();
-                    assert_eq!(index.is_candidate_newest(&q, &nw), want_new, "max_post {max_post}, family {fi}, query {qi}");
-                    n_newest += want_new as usize;
+                    let want_new = candidates_ref(&flat, &q, &fams, fi).0;
+                    assert_eq!(first_per_family(&mut index.newest_cands(&q, &nw)), want_new, "max_post {max_post}, family {fi}, query {qi}");
+                    n_newest += !want_new.is_empty() as usize;
                     // the full search now and then (and every query at the end)
                     if (fi + qi) % 7 == 0 || fi + 1 == cons.len() {
                         for from in [0, fi / 2, fi] {
