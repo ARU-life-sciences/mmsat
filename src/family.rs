@@ -832,45 +832,51 @@ enum Fitted {
     Below(f64),
 }
 
+/// The fit of `c` (reverse complement `rc`, q-grams `qg`) on family `f`
+/// as [`fit`] gives it, except that with a `floor` (the identity of a fit
+/// of the same array on another family) it is aligned only up to the cost
+/// that reaches the floor (exact when within it), or ruled out by the
+/// q-gram test ([`qgrams_exclude`]), and is otherwise recorded as below
+/// it. `bits` is scratch for the q-gram test; `tally` counts fits in full
+/// (0), up to a floor (1) and ruled out (2).
+#[allow(clippy::too_many_arguments)]
+fn fit_floored(c: &[u8], rc: &[u8], qg: &QGrams, f: &Family, floor: Option<f64>, min_identity: f64, bits: &mut Vec<u64>, tally: &Tally) -> Fitted {
+    let Some(b) = floor else {
+        tally.add(0);
+        return Fitted::Done(fit(c, rc, f, min_identity));
+    };
+    let Some(k) = max_cost(c.len(), f.consensus.len(), b) else {
+        tally.add(2);
+        return Fitted::Below(b);
+    };
+    if qgrams_exclude(c.len(), k, qg, &f.consensus, bits) {
+        tally.add(2);
+        return Fitted::Below(b);
+    }
+    tally.add(1);
+    let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
+    if cost > k {
+        return Fitted::Below(b);
+    }
+    let id = 1.0 - cost as f64 / (c.len() as f64).max(f.consensus.len() as f64);
+    Fitted::Done(Some((id, strand, off)))
+}
+
 /// The fits of `c` (reverse complement `rc`) on the candidate families
-/// `cands`, in that order, as [`fit`] gives them, except that once one
-/// fits, the best identity so far is a floor: a later family is aligned
-/// only up to the cost that reaches it (exact when within it), or is ruled
-/// out by the q-gram test ([`qgrams_exclude`]), and is otherwise recorded
-/// as below it. (While the family that set the floor is among the
-/// candidates, those below it cannot win.) `bits` is scratch for the
-/// q-gram test; `tally` counts fits in full (0), up to a floor (1) and
-/// ruled out (2).
+/// `cands`, in that order, by [`fit_floored`], the floor the best identity
+/// so far once one fits. (While the family that set the floor is among the
+/// candidates, those below it cannot win.)
 fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identity: f64, bits: &mut Vec<u64>, tally: &Tally) -> Vec<Fitted> {
     let mut floor: Option<f64> = None;
     let qg = QGrams::new(c, rc);
-    let la = c.len() as f64;
     cands
         .iter()
         .map(|&(_, fi, _)| {
-            let f = &fams[fi];
-            let Some(b) = floor else {
-                tally.add(0);
-                let r = fit(c, rc, f, min_identity);
-                floor = r.map(|x| x.0);
-                return Fitted::Done(r);
-            };
-            let Some(k) = max_cost(c.len(), f.consensus.len(), b) else {
-                tally.add(2);
-                return Fitted::Below(b);
-            };
-            if qgrams_exclude(c.len(), k, &qg, &f.consensus, bits) {
-                tally.add(2);
-                return Fitted::Below(b);
+            let r = fit_floored(c, rc, &qg, &fams[fi], floor, min_identity, bits, tally);
+            if let Fitted::Done(Some((id, _, _))) = r {
+                floor = Some(floor.map_or(id, |b| b.max(id)));
             }
-            tally.add(1);
-            let (cost, strand, off) = best_strand(c, rc, &f.consensus, k);
-            if cost > k {
-                return Fitted::Below(b);
-            }
-            let id = 1.0 - cost as f64 / la.max(f.consensus.len() as f64);
-            floor = Some(b.max(id));
-            Fitted::Done(Some((id, strand, off)))
+            r
         })
         .collect()
 }
@@ -950,7 +956,7 @@ fn assign_blocks(
     }
     index.crossed.clear();
     let scratches = Scratches::new();
-    let tally = Tally::new();
+    let (tally, tally_ahead) = (Tally::new(), Tally::new());
     let timing = crate::timing::on();
     let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
     let (mut t_ser, mut t_new, mut t_found, mut n_newfits) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
@@ -980,7 +986,7 @@ fn assign_blocks(
         // fits of the later arrays of the block on the families founded
         // in it, worked out when each is founded (a fit depends only on the
         // two consensuses)
-        let mut ahead: Vec<Vec<(usize, Fit)>> = vec![Vec::new(); blk.len()];
+        let mut ahead: Vec<Vec<(usize, Fitted)>> = vec![Vec::new(); blk.len()];
         let t1 = std::time::Instant::now();
         for (bi, &ai) in blk.iter().enumerate() {
             let (rc, q, cands, fits) = pre[bi].take().expect("each array once");
@@ -1009,7 +1015,7 @@ fn assign_blocks(
                 let fits: Vec<(usize, Fitted)> = all
                     .iter()
                     .map(|(x, f)| {
-                        let f = f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| Fitted::Done(y.1))).unwrap_or_else(|| {
+                        let f = f.or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1)).unwrap_or_else(|| {
                             n_missed += 1;
                             Fitted::Done(fit(&c, &rc, &fams[x.1], min_identity))
                         });
@@ -1044,18 +1050,30 @@ fn assign_blocks(
                     t_found += t2.elapsed();
                     // the later arrays that have the new family among their
                     // candidates, and their fits on it (on all threads when
-                    // there are several)
+                    // there are several), floored by the best each has so
+                    // far (as in the parallel step: should the family that
+                    // set the floor drop out of the candidates, the fit is
+                    // worked out again)
                     let t3 = std::time::Instant::now();
                     let fnew = fams.len() - 1;
                     let later: Vec<usize> = (bi + 1..blk.len())
                         .filter(|&j| index.is_candidate_newest(&pre[j].as_ref().expect("later arrays not taken yet").1, &newest))
                         .collect();
-                    let (arr, fams_r, pre_r) = (&*arrays, &*fams, &pre);
+                    let (arr, fams_r, pre_r, ahead_r) = (&*arrays, &*fams, &pre, &ahead);
                     let fit_j = |j: usize| {
-                        let rc = &pre_r[j].as_ref().expect("later arrays not taken yet").0;
-                        (j, fit(&arr[blk[j]].consensus, rc, &fams_r[fnew], min_identity))
+                        let (rc, _, _, fits) = pre_r[j].as_ref().expect("later arrays not taken yet");
+                        let floor = fits
+                            .iter()
+                            .chain(ahead_r[j].iter().map(|x| &x.1))
+                            .filter_map(|f| match f {
+                                Fitted::Done(Some((id, _, _))) => Some(*id),
+                                _ => None,
+                            })
+                            .max_by(f64::total_cmp);
+                        let c = &arr[blk[j]].consensus;
+                        (j, fit_floored(c, rc, &QGrams::new(c, rc), &fams_r[fnew], floor, min_identity, &mut scratches.get().bits, &tally_ahead))
                     };
-                    let found: Vec<(usize, Fit)> =
+                    let found: Vec<(usize, Fitted)> =
                         if later.len() > 1 { later.par_iter().map(|&j| fit_j(j)).collect() } else { later.iter().map(|&j| fit_j(j)).collect() };
                     n_ahead += found.len();
                     for (j, f) in found {
@@ -1082,11 +1100,14 @@ fn assign_blocks(
             tally.sum(2)
         ));
         crate::timing::line(format_args!(
-            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits); {n_blocks} blocks",
+            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits: {} in full, {} up to a floor, {} ruled out); {n_blocks} blocks",
             t_ser.as_secs_f64(),
             t_new.as_secs_f64(),
             t_found.as_secs_f64(),
-            t_ahead.as_secs_f64()
+            t_ahead.as_secs_f64(),
+            tally_ahead.sum(0),
+            tally_ahead.sum(1),
+            tally_ahead.sum(2)
         ));
     }
     (n_merge, n_redo)
