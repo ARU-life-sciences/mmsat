@@ -16,8 +16,8 @@ pub const COMPARE_LONG: &str = "Compare tandem repeats across genomes, haplotype
 Runs `mmsat find` on each input in turn (same detectors and settings), matches families across \
 inputs (circular identity over every rotation and both strands, at least 0.7, lengths within 15%; \
 a family whose consensus is k times another's joins it when it matches that consensus repeated k \
-times, and one whose consensus is 1/k of another's when its largest array of its own unit, over two \
-lengths of that consensus or more, reads as it at 0.7 and as well as its own), then, for every family of 50 to 5,000 bp \
+times, and one whose consensus is 1/k of another's when most of the bases of its largest arrays, read \
+over two lengths of that consensus or more, read as it at 0.7 and as well as its own), then, for every family of 50 to 5,000 bp \
 found in two groups or more, aligns every copy to the shared consensus (a copy of k monomers gives k, \
 k copies of 1/k give one) and compares the groups: diversity within each (between sequences), divergence \
 between them (d_xy, net divergence, F_ST), each group's consensus, nearest relatives at home and in \

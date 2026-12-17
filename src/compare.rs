@@ -37,13 +37,16 @@
 //! consensus is k times a larger family's (k ≥ 2, within 15% of the
 //! multiple) joins it when it matches that consensus repeated k times
 //! (identity at least [`CompareParams::min_identity`]); one whose
-//! consensus is 1/k of a larger family's joins it when the middle of its
-//! founder's largest array of its own length (the array's unit within 15%
-//! of the family's consensus; 4,000 bp, or two lengths of the larger
-//! consensus if more) reads as that consensus at that identity and at
-//! least as well as its own. An array shorter than two of those lengths is
-//! not read: a short repeat inside a longer unit matches part of its
-//! consensus. Nor is an array of another unit, which a family may hold. A fraction's consensus
+//! consensus is 1/k of a larger family's joins it when its arrays read as
+//! that consensus: of its members' eight largest arrays of their own unit
+//! (within 15% of their consensus), those whose middle (4,000 bp, or two
+//! lengths of the larger consensus if more) reads as it at that identity
+//! and at least as well as the family's own must hold half their bases or
+//! more. An array shorter than two of those lengths is not read: a short
+//! repeat inside a longer unit matches part of its consensus. Nor is an
+//! array of another unit, which a family may hold; and a family may hold
+//! arrays of a related repeat of its own length besides arrays called at
+//! part of a longer unit, so it goes with most of its bases. A fraction's consensus
 //! blends the parts of the monomer its copies alternate between, so it is
 //! not compared repeated. Candidates come from shared k-mers; a family
 //! joins the candidate it fits best (multiples before fractions) that has
@@ -163,8 +166,8 @@ pub struct CompareParams {
     pub max_unit: usize,
     /// After the matching, a family whose consensus is k times another's
     /// (k ≥ 2) joins it when it matches that consensus repeated k times,
-    /// and one whose consensus is 1/k of another's when its largest array
-    /// of its own unit reads as that consensus (default true; [module
+    /// and one whose consensus is 1/k of another's when most of its largest
+    /// arrays read as that consensus (default true; [module
     /// notes](self)).
     pub multiples: bool,
     /// Monomers with a larger fraction of unknown positions are left out of
@@ -1635,10 +1638,16 @@ fn fold_on(q: &[u8], h: &[u8], k: u32, strand: bool, sc: &mut (Vec<u32>, Vec<(u3
 /// lengths of that consensus if more.
 const STRETCH: usize = 4_000;
 
-/// A family's founder's largest array of the family's unit, for
-/// [`fraction_by_arrays`].
+/// Arrays read for a fraction ([`fraction_by_vote`]): the largest of a
+/// family's members' arrays of their own unit, this many.
+const FRACTION_ARRAYS: usize = 8;
+
+/// One of a family's arrays, for [`fraction_by_arrays`].
 struct Stretch {
+    /// the middle of the array: all of it, or as much as any reading takes
     bases: Vec<u8>,
+    /// the array's length
+    len: usize,
     /// the array's strand on the family's consensus
     strand: bool,
     /// by length read: the cost of the middle of the array against the
@@ -1647,8 +1656,8 @@ struct Stretch {
     own: Vec<(usize, u32)>,
 }
 
-/// A family whose consensus `jc` is 1/k of `hc`'s, read on its founder's
-/// largest array of its unit, `s`: the middle of the array ([`STRETCH`] bases, or two
+/// A family whose consensus `jc` is 1/k of `hc`'s, read on one of its
+/// arrays, `s`: the middle of the array ([`STRETCH`] bases, or two
 /// lengths of `hc` if more) aligned in full to `hc` read circularly, on
 /// either strand ([`crate::align::circular`]). An array shorter than two
 /// lengths of `hc` is not read: a short array may match a stretch inside
@@ -1657,12 +1666,12 @@ struct Stretch {
 /// or more, and the cost no more than against `jc`, the cost, the stretch's
 /// length, and the strand of `jc` against `hc`.
 fn fraction_by_arrays(s: &mut Stretch, jc: &[u8], hc: &[u8], min_identity: f64) -> Option<(u32, usize, bool)> {
-    let n = s.bases.len();
+    let n = s.len;
     if n < 2 * hc.len() {
         return None;
     }
     let want = n.min(STRETCH.max(2 * hc.len()));
-    let at = (n - want) / 2;
+    let at = (s.bases.len() - want) / 2;
     let a = &s.bases[at..at + want];
     let cap = max_cost(want, want, min_identity)?;
     // costs above the cap come back as some cost above it
@@ -1679,6 +1688,33 @@ fn fraction_by_arrays(s: &mut Stretch, jc: &[u8], hc: &[u8], min_identity: f64) 
     let r = circular_within(a, &revcomp(hc), k).0;
     let (ch, sh) = if r < f { (r, false) } else { (f, true) };
     (ch <= k).then_some((ch, want, sh == s.strand))
+}
+
+/// A family whose consensus `jc` is 1/k of `hc`'s, read on its largest
+/// arrays `ss`, largest first ([`fraction_by_arrays`] on each long enough
+/// to read): it fits when those that read as `hc` hold half the bases of
+/// those read or more. A family may hold arrays of a related repeat of
+/// its own length as well as arrays called at part of a longer unit; it
+/// goes with what most of its bases are. The costs and lengths read,
+/// summed over the arrays that fit, and the strand of `jc` against `hc`
+/// from the largest of them. Reading stops once the outcome is settled.
+fn fraction_by_vote(ss: &mut [Stretch], jc: &[u8], hc: &[u8], min_identity: f64) -> Option<(u32, usize, bool)> {
+    let mut rest: usize = ss.iter().filter(|s| s.len >= 2 * hc.len()).map(|s| s.len).sum();
+    let total = rest;
+    let (mut fit, mut cost, mut len, mut strand) = (0usize, 0u32, 0usize, None);
+    for s in ss.iter_mut().filter(|s| s.len >= 2 * hc.len()) {
+        if 2 * fit >= total || 2 * (fit + rest) < total {
+            break;
+        }
+        rest -= s.len;
+        if let Some((c, l, st)) = fraction_by_arrays(s, jc, hc, min_identity) {
+            fit += s.len;
+            cost += c;
+            len += l;
+            strand.get_or_insert(st);
+        }
+    }
+    (total > 0 && 2 * fit >= total).then(|| (cost, len, strand.expect("an array that fits")))
 }
 
 /// A family's way into a larger one ([`match_multiples`]).
@@ -1708,8 +1744,8 @@ impl Join {
 /// [`CompareParams::min_unit`] to [`CompareParams::max_unit`] bp joins the
 /// larger family it fits best among its candidates ([`fold_candidates`])
 /// that have not joined another: at a multiple by its consensus
-/// ([`fold_fit`]), at a fraction by its founder's largest array of its
-/// unit ([`fraction_by_arrays`]; the consensus of a fraction blends the parts
+/// ([`fold_fit`]), at a fraction by its largest arrays
+/// ([`fraction_by_vote`]; the consensus of a fraction blends the parts
 /// of the monomer its copies alternate between). Multiples come before
 /// fractions, then fewer differences per base. Its members move to that
 /// family, each with its own multiple, strand and identity against its
@@ -1729,21 +1765,37 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
     // pairs fitted by consensus and by arrays: how many, and nanoseconds
     let (n_cons, n_arrays) = ([AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]);
     let new_sc = || (Vec::new(), Vec::new());
-    // the largest array of a family's founder whose own unit is the
-    // family's length (within the matching's window): a family may hold
-    // arrays of another unit, which say nothing of its consensus
-    let stretch = |f: &CrossFamily| -> Option<Stretch> {
-        let m = &f.members[0];
-        let inp = &inputs[m.input];
-        let lc = f.consensus.len();
-        let kp = inp.by_fam[m.family]
-            .iter()
-            .map(|&k| &inp.kept[k as usize])
-            .filter(|kp| kp.a.consensus.len().abs_diff(lc) as f64 <= cp.max_len_diff * lc as f64 + 1e-9)
-            .max_by(|a, b| a.a.len().cmp(&b.a.len()).then((b.a.seq, b.a.start).cmp(&(a.a.seq, a.a.start))))?;
-        let mut codes = Vec::new();
-        kp.bases.unpack_into(&mut codes);
-        Some(Stretch { bases: codes, strand: kp.a.strand, own: Vec::new() })
+    // the largest arrays of a family's members whose own unit is their
+    // member's length (within the matching's window; a family may hold
+    // arrays of another unit, which say nothing of its consensus), largest
+    // first (ties to the earlier input, sequence and start), each on the
+    // family's strand; only their middles are kept
+    let wmax = STRETCH.max(2 * cp.max_unit);
+    let stretches = |f: &CrossFamily| -> Vec<Stretch> {
+        let mut v: Vec<(&Kept, usize, bool)> = Vec::new();
+        for m in &f.members {
+            let inp = &inputs[m.input];
+            let lc = inp.fams[m.family].consensus.len();
+            for &k in &inp.by_fam[m.family] {
+                let kp = &inp.kept[k as usize];
+                if kp.a.consensus.len().abs_diff(lc) as f64 <= cp.max_len_diff * lc as f64 + 1e-9 {
+                    v.push((kp, m.input, kp.a.strand == m.strand));
+                }
+            }
+        }
+        v.sort_by(|a, b| b.0.a.len().cmp(&a.0.a.len()).then((a.1, a.0.a.seq, a.0.a.start).cmp(&(b.1, b.0.a.seq, b.0.a.start))));
+        v.truncate(FRACTION_ARRAYS);
+        v.into_iter()
+            .map(|(kp, _, strand)| {
+                let mut codes = Vec::new();
+                kp.bases.unpack_into(&mut codes);
+                let n = codes.len();
+                let keep = n.min(wmax);
+                codes.drain(..(n - keep) / 2);
+                codes.truncate(keep);
+                Stretch { bases: codes, len: n, strand, own: Vec::new() }
+            })
+            .collect()
     };
     // each candidate's way in, best first, ties to the earlier family
     let t1 = Instant::now();
@@ -1752,7 +1804,7 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
         .with_max_len(1)
         .map_init(new_sc, |sc, (j, hosts)| {
             let jc = &fams[j].consensus;
-            let mut arr: Option<Option<Stretch>> = None;
+            let mut arr: Option<Vec<Stretch>> = None;
             let mut v: Vec<(usize, Join)> = Vec::new();
             for h in hosts {
                 let hc = &fams[h].consensus;
@@ -1764,9 +1816,8 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
                     n_cons[0].fetch_add(1, Relaxed);
                     n_cons[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 } else {
-                    if let Some(s) = arr.get_or_insert_with(|| stretch(&fams[j]))
-                        && let Some((cost, len, strand)) = fraction_by_arrays(s, jc, hc, cp.min_identity)
-                    {
+                    let ss = arr.get_or_insert_with(|| stretches(&fams[j]));
+                    if let Some((cost, len, strand)) = fraction_by_vote(ss, jc, hc, cp.min_identity) {
                         let k = folds(jc.len(), hc.len(), cp.max_len_diff)[0];
                         v.push((h, Join { fold: fold_on(jc, hc, k, strand, sc), arrays: Some((cost, len)) }));
                     }
@@ -2848,7 +2899,6 @@ mod tests {
         let mut seq = |n: usize| -> Vec<u8> { crate::seq::encode(&(0..n).map(|_| b"ACGT"[(g.next() % 4) as usize]).collect::<Vec<u8>>()) };
         let m = seq(171);
         let half = m[..85].to_vec();
-        let stretch = |unit: &[u8], n: usize| Stretch { bases: unit.repeat(n), strand: true, own: Vec::new() };
         let (cost, len, strand) = fraction_by_arrays(&mut stretch(&m, 40), &half, &m, 0.7).expect("half of the monomer");
         assert_eq!((cost, len, strand), (0, STRETCH, true));
         let rc = revcomp(&m);
@@ -2860,6 +2910,40 @@ mod tests {
         let mut s = stretch(&u, 100);
         assert_eq!(fraction_by_arrays(&mut s, &u, &long, 0.7), None, "5,000 bp read against the whole unit");
         assert_eq!(s.own, [(STRETCH, 0)]);
+    }
+
+    /// An array of `n` copies of `unit`, all kept.
+    fn stretch(unit: &[u8], n: usize) -> Stretch {
+        let b = unit.repeat(n);
+        Stretch { len: b.len(), bases: b, strand: true, own: Vec::new() }
+    }
+
+    /// A family of half-monomer arrays and arrays of a related repeat of
+    /// the same length (as on clover, where a 169 bp family held both
+    /// halves of a 347 bp satellite's arrays and arrays of a repeat 25%
+    /// from them) goes with what most of its bases are; arrays too short
+    /// to read do not count.
+    #[test]
+    fn a_fraction_goes_with_most_of_its_arrays() {
+        let mut g = Rng(0x5a7e);
+        let base = |g: &mut Rng| b"ACGT"[(g.next() % 4) as usize];
+        let m: Vec<u8> = crate::seq::encode(&(0..171).map(|_| base(&mut g)).collect::<Vec<u8>>());
+        let half = m[..85].to_vec();
+        // the related repeat: a quarter of the half's positions changed
+        let other: Vec<u8> = half.iter().map(|&b| if g.next() % 4 == 3 { (b + 1 + (g.next() % 3) as u8) % 4 } else { b }).collect();
+        let vote = |ss: &mut Vec<Stretch>| fraction_by_vote(ss, &half, &m, 0.7);
+        let (cost, len, strand) = vote(&mut vec![stretch(&m, 40)]).expect("monomer arrays alone");
+        assert_eq!((cost, len, strand), (0, STRETCH, true));
+        assert!(vote(&mut vec![stretch(&other, 80)]).is_none(), "the related repeat alone");
+        // 6,840 bp of the monomer against 5,100 and against 8,500 of the other
+        assert!(vote(&mut vec![stretch(&m, 40), stretch(&other, 60)]).is_some());
+        let mut ss = vec![stretch(&other, 100), stretch(&m, 40)];
+        assert!(vote(&mut ss).is_none());
+        // settled on the first array: the second is not read
+        assert!(ss[1].own.is_empty() && !ss[0].own.is_empty());
+        // too short to read (under two lengths of the monomer): not counted
+        assert!(vote(&mut vec![stretch(&m, 40), stretch(&other, 3), stretch(&other, 2)]).is_some());
+        assert!(vote(&mut vec![stretch(&other, 3)]).is_none());
     }
 
     #[test]
