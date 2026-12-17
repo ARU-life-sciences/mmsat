@@ -457,10 +457,11 @@ fn len_bin(len: usize) -> u8 {
     (16 + (e - 4) * 8 + m).min(255) as u8
 }
 
-/// The length bins a query of length `la` reaches: those of the shortest
-/// and the longest family lengths within the length ratio
-/// ([`within_ratio`], true on one interval of lengths around la).
-fn bin_range(la: usize) -> (u8, u8) {
+/// The shortest and the longest family lengths within the length ratio of
+/// a query of length `la` ([`within_ratio`] is true on that one interval of
+/// lengths around la); the bins it reaches are theirs ([`len_bin`]) and
+/// those between.
+fn len_range(la: usize) -> (usize, usize) {
     let mut hi = (la as f64 * 1.3) as usize;
     while within_ratio(la, hi + 1) {
         hi += 1;
@@ -475,7 +476,7 @@ fn bin_range(la: usize) -> (u8, u8) {
     while lo < la && !within_ratio(la, lo) {
         lo += 1;
     }
-    (len_bin(lo), len_bin(hi))
+    (lo, hi)
 }
 
 /// Block sizes for [`assign_blocks`]: a block holds about [`BLOCK_NEW`]
@@ -555,11 +556,14 @@ fn first_per_family(out: &mut Vec<Cand>) -> Vec<Cand> {
 }
 
 /// Per-thread counters for [`KmerIndex::candidates`]: a counter for every
-/// family, all zero between calls, and the candidates found.
+/// family, all zero between calls, the families counted (its first
+/// entries), a posting list's entries within the length bins (its first
+/// entries), and the candidates found.
 #[derive(Default)]
 struct Scratch {
     counts: Vec<u32>,
     touched: Vec<u32>,
+    sel: Vec<u32>,
     out: Vec<Cand>,
     /// for [`qgrams_exclude`]
     bits: Vec<u64>,
@@ -744,42 +748,58 @@ impl KmerIndex {
         let la = q.len;
         let k = index_k(la);
         let (p7, p4) = (0.7f64.powi(k as i32), 4f64.powi(k as i32));
-        // families outside these bins are outside the length ratio
-        let (blo, bhi) = bin_range(la);
-        let Scratch { counts, touched, out, .. } = sc;
+        // families outside these bins are outside the length ratio, and
+        // within it are those of lengths lo to hi
+        let (lo, hi) = len_range(la);
+        let (blo, span) = (len_bin(lo), len_bin(hi) - len_bin(lo));
+        let Scratch { counts, touched, out, sel, .. } = sc;
         if counts.len() < self.lens.len() {
             counts.resize(self.lens.len(), 0);
         }
+        let counts = &mut counts[..];
         out.clear();
         for (fwd, kmers) in [(true, &q.fwd), (false, &q.rev)] {
+            // families counted so far (the first `nt` of `touched`)
+            let mut nt = 0;
             for &x in kmers {
                 let Some(v) = self.list(k, x) else { continue };
                 if v.total as usize > self.max_post {
                     continue;
                 }
                 // the families from `from` on are the list's tail
-                for (&fi, &b) in v.fams.iter().zip(&v.bins).rev().take_while(|&(&fi, _)| fi as usize >= from) {
-                    if b < blo || b > bhi {
-                        continue;
-                    }
-                    let n = &mut counts[fi as usize];
-                    if *n == 0 {
-                        touched.push(fi);
-                    }
-                    *n += 1;
+                let s = if from == 0 { 0 } else { v.fams.partition_point(|&fi| (fi as usize) < from) };
+                let (fams, bins) = (&v.fams[s..], &v.bins[s..]);
+                // those in the bins, without a branch an entry (whether one
+                // is in them is as good as random)
+                if sel.len() < fams.len() {
+                    sel.resize(fams.len(), 0);
+                }
+                let mut n = 0;
+                for (&fi, &b) in fams.iter().zip(bins) {
+                    sel[n] = fi;
+                    n += (b.wrapping_sub(blo) <= span) as usize;
+                }
+                // counted, each family listed in `touched` when first met
+                if touched.len() < nt + n {
+                    touched.resize(nt + n, 0);
+                }
+                for &fi in &sel[..n] {
+                    let c = &mut counts[fi as usize];
+                    touched[nt] = fi;
+                    nt += (*c == 0) as usize;
+                    *c += 1;
                 }
             }
-            for &fi in touched.iter() {
+            for &fi in &touched[..nt] {
                 let n = std::mem::take(&mut counts[fi as usize]);
                 let lb = self.lens[fi as usize] as usize;
-                if !within_ratio(la, lb) {
+                if lb < lo || lb > hi {
                     continue;
                 }
                 if n as f64 >= floor_shared(p7, p4, la, lb) {
                     out.push((n, fi as usize, fwd));
                 }
             }
-            touched.clear();
         }
         first_per_family(out)
     }
@@ -1792,11 +1812,10 @@ mod tests {
         }
         assert_eq!(len_bin(usize::MAX), 255);
         for la in (0..5000usize).chain([65_535, 1 << 20]) {
-            let (blo, bhi) = bin_range(la);
             let lo = (0..=la).find(|&lb| within_ratio(la, lb)).unwrap();
             let hi = (la..).take_while(|&lb| within_ratio(la, lb)).last().unwrap();
             assert!((lo..=hi).all(|lb| within_ratio(la, lb)), "{la}");
-            assert_eq!((blo, bhi), (len_bin(lo), len_bin(hi)), "{la}");
+            assert_eq!(len_range(la), (lo, hi), "{la}");
         }
     }
 
@@ -1953,7 +1972,7 @@ mod tests {
                     }
                 }
             }
-            assert!(sc.counts.iter().all(|&n| n == 0) && sc.touched.is_empty());
+            assert!(sc.counts.iter().all(|&n| n == 0));
         }
         // the searches found candidates, often more than are kept (and more
         // than twice as many), and the newest family was often one
