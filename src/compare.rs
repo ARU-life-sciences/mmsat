@@ -1283,32 +1283,31 @@ fn cand_order(a: &Cand, b: &Cand) -> std::cmp::Ordering {
     b.0.cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
-/// Shared k-mers counted per strand, for [`count_cands`].
+/// Shared k-mers counted per strand, for [`count_cands`]: forward in the
+/// low half of each count, reverse in the high half.
 #[derive(Default)]
 struct Counter {
-    fwd: Vec<u32>,
-    rev: Vec<u32>,
+    n: Vec<u64>,
     touched: Vec<u32>,
 }
 
+/// What a hit adds to a [`Counter`]'s count, by strand.
+const FWD: u64 = 1;
+const REV: u64 = 1 << 32;
+
 impl Counter {
     fn reserve(&mut self, n: usize) {
-        if self.fwd.len() < n {
-            self.fwd.resize(n, 0);
-            self.rev.resize(n, 0);
+        if self.n.len() < n {
+            self.n.resize(n, 0);
         }
     }
 
-    fn hit(&mut self, r: u32, fwd: bool) {
-        let (f, b) = (&mut self.fwd[r as usize], &mut self.rev[r as usize]);
-        if *f == 0 && *b == 0 {
+    fn hit(&mut self, r: u32, add: u64) {
+        let c = &mut self.n[r as usize];
+        if *c == 0 {
             self.touched.push(r);
         }
-        if fwd {
-            *f += 1;
-        } else {
-            *b += 1;
-        }
+        *c += add;
     }
 
     /// (most shared on either strand, index, whether the forward strand
@@ -1319,7 +1318,8 @@ impl Counter {
             .iter()
             .map(|&r| {
                 let r = r as usize;
-                let (f, b) = (std::mem::take(&mut self.fwd[r]), std::mem::take(&mut self.rev[r]));
+                let c = std::mem::take(&mut self.n[r]);
+                let (f, b) = (c as u32, (c >> 32) as u32);
                 (f.max(b), r, f >= b)
             })
             .collect();
@@ -1368,14 +1368,14 @@ fn count_cands(
     cn.reserve(reps.len());
     cb.reserve(pos);
     let table = tables.iter().find(|t| t.0 == q.k).map(|t| &t.1);
-    for (fwd, km) in [(true, &q.kf), (false, &q.kr)] {
+    for (add, km) in [(FWD, &q.kf), (REV, &q.kr)] {
         for &x in km.iter() {
             if let Some(v) = index.list(q.k, x) {
                 if v.len() > index.max_post {
                     continue;
                 }
                 for &r in v {
-                    cn.hit(r, fwd);
+                    cn.hit(r, add);
                 }
             }
             if let Some(t) = table {
@@ -1384,7 +1384,7 @@ fn count_cands(
                     if y != x || i as usize >= pos {
                         break;
                     }
-                    cb.hit(i, fwd);
+                    cb.hit(i, add);
                 }
             }
         }
