@@ -14,9 +14,12 @@ use std::time::Instant;
 
 pub const COMPARE_LONG: &str = "Compare tandem repeats across genomes, haplotypes or subgenomes.\n\n\
 Runs `mmsat find` on each input in turn (same detectors and settings), matches families across \
-inputs (circular identity over every rotation and both strands, at least 0.7, lengths within 15%), \
-then, for every family of 50 to 5,000 bp found in two groups or more, aligns every copy to the \
-shared consensus and compares the groups: diversity within each (between sequences), divergence \
+inputs (circular identity over every rotation and both strands, at least 0.7, lengths within 15%; \
+a family whose consensus is k times another's joins it when it matches that consensus repeated k \
+times, and one whose consensus is 1/k of another's when its largest array reads as that consensus, \
+at least 0.7 and as well as its own), then, for every family of 50 to 5,000 bp \
+found in two groups or more, aligns every copy to the shared consensus (a copy of k monomers gives k, \
+k copies of 1/k give one) and compares the groups: diversity within each (between sequences), divergence \
 between them (d_xy, net divergence, F_ST), each group's consensus, nearest relatives at home and in \
 the other group, a call (homogenised, separate, takeover, partial or few) and runs of monomers \
 copied between the groups recently (exchange).\n\n\
@@ -101,6 +104,10 @@ pub struct CompareArgs {
     /// Families with longer consensuses are not analysed (bp)
     #[arg(long, default_value_t = 5_000, help_heading = "Comparing")]
     max_unit: usize,
+    /// Keep apart families whose consensus is k times another's (a higher-order repeat unit) or
+    /// 1/k of it; by default they join it and their copies are analysed as its monomers
+    #[arg(long, help_heading = "Comparing")]
+    no_multiples: bool,
     /// Monomers per group and family whose nearest relatives are looked for
     #[arg(long, default_value_t = 500, help_heading = "Comparing")]
     sample: usize,
@@ -195,6 +202,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         max_len_diff: a.match_len_diff,
         min_unit: a.min_unit,
         max_unit: a.max_unit,
+        multiples: !a.no_multiples,
         sample: a.sample,
         private_ratio: a.private_ratio,
         private_add: a.private_add,

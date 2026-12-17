@@ -4,7 +4,7 @@
 //! the other's (takeover); a family in one group only; a complete
 //! takeover told apart by a third group; one input split into groups.
 
-use mmsat::compare::{Call, CompareParams, Comparer, Comparison};
+use mmsat::compare::{Call, CompareParams, Comparer, Comparison, Multiple};
 use mmsat::{Params, Sequence};
 
 struct Rng(u64);
@@ -389,4 +389,150 @@ fn call_accuracy_over_replicates() {
             }
         }
     }
+}
+
+/// An array of `copies` copies of a higher-order repeat unit made of
+/// `types` (each copy 1% from them), between random flanks.
+fn hor_chromosome(r: &mut Rng, types: &[Vec<u8>], copies: usize) -> Vec<u8> {
+    let mut s = r.seq(3000);
+    for _ in 0..copies {
+        for t in types {
+            let c = r.subst(t, 10);
+            s.extend(c);
+        }
+    }
+    s.extend(r.seq(3000));
+    s
+}
+
+/// Monomer types of a higher-order repeat: each 20% from `m`, so that
+/// `find` calls the array at the unit's length, not the monomer's.
+fn hor_types(r: &mut Rng, m: &[u8], k: usize) -> Vec<Vec<u8>> {
+    (0..k).map(|_| r.subst(m, 200)).collect()
+}
+
+/// An array of `copies` copies of `unit` (1% apart), between random flanks.
+fn plain_chromosome(r: &mut Rng, unit: &[u8], copies: usize) -> Vec<u8> {
+    let mut s = r.seq(3000);
+    for _ in 0..copies {
+        let c = r.mutate(unit, 10);
+        s.extend(c);
+    }
+    s.extend(r.seq(3000));
+    s
+}
+
+/// Each group's monomers in family `fi` against its arrays' lengths: an
+/// array of n consensus lengths gives n monomers, or n + 1 when the shared
+/// consensus starts inside a copy, whatever its own copies' length (a copy
+/// of k monomers gives k, k copies of 1/k give one). One copy of k
+/// monomers a monomer would be k − 1 short.
+fn monomers_fit_lengths(c: &Comparison, fi: usize) {
+    let l = c.families[fi].consensus.len() as f64;
+    for s in c.group_stats.iter().filter(|s| s.family == fi) {
+        let arrays: Vec<&mmsat::compare::CrossArray> = c.arrays.iter().filter(|a| a.family == fi && a.group == s.group).collect();
+        let want: f64 = arrays.iter().map(|a| (a.end - a.start) as f64 / l).sum();
+        let detail: Vec<String> = arrays.iter().map(|a| format!("{}-{} {:?} x{}", a.start, a.end, a.multiple, a.copies)).collect();
+        assert!(
+            (s.monomers as f64 - want).abs() <= 1.5 * arrays.len() as f64,
+            "group {}: {} monomers for {want:.1} consensus lengths: {detail:?}",
+            c.groups[s.group],
+            s.monomers
+        );
+    }
+}
+
+/// The input names, consensus lengths in monomers and multiples of a
+/// family's members, sorted.
+fn member_multiples(c: &Comparison, fi: usize) -> Vec<(String, usize, Multiple)> {
+    let mut v: Vec<(String, usize, Multiple)> = c.families[fi]
+        .members
+        .iter()
+        .map(|m| (c.inputs[m.input].name.clone(), (m.cons_len as f64 / UNIT as f64).round() as usize, m.multiple))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Arrays that `find` calls at a higher-order repeat unit of 2, 7, 8 or 12
+/// monomers join the monomer's family, each input family at its own
+/// multiple, and their copies are analysed as monomers of the shared
+/// consensus. The 7- and 8-monomer families are within 15% of each other
+/// and match as one family first; the 7-monomer one is still projected as
+/// 7 monomers a copy, not 8. Unrelated satellites of twice and half the
+/// monomer's length stay apart.
+#[test]
+fn hor_arrays_join_their_monomer_family_at_their_multiple() {
+    let mut r = Rng(0x40_0021);
+    let m = r.seq(UNIT);
+    let (t2, t12, t8) = (hor_types(&mut r, &m, 2), hor_types(&mut r, &m, 12), hor_types(&mut r, &m, 8));
+    let t7 = t8[..7].to_vec();
+    let (other2, other_half) = (r.seq(2 * UNIT), r.seq(UNIT / 2));
+    let ga = vec![
+        chromosome(&mut r, &m),
+        chromosome(&mut r, &m),
+        chromosome(&mut r, &m),
+        hor_chromosome(&mut r, &t2, 30),
+        hor_chromosome(&mut r, &t12, 8),
+        hor_chromosome(&mut r, &t7, 10),
+        plain_chromosome(&mut r, &other2, 30),
+        plain_chromosome(&mut r, &other_half, 80),
+    ];
+    let gb = vec![
+        chromosome(&mut r, &m),
+        chromosome(&mut r, &m),
+        chromosome(&mut r, &m),
+        hor_chromosome(&mut r, &t2, 30),
+        hor_chromosome(&mut r, &t8, 10),
+        plain_chromosome(&mut r, &other2, 30),
+        plain_chromosome(&mut r, &other_half, 80),
+    ];
+    let (ga, gb) = (named("A", ga), named("B", gb));
+    let run = |cp: &CompareParams, inputs: &[(&str, &Vec<Sequence>)]| {
+        let mut c = Comparer::new(Params::default(), cp.clone());
+        for (name, seqs) in inputs {
+            let g = name.to_string();
+            c.add_sequences(name, seqs, |_| Some(g.clone()));
+        }
+        c.finish()
+    };
+    let cp = CompareParams { exchange: None, ..CompareParams::default() };
+    let c = run(&cp, &[("A", &ga), ("B", &gb)]);
+    let x = &c.families[0];
+    assert!((165..=177).contains(&x.consensus.len()) && x.analysed, "the monomer's family first: {}", x.consensus.len());
+    let want: Vec<(String, usize, Multiple)> = [("A", 1, 1), ("A", 2, 2), ("A", 7, 7), ("A", 12, 12), ("B", 1, 1), ("B", 2, 2), ("B", 8, 8)]
+        .into_iter()
+        .map(|(i, l, k)| (i.to_string(), l, Multiple::Times(k)))
+        .collect();
+    assert_eq!(member_multiples(&c, 0), want, "{:#?}", x.members);
+    assert!(x.members.iter().all(|m| m.identity >= 0.7), "{:#?}", x.members);
+    // every array, at its multiple, in the analysis
+    let ks: Vec<Multiple> = c.arrays.iter().filter(|a| a.family == 0).map(|a| a.multiple).collect();
+    for k in [1, 2, 7, 8, 12] {
+        assert!(ks.contains(&Multiple::Times(k)), "{ks:?}");
+    }
+    monomers_fit_lengths(&c, 0);
+    // without multiples: the 7- and 8-monomer families are one family
+    // (within 15% of each other), the others apart from the monomer's
+    let one = run(&CompareParams { multiples: false, ..cp.clone() }, &[("A", &ga), ("B", &gb)]);
+    assert_eq!(member_multiples(&one, 0), [("A".to_string(), 1, Multiple::ONE), ("B".to_string(), 1, Multiple::ONE)]);
+    let f78 = one.families.iter().position(|f| f.members.iter().any(|m| m.cons_len.abs_diff(7 * UNIT) < 30)).expect("the 7-monomer family");
+    assert_eq!(member_multiples(&one, f78).iter().map(|x| x.1).collect::<Vec<_>>(), [7, 8]);
+    // the copies of the joined families count as monomers
+    let joined: usize = one.families.iter().filter(|f| f.members.iter().all(|m| m.cons_len > 300 && m.cons_len < 2500)).map(|f| f.total().copies).sum();
+    assert!(x.total().copies > one.families[0].total().copies + 2 * joined, "{} {}", x.total().copies, one.families[0].total().copies);
+    // the unrelated satellites stay apart, in both groups
+    for l in [2 * UNIT, UNIT / 2] {
+        let f = c.families.iter().find(|f| f.consensus.len().abs_diff(l) < 10).unwrap_or_else(|| panic!("the unrelated {l} bp family"));
+        assert!(f.members.iter().all(|m| m.multiple == Multiple::ONE) && f.n_groups() == 2 && f.analysed, "{:#?}", f.members);
+    }
+    // the same with the inputs the other way round, and on one thread
+    let swapped = run(&cp, &[("B", &gb), ("A", &ga)]);
+    assert_eq!(member_multiples(&swapped, 0), want);
+    let cp = CompareParams { exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..cp };
+    let on = |n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| tables(&run(&cp, &[("A", &ga), ("B", &gb)])))
+    };
+    assert_eq!(on(1), on(4));
 }
