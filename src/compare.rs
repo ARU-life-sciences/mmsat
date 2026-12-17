@@ -1031,6 +1031,7 @@ struct Scratch {
     bb: Vec<u8>,
     rb: Vec<u8>,
     cand: Vec<(u32, usize)>,
+    ends: Vec<u32>,
 }
 
 /// Least circular edit distance of `a` to `b` (`pa`, `pra`: `a` and its
@@ -1039,8 +1040,10 @@ struct Scratch {
 /// finds the least such r. As there, a scan of the reversed `a` over the reversed doubled
 /// `b` bounds every rotation from below (the least cost of `a` against
 /// any stretch starting there), and rotations are aligned in order of
-/// bound while it is under the best cost; here both scans stop at the
-/// best cost found so far.
+/// bound while it is under the best cost; here, when more than two
+/// rotations are left, a scan of `a` over the doubled `b` bounds them from
+/// the other end too (the least cost against any stretch ending where the
+/// rotation ends), and every scan stops at k or the best cost found so far.
 fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<u32> {
     let (la, l) = (pa.m, b.len());
     if l == 0 {
@@ -1050,7 +1053,7 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
     if floor > k {
         return None;
     }
-    let Scratch { cols, bb, rb, cand } = sc;
+    let Scratch { cols, bb, rb, cand, ends } = sc;
     // bb = b + b[..l-1]: every rotation is bb[r..r + l]
     bb.clear();
     bb.extend_from_slice(b);
@@ -1068,6 +1071,24 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
         }
         true
     });
+    if cand.len() > 2 {
+        // a bound from the other end too: the cost of a to any piece of bb
+        // that ends where rotation r ends
+        ends.clear();
+        ends.resize(l, u32::MAX);
+        pa.scan(bb, k, false, cols, |j, c| {
+            if let Some(c) = c
+                && j + 1 >= l
+            {
+                ends[j + 1 - l] = c;
+            }
+            true
+        });
+        cand.retain_mut(|(lb, r)| {
+            *lb = (*lb).max(ends[*r]);
+            *lb <= k
+        });
+    }
     cand.sort_unstable();
     let global = |r: usize, t: u32, cols: &mut Cols| -> Option<u32> {
         let mut cost = None;
