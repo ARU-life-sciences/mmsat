@@ -1056,7 +1056,8 @@ fn assign_blocks(
     }
     index.crossed.clear();
     let scratches = Scratches::new();
-    let (tally, tally_ahead, tally_spec) = (Tally::new(), Tally::new(), Tally::new());
+    let (tally, tally_ahead, tally_spec, tally_redo) = (Tally::new(), Tally::new(), Tally::new(), Tally::new());
+    let (mut t_redo, mut n_kept) = (std::time::Duration::ZERO, 0usize);
     let (mut t_spec, mut n_spec, mut n_spec_fits, mut n_founded_spec, mut n_founded_other) = (std::time::Duration::ZERO, 0usize, 0usize, 0usize, 0usize);
     let timing = crate::timing::on();
     let (mut t_par, mut n_redo, mut n_merge) = (std::time::Duration::ZERO, 0usize, 0usize);
@@ -1145,10 +1146,35 @@ fn assign_blocks(
                 n_refit += n;
                 best
             } else if index.reads_crossed(&q) {
+                // a list it reads grew past the longest followed in the
+                // block: its candidates searched again, with the fits worked
+                // out before (on the families before the block, and ahead
+                // on those founded in it) kept, the others worked out up to
+                // the best identity among those
                 n_redo += 1;
+                let t2 = std::time::Instant::now();
                 let all = index.candidates(&q, 0, &mut sc);
-                let fits: Vec<Fit> = all.par_iter().map(|&(_, fi, fwd)| fit_from(&c, &rc, &fams[fi].consensus, min_identity, fwd)).collect();
-                best_fit(all.iter().map(|x| x.1).zip(fits))
+                let mine = &ahead[bi];
+                let known: Vec<Option<Fitted>> =
+                    all.iter().map(|x| cands.iter().position(|y| y.1 == x.1).map(|i| fits[i]).or_else(|| mine.iter().find(|y| y.0 == x.1).map(|y| y.1))).collect();
+                n_kept += known.iter().flatten().count();
+                let floor = known
+                    .iter()
+                    .filter_map(|f| match f {
+                        Some(Fitted::Done(Some((id, _, _)))) => Some(*id),
+                        _ => None,
+                    })
+                    .max_by(f64::total_cmp);
+                let qg = QGrams::new(&c, &rc);
+                let fits: Vec<(usize, Fitted)> = all
+                    .par_iter()
+                    .zip(&known)
+                    .map(|(x, f)| (x.1, f.unwrap_or_else(|| fit_floored(&c, &rc, &qg, &fams[x.1].consensus, floor, min_identity, x.2, &mut scratches.get().bits, &tally_redo))))
+                    .collect();
+                let (best, n) = best_fitted(&c, &rc, &fits, fams, min_identity);
+                n_refit += n;
+                t_redo += t2.elapsed();
+                best
             } else {
                 // old candidates with their fits, and the families founded
                 // in this block, merged in candidate order
@@ -1297,14 +1323,18 @@ fn assign_blocks(
             tally_spec.sum(2)
         ));
         crate::timing::line(format_args!(
-            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits; at founding: {} in full, {} up to a floor, {} ruled out); {n_blocks} blocks",
+            "families: in order {:.2}s, of which new candidates and fits {:.2}s ({n_newfits} fits, {n_missed} not worked out ahead), founding {:.2}s, fits ahead {:.2}s ({n_ahead} fits; at founding: {} in full, {} up to a floor, {} ruled out), candidates searched again {:.2}s ({n_redo} arrays, {n_kept} fits kept; {} in full, {} up to a floor, {} ruled out); {n_blocks} blocks",
             t_ser.as_secs_f64(),
             t_new.as_secs_f64(),
             t_found.as_secs_f64(),
             t_ahead.as_secs_f64(),
             tally_ahead.sum(0),
             tally_ahead.sum(1),
-            tally_ahead.sum(2)
+            tally_ahead.sum(2),
+            t_redo.as_secs_f64(),
+            tally_redo.sum(0),
+            tally_redo.sum(1),
+            tally_redo.sum(2)
         ));
     }
     (n_merge, n_redo, n_founded_spec, n_founded_other)
