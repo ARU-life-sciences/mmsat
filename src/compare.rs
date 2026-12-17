@@ -1032,6 +1032,7 @@ struct Scratch {
     rb: Vec<u8>,
     cand: Vec<(u32, usize)>,
     ends: Vec<u32>,
+    near: Vec<u32>,
 }
 
 /// Least circular edit distance of `a` to `b` (`pa`, `pra`: `a` and its
@@ -1043,7 +1044,8 @@ struct Scratch {
 /// bound while it is under the best cost; here, when more than two
 /// rotations are left, a scan of `a` over the doubled `b` bounds them from
 /// the other end too (the least cost against any stretch ending where the
-/// rotation ends), and every scan stops at k or the best cost found so far.
+/// rotation ends), every scan stops at k or the best cost found so far
+/// (plus some slack), and a rotation's cost also bounds its neighbours'.
 fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<u32> {
     let (la, l) = (pa.m, b.len());
     if l == 0 {
@@ -1053,7 +1055,7 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
     if floor > k {
         return None;
     }
-    let Scratch { cols, bb, rb, cand, ends } = sc;
+    let Scratch { cols, bb, rb, cand, ends, near } = sc;
     // bb = b + b[..l-1]: every rotation is bb[r..r + l]
     bb.clear();
     bb.extend_from_slice(b);
@@ -1100,29 +1102,68 @@ fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<
         });
         cost
     };
+    // Rotating by one step changes the cost by at most 2 (a base deleted
+    // at one end and inserted at the other), so a rotation's cost v bounds
+    // those d steps away from below by v - 2d. Each rotation is aligned up
+    // to the cost that matters plus some slack, so that when its cost is
+    // well above that, it rules out its neighbours too.
+    let slack = |t: u32| (t / 8).clamp(32, 256);
+    // the cost of rotation r: exact when at most u, else u + 1
+    let cost_of = |r: usize, u: u32, cols: &mut Cols| global(r, u, cols).unwrap_or(u + 1);
+    near.clear();
+    near.resize(l, 0);
     let mut best: Option<u32> = None;
     for (i, &(lb, r)) in cand.iter().enumerate() {
         if best.is_some_and(|c| lb >= c) {
             break;
         }
+        // the costs that matter: up to t
+        let t = best.map_or(k, |c| c - 1);
+        if near[r] > t {
+            continue;
+        }
         if i >= 2 && cand.len() - i > 8 && la * l >= 1 << 20 {
             // many long rotations left (repeats within the consensus): on
             // all threads, each up to the best cost found by any
-            let bound = std::sync::atomic::AtomicU32::new(best.unwrap_or(u32::MAX));
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            let bound = AtomicU32::new(best.unwrap_or(u32::MAX));
+            let near: Vec<AtomicU32> = near.iter().map(|&x| AtomicU32::new(x)).collect();
             cand[i..].par_iter().with_max_len(1).for_each_init(Cols::default, |cols, &(lb, r)| {
-                let cur = bound.load(std::sync::atomic::Ordering::Relaxed);
+                let cur = bound.load(Relaxed);
                 if cur != u32::MAX && lb >= cur {
                     return;
                 }
-                if let Some(c) = global(r, if cur == u32::MAX { k } else { cur - 1 }, cols) {
-                    bound.fetch_min(c, std::sync::atomic::Ordering::Relaxed);
+                let t = if cur == u32::MAX { k } else { cur - 1 };
+                if near[r].load(Relaxed) > t {
+                    return;
+                }
+                let v = cost_of(r, t + slack(t), cols);
+                if v <= t {
+                    bound.fetch_min(v, Relaxed);
+                }
+                for d in 1..=l / 2 {
+                    let x = v.saturating_sub(2 * d as u32);
+                    if x <= t {
+                        break;
+                    }
+                    near[(r + d) % l].fetch_max(x, Relaxed);
+                    near[(r + l - d) % l].fetch_max(x, Relaxed);
                 }
             });
             let b = bound.into_inner();
             return (b != u32::MAX).then_some(b);
         }
-        if let Some(c) = global(r, best.map_or(k, |c| c - 1), cols) {
-            best = Some(c);
+        let v = cost_of(r, t + slack(t), cols);
+        if v <= t {
+            best = Some(v);
+        }
+        for d in 1..=l / 2 {
+            let x = v.saturating_sub(2 * d as u32);
+            if x <= t {
+                break;
+            }
+            near[(r + d) % l] = near[(r + d) % l].max(x);
+            near[(r + l - d) % l] = near[(r + l - d) % l].max(x);
         }
     }
     best
@@ -2548,12 +2589,14 @@ mod tests {
             }
         }
         // long consensuses of near-copies of a monomer (a higher-order
-        // repeat): many rotations within reach, aligned on all threads
-        for t in 0..12 {
-            let mono = g.bases(171);
-            let n = 7 + g.below(3) as usize;
+        // repeat, or a short unit over and over): many rotations within
+        // reach, aligned on all threads, and many ruled out by a neighbour
+        for t in 0..16 {
+            let unit = [171, 31, 7, 171][t % 4];
+            let mono = g.bases(unit);
+            let n = (1200 + g.below(300) as usize) / unit;
             let a: Vec<u8> = (0..n).flat_map(|_| g.variant(&mono, 2)).collect();
-            let pct = [3, 12, 25][t % 3];
+            let pct = [3, 12, 25, 30][t % 3 + t / 12];
             let b = g.variant(&a, pct);
             let ra: Vec<u8> = a.iter().rev().copied().collect();
             let (pa, pra) = (Pat::new(&a), Pat::new(&ra));
