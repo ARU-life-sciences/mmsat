@@ -104,14 +104,13 @@
 //! too recently for the copies to have diverged. Only pairs between groups
 //! are compared.
 
-use crate::align::{Profile, max_cost};
+use crate::align::max_cost;
 use crate::analyses::{self, Analyses, ArrayDivergence};
 use crate::array::{Array, Detector};
 use crate::engine::{Engine, Params, Report};
 use crate::hor_pairs::{self, DELETED, HorPairParams, MonomerSet, UNKNOWN};
 use crate::packed::Packed;
 use crate::seq::{Sequence, decode, revcomp};
-use crate::templates::circular_distance_with;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -799,12 +798,16 @@ fn mem() -> String {
 // ---------------------------------------------------------------------
 // Matching families across inputs
 
-/// Families sharing a block are matched on all threads.
+/// Families sharing a block are matched on all threads; whether a k-mer's
+/// posting list is too long to follow is decided as the block starts.
 const BLOCK: usize = 256;
 /// Candidate founders aligned per family.
 const MAX_CAND: usize = 32;
 /// Longest k-mer posting list followed.
 const MAX_POST: usize = 5_000;
+/// Fits a family may have, ahead of founding, on the families earlier in
+/// its block that look like founding one ([`place`]).
+const SPEC_FITS: usize = 4;
 
 fn index_k(len: usize) -> usize {
     match len {
@@ -845,16 +848,22 @@ fn kmer_floor(la: usize, lb: usize, k: usize) -> u32 {
     (0.5 * expect).floor().min((2.0 * random + 1.0).ceil()).max(1.0) as u32
 }
 
+/// Whether a query of length `lq` may match a founder of length `lr`.
+fn in_window(lq: usize, lr: usize, cp: &CompareParams) -> bool {
+    lq.abs_diff(lr) as f64 <= cp.max_len_diff * lr as f64 + 1e-9
+}
+
 /// A family consensus prepared for matching.
 struct Query {
     len: usize,
     k: usize,
     kf: Vec<u32>,
     kr: Vec<u32>,
-    pf: Profile,
-    prf: Profile,
-    pr: Profile,
-    prr: Profile,
+    /// the consensus, its reverse, its reverse complement and that reversed
+    pf: Pat,
+    prf: Pat,
+    pr: Pat,
+    prr: Pat,
 }
 
 impl Query {
@@ -867,60 +876,345 @@ impl Query {
             k,
             kf: circ_kmers(c, k),
             kr: circ_kmers(&rc, k),
-            pf: Profile::new(c),
-            prf: Profile::new(&rev(c)),
-            pr: Profile::new(&rc),
-            prr: Profile::new(&rev(&rc)),
+            pf: Pat::new(c),
+            prf: Pat::new(&rev(c)),
+            pr: Pat::new(&rc),
+            prr: Pat::new(&rev(&rc)),
         }
     }
 }
 
 /// A founder: its consensus and k-mers for the tables it is in.
+#[derive(Default)]
 struct Rep {
     cons: Vec<u8>,
     /// (k, sorted k-mers)
     kmers: Vec<(usize, Vec<u32>)>,
 }
 
-/// Scratch for [`circular_distance_with`].
-type Scratch = (Vec<u32>, Vec<(u32, usize)>);
+impl Rep {
+    fn new(cons: &[u8], cp: &CompareParams) -> Self {
+        Self { kmers: rep_kmers(cons, cp), cons: cons.to_vec() }
+    }
+}
+
+/// A pattern for bit-parallel unit-cost alignment (Myers 1999, in
+/// Hyyrö's blocks of 64 rows) with Ukkonen's cut-off, as
+/// [`crate::align::search_within`] has it: when only costs up to k matter,
+/// each column works out the blocks down to the one holding the last row
+/// within k (it moves down at most one row a column), and the rows below
+/// stand in as rising by one a row. A cell within k comes out exact (the
+/// path to it only crosses cells within k), any other above k. Anchored,
+/// the blocks whose rows all lie more than k above the diagonal are
+/// dropped too (a cell there costs at least its distance from the
+/// diagonal, more as the columns go on), and the block below them reads
+/// the row above as rising by one a column: no lower than it is, so again
+/// a cell within k comes out exact.
+struct Pat {
+    m: usize,
+    w: usize,
+    /// match bits by code, A, C, G, T, then N (none)
+    peq: Vec<u64>,
+    high: u64,
+}
+
+impl Pat {
+    fn new(p: &[u8]) -> Self {
+        let m = p.len();
+        let w = m.div_ceil(64).max(1);
+        let mut peq = vec![0u64; 5 * w];
+        for (i, &c) in p.iter().enumerate() {
+            if c < 4 {
+                peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let high = if m == 0 { 1 } else { 1u64 << ((m - 1) % 64) };
+        Self { m, w, peq, high }
+    }
+
+    /// All of the pattern against `text`, from its start (`anchored`) or
+    /// from anywhere: `each(j, cost)` for each end j (0-based) in turn, the
+    /// least cost when at most `k`, otherwise None; stops when `each`
+    /// returns false, or when anchored and every row is above k (no later
+    /// cell can come back within k).
+    fn scan(&self, text: &[u8], k: u32, anchored: bool, cols: &mut Cols, mut each: impl FnMut(usize, Option<u32>) -> bool) {
+        let (m, w) = (self.m, self.w);
+        if m == 0 {
+            for j in 0..text.len() {
+                let c = if anchored { j as u32 + 1 } else { 0 };
+                if !each(j, (c <= k).then_some(c)) {
+                    return;
+                }
+            }
+            return;
+        }
+        let rows = |b: usize| if b + 1 == w { m - 64 * b } else { 64 };
+        let k = k as i64;
+        let Cols { pv, mv, score } = cols;
+        pv.clear();
+        pv.resize(w, !0);
+        mv.clear();
+        mv.resize(w, 0);
+        // the cost at each block's last row (column 0: the row's index)
+        score.clear();
+        score.extend((0..w).map(|b| (64 * b + rows(b)) as i64));
+        // the blocks computed, from x to the one holding row min(k, m)
+        let (mut x, mut y) = (0, ((k.min(m as i64).max(1) - 1) / 64) as usize);
+        let hin0 = i32::from(anchored);
+        for (j, &c) in text.iter().enumerate() {
+            // the last row within k may move into the next block
+            if y + 1 < w && score[y] <= k {
+                y += 1;
+                pv[y] = !0;
+                mv[y] = 0;
+                score[y] = score[y - 1] + rows(y) as i64;
+            }
+            let eq = &self.peq[c.min(4) as usize * w..];
+            let mut hin = hin0;
+            for b in x..=y {
+                let e = eq[b];
+                let (p, mm) = (pv[b], mv[b]);
+                let xv = e | mm;
+                let eh = if hin < 0 { e | 1 } else { e };
+                let xh = ((eh & p).wrapping_add(p) ^ p) | eh;
+                let mut ph = mm | !(xh | p);
+                let mut mh = p & xh;
+                let top = if b + 1 == w { self.high } else { 1u64 << 63 };
+                let hout = if ph & top != 0 {
+                    1
+                } else if mh & top != 0 {
+                    -1
+                } else {
+                    0
+                };
+                ph <<= 1;
+                mh <<= 1;
+                if hin > 0 {
+                    ph |= 1;
+                } else if hin < 0 {
+                    mh |= 1;
+                }
+                pv[b] = mh | !(xv | ph);
+                mv[b] = ph & xv;
+                score[b] += hout as i64;
+                hin = hout;
+            }
+            // drop the last block while all its rows are above k
+            while y > x && score[y] - (rows(y) as i64 - 1) > k {
+                y -= 1;
+            }
+            let cost = (y + 1 == w && score[y] <= k).then_some(score[y] as u32);
+            if !each(j, cost) || (anchored && y == x && score[y] - (rows(y) as i64 - 1) > k) {
+                return;
+            }
+            // anchored, drop the first block while its last row is more
+            // than k above the diagonal of the next column
+            while anchored && x < y && (64 * x + 64) as i64 + k < j as i64 + 1 {
+                x += 1;
+            }
+        }
+    }
+}
+
+/// Scratch for [`Pat::scan`] and [`circ_cost`].
+#[derive(Default)]
+struct Cols {
+    pv: Vec<u64>,
+    mv: Vec<u64>,
+    score: Vec<i64>,
+}
+
+/// Scratch for [`fit`].
+#[derive(Default)]
+struct Scratch {
+    cols: Cols,
+    bb: Vec<u8>,
+    rb: Vec<u8>,
+    cand: Vec<(u32, usize)>,
+    ends: Vec<u32>,
+    near: Vec<u32>,
+}
+
+/// Least circular edit distance of `a` to `b` (`pa`, `pra`: `a` and its
+/// reverse), min over rotations r of edit(a, rotate(b, r)), when at most
+/// `k`: as [`crate::templates::circular_distance`] gives it, which also
+/// finds the least such r. As there, a scan of the reversed `a` over the reversed doubled
+/// `b` bounds every rotation from below (the least cost of `a` against
+/// any stretch starting there), and rotations are aligned in order of
+/// bound while it is under the best cost; here, when more than two
+/// rotations are left, a scan of `a` over the doubled `b` bounds them from
+/// the other end too (the least cost against any stretch ending where the
+/// rotation ends), every scan stops at k or the best cost found so far
+/// (plus some slack), and a rotation's cost also bounds its neighbours'.
+fn circ_cost(pa: &Pat, pra: &Pat, b: &[u8], k: u32, sc: &mut Scratch) -> Option<u32> {
+    let (la, l) = (pa.m, b.len());
+    if l == 0 {
+        return (la as u32 <= k).then_some(la as u32);
+    }
+    let floor = la.abs_diff(l) as u32;
+    if floor > k {
+        return None;
+    }
+    let Scratch { cols, bb, rb, cand, ends, near } = sc;
+    // bb = b + b[..l-1]: every rotation is bb[r..r + l]
+    bb.clear();
+    bb.extend_from_slice(b);
+    bb.extend_from_slice(&b[..l - 1]);
+    rb.clear();
+    rb.extend(bb.iter().rev());
+    // the bound of rotation r: the cost at reversed end n - r
+    let n = bb.len();
+    cand.clear();
+    pra.scan(rb, k, false, cols, |j, c| {
+        if let Some(c) = c
+            && j + 1 >= l
+        {
+            cand.push((c.max(floor), n - 1 - j));
+        }
+        true
+    });
+    if cand.len() > 2 {
+        // a bound from the other end too: the cost of a to any piece of bb
+        // that ends where rotation r ends
+        ends.clear();
+        ends.resize(l, u32::MAX);
+        pa.scan(bb, k, false, cols, |j, c| {
+            if let Some(c) = c
+                && j + 1 >= l
+            {
+                ends[j + 1 - l] = c;
+            }
+            true
+        });
+        cand.retain_mut(|(lb, r)| {
+            *lb = (*lb).max(ends[*r]);
+            *lb <= k
+        });
+    }
+    cand.sort_unstable();
+    let global = |r: usize, t: u32, cols: &mut Cols| -> Option<u32> {
+        let mut cost = None;
+        pa.scan(&bb[r..r + l], t, true, cols, |j, c| {
+            if j + 1 == l {
+                cost = c;
+            }
+            true
+        });
+        cost
+    };
+    // Rotating by one step changes the cost by at most 2 (a base deleted
+    // at one end and inserted at the other), so a rotation's cost v bounds
+    // those d steps away from below by v - 2d. Each rotation is aligned up
+    // to the cost that matters plus some slack, so that when its cost is
+    // well above that, it rules out its neighbours too.
+    let slack = |t: u32| (t / 8).clamp(32, 256);
+    // the cost of rotation r: exact when at most u, else u + 1
+    let cost_of = |r: usize, u: u32, cols: &mut Cols| global(r, u, cols).unwrap_or(u + 1);
+    near.clear();
+    near.resize(l, 0);
+    let mut best: Option<u32> = None;
+    for (i, &(lb, r)) in cand.iter().enumerate() {
+        if best.is_some_and(|c| lb >= c) {
+            break;
+        }
+        // the costs that matter: up to t
+        let t = best.map_or(k, |c| c - 1);
+        if near[r] > t {
+            continue;
+        }
+        if i >= 2 && cand.len() - i > 8 && la * l >= 1 << 20 {
+            // many long rotations left (repeats within the consensus): on
+            // all threads, each up to the best cost found by any
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            let bound = AtomicU32::new(best.unwrap_or(u32::MAX));
+            let near: Vec<AtomicU32> = near.iter().map(|&x| AtomicU32::new(x)).collect();
+            cand[i..].par_iter().with_max_len(1).for_each_init(Cols::default, |cols, &(lb, r)| {
+                let cur = bound.load(Relaxed);
+                if cur != u32::MAX && lb >= cur {
+                    return;
+                }
+                let t = if cur == u32::MAX { k } else { cur - 1 };
+                if near[r].load(Relaxed) > t {
+                    return;
+                }
+                let v = cost_of(r, t + slack(t), cols);
+                if v <= t {
+                    bound.fetch_min(v, Relaxed);
+                }
+                for d in 1..=l / 2 {
+                    let x = v.saturating_sub(2 * d as u32);
+                    if x <= t {
+                        break;
+                    }
+                    near[(r + d) % l].fetch_max(x, Relaxed);
+                    near[(r + l - d) % l].fetch_max(x, Relaxed);
+                }
+            });
+            let b = bound.into_inner();
+            return (b != u32::MAX).then_some(b);
+        }
+        let v = cost_of(r, t + slack(t), cols);
+        if v <= t {
+            best = Some(v);
+        }
+        for d in 1..=l / 2 {
+            let x = v.saturating_sub(2 * d as u32);
+            if x <= t {
+                break;
+            }
+            near[(r + d) % l] = near[(r + d) % l].max(x);
+            near[(r + l - d) % l] = near[(r + l - d) % l].max(x);
+        }
+    }
+    best
+}
 
 /// A query's best fit so far: (cost, longer length).
 type Best = Option<(u32, usize)>;
 
 /// Identity and strand of the best match of query `q` to founder `r`, at
 /// or above the threshold and within the length window; with `best`, only
-/// when it ties or beats that.
-fn fit(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best) -> Option<(f64, bool)> {
+/// when it ties or beats that. The strand that shares more k-mers is
+/// aligned first (`fwd_first`), and bounds the other.
+fn fit(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best, fwd_first: bool) -> Option<(f64, bool)> {
     let (lq, lr) = (q.len, r.len());
     if lr == 0 || lq.abs_diff(lr) as f64 > cp.max_len_diff * lr as f64 + 1e-9 {
         return None;
     }
     #[cfg(test)]
     let t0 = Instant::now();
-    let out = fit_in_window(q, r, cp, sc, best);
+    let out = fit_in_window(q, r, cp, sc, best, fwd_first);
     #[cfg(test)]
     tests::fit_cost(lq.max(lr), out.is_some(), t0.elapsed());
     out
 }
 
-fn fit_in_window(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best) -> Option<(f64, bool)> {
+fn fit_in_window(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best: Best, fwd_first: bool) -> Option<(f64, bool)> {
     let (lq, lr) = (q.len, r.len());
     let mut k = max_cost(lq, lr, cp.min_identity)?;
     // cost / longer length <= bc / bl
     if let Some((bc, bl)) = best {
         k = k.min((bc as u64 * lq.max(lr) as u64 / bl as u64) as u32);
     }
-    let f = circular_distance_with(&q.pf, &q.prf, r, k, &mut sc.0, &mut sc.1).map(|x| x.0);
-    // the reverse strand only when strictly better
-    let b = match f {
-        Some(0) => None,
-        Some(c) => circular_distance_with(&q.pr, &q.prr, r, c - 1, &mut sc.0, &mut sc.1).map(|x| x.0),
-        None => circular_distance_with(&q.pr, &q.prr, r, k, &mut sc.0, &mut sc.1).map(|x| x.0),
+    // the reverse strand only when strictly better: worked out up to one
+    // less than the forward strand's cost, or the forward strand up to the
+    // reverse strand's
+    let (f, b) = if fwd_first {
+        let f = circ_cost(&q.pf, &q.prf, r, k, sc);
+        let b = match f {
+            Some(0) => None,
+            Some(c) => circ_cost(&q.pr, &q.prr, r, c - 1, sc),
+            None => circ_cost(&q.pr, &q.prr, r, k, sc),
+        };
+        (f, b)
+    } else {
+        let b = circ_cost(&q.pr, &q.prr, r, k, sc);
+        (circ_cost(&q.pf, &q.prf, r, b.unwrap_or(k), sc), b)
     };
     let (cost, strand) = match (f, b) {
-        (_, Some(c)) => (c, false),
-        (Some(c), None) => (c, true),
+        (Some(cf), Some(cb)) if cb < cf => (cb, false),
+        (Some(cf), _) => (cf, true),
+        (None, Some(cb)) => (cb, false),
         (None, None) => return None,
     };
     Some((1.0 - cost as f64 / lq.max(lr) as f64, strand))
@@ -930,12 +1224,14 @@ fn fit_in_window(q: &Query, r: &[u8], cp: &CompareParams, sc: &mut Scratch, best
 struct Index {
     p6: Vec<Vec<u32>>,
     p8: Vec<Vec<u32>>,
-    p10: HashMap<u32, Vec<u32>>,
+    p10: crate::fx::FxHashMap<u32, Vec<u32>>,
+    /// longest list followed
+    max_post: usize,
 }
 
 impl Index {
-    fn new() -> Self {
-        Self { p6: vec![Vec::new(); 1 << 12], p8: vec![Vec::new(); 1 << 16], p10: HashMap::new() }
+    fn new(max_post: usize) -> Self {
+        Self { p6: vec![Vec::new(); 1 << 12], p8: vec![Vec::new(); 1 << 16], p10: Default::default(), max_post }
     }
 
     fn list(&self, k: usize, x: u32) -> Option<&Vec<u32>> {
@@ -958,11 +1254,6 @@ impl Index {
             }
         }
     }
-
-    /// A k-mer whose list is too long to follow.
-    fn crowded(&self, k: usize, x: u32) -> bool {
-        self.list(k, x).is_some_and(|v| v.len() > MAX_POST)
-    }
 }
 
 /// The tables a founder of length `l` goes in: the k of every query length
@@ -980,101 +1271,166 @@ fn rep_kmers(cons: &[u8], cp: &CompareParams) -> Vec<(usize, Vec<u32>)> {
     ks.into_iter().map(|k| (k, circ_kmers(cons, k))).collect()
 }
 
-/// A candidate: (shared k-mers, founder, fit when worked out).
-type Cand = (u32, usize, Option<Option<(f64, bool)>>);
+/// A fit: identity and strand, or None (below the threshold, or worse than
+/// a fit before it among the candidates).
+type Fit = Option<(f64, bool)>;
+
+/// A candidate: (shared k-mers, founder, fit when worked out, whether the
+/// forward strand shares at least as many k-mers as the reverse).
+type Cand = (u32, usize, Option<Fit>, bool);
 
 fn cand_order(a: &Cand, b: &Cand) -> std::cmp::Ordering {
     b.0.cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
-/// Candidates among the founders in the index, most shared k-mers first,
-/// at most [`MAX_CAND`], each with its fit.
-fn candidates(q: &Query, reps: &[Rep], index: &Index, counts: &mut Vec<u32>, touched: &mut Vec<u32>, cp: &CompareParams, sc: &mut Scratch) -> Vec<Cand> {
-    if counts.len() < reps.len() {
-        counts.resize(reps.len(), 0);
-    }
-    let mut best: HashMap<u32, u32> = HashMap::new();
-    for km in [&q.kf, &q.kr] {
-        for &x in km.iter() {
-            let Some(v) = index.list(q.k, x) else { continue };
-            if v.len() > MAX_POST {
-                continue;
-            }
-            for &r in v {
-                let n = &mut counts[r as usize];
-                if *n == 0 {
-                    touched.push(r);
-                }
-                *n += 1;
-            }
+/// Shared k-mers counted per strand, for [`count_cands`]: forward in the
+/// low half of each count, reverse in the high half.
+#[derive(Default)]
+struct Counter {
+    n: Vec<u64>,
+    touched: Vec<u32>,
+}
+
+/// What a hit adds to a [`Counter`]'s count, by strand.
+const FWD: u64 = 1;
+const REV: u64 = 1 << 32;
+
+impl Counter {
+    fn reserve(&mut self, n: usize) {
+        if self.n.len() < n {
+            self.n.resize(n, 0);
         }
-        for &r in touched.iter() {
-            let n = std::mem::take(&mut counts[r as usize]);
-            let e = best.entry(r).or_insert(0);
-            *e = (*e).max(n);
-        }
-        touched.clear();
     }
-    let mut out: Vec<Cand> = best
+
+    fn hit(&mut self, r: u32, add: u64) {
+        let c = &mut self.n[r as usize];
+        if *c == 0 {
+            self.touched.push(r);
+        }
+        *c += add;
+    }
+
+    /// (most shared on either strand, index, whether the forward strand
+    /// shares at least as many) of each one hit, cleared.
+    fn drain(&mut self) -> Vec<(u32, usize, bool)> {
+        let out = self
+            .touched
+            .iter()
+            .map(|&r| {
+                let r = r as usize;
+                let c = std::mem::take(&mut self.n[r]);
+                let (f, b) = (c as u32, (c >> 32) as u32);
+                (f.max(b), r, f >= b)
+            })
+            .collect();
+        self.touched.clear();
+        out
+    }
+}
+
+/// An earlier member of a family's block that it shares enough k-mers
+/// with: (shared, member, whether the forward strand shares at least as
+/// many as the reverse).
+type Share = (u32, u32, bool);
+
+/// A block's members as founders: their k-mers by table, (k, sorted
+/// (k-mer, member)).
+fn block_tables(brs: &[Rep]) -> Vec<(usize, Vec<(u32, u32)>)> {
+    [6, 8, 10]
         .into_iter()
-        .filter(|&(r, n)| {
-            let lr = reps[r as usize].cons.len();
-            q.len.abs_diff(lr) as f64 <= cp.max_len_diff * lr as f64 + 1e-9 && n >= kmer_floor(q.len, lr, q.k)
+        .map(|k| {
+            let mut t: Vec<(u32, u32)> = brs
+                .iter()
+                .enumerate()
+                .flat_map(|(i, rep)| rep.kmers.iter().filter(|x| x.0 == k).flat_map(move |x| x.1.iter().map(move |&y| (y, i as u32))))
+                .collect();
+            t.par_sort_unstable();
+            (k, t)
         })
-        .map(|(r, n)| (n, r as usize, None))
-        .collect();
-    out.sort_unstable_by(cand_order);
-    out.truncate(MAX_CAND);
-    fit_cands(q, &mut out, reps, cp, sc);
-    out
+        .collect()
 }
 
-/// Shared k-mers between query `q` and a founder not yet in the index
-/// (lists crowded in the index are skipped, as there).
-fn shared_with(q: &Query, rep: &Rep, index: &Index) -> u32 {
-    let Some((_, rk)) = rep.kmers.iter().find(|x| x.0 == q.k) else { return 0 };
-    let count = |a: &[u32]| -> u32 {
-        let (mut i, mut j, mut n) = (0, 0, 0);
-        while i < a.len() && j < rk.len() {
-            match a[i].cmp(&rk[j]) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    if !index.crowded(q.k, a[i]) {
-                        n += 1;
+/// Candidates of query `q`, member `pos` of its block, when the block
+/// starts: among the founders in the index, the most sharing (on either
+/// strand; lists longer than the index's `max_post` skipped) within reach,
+/// at most [`MAX_CAND`] in candidate order; and (shared, member) of the
+/// earlier members of its block within reach, counted as a founder not yet
+/// in the index would be (lists crowded in the index skipped, as there).
+fn count_cands(
+    q: &Query,
+    pos: usize,
+    (reps, brs): (&[Rep], &[Rep]),
+    index: &Index,
+    tables: &[(usize, Vec<(u32, u32)>)],
+    cp: &CompareParams,
+    (cn, cb): (&mut Counter, &mut Counter),
+) -> (Vec<Cand>, Vec<Share>) {
+    cn.reserve(reps.len());
+    cb.reserve(pos);
+    let table = tables.iter().find(|t| t.0 == q.k).map(|t| &t.1);
+    for (add, km) in [(FWD, &q.kf), (REV, &q.kr)] {
+        for &x in km.iter() {
+            if let Some(v) = index.list(q.k, x) {
+                if v.len() > index.max_post {
+                    continue;
+                }
+                for &r in v {
+                    cn.hit(r, add);
+                }
+            }
+            if let Some(t) = table {
+                let s = t.partition_point(|e| e.0 < x);
+                for &(y, i) in &t[s..] {
+                    if y != x || i as usize >= pos {
+                        break;
                     }
-                    i += 1;
-                    j += 1;
+                    cb.hit(i, add);
                 }
             }
         }
-        n
-    };
-    count(&q.kf).max(count(&q.kr))
+    }
+    let within = |n: u32, l: usize| in_window(q.len, l, cp) && n >= kmer_floor(q.len, l, q.k);
+    let mut old: Vec<Cand> = cn.drain().into_iter().filter(|&(n, r, _)| within(n, reps[r].cons.len())).map(|(n, r, f)| (n, r, None, f)).collect();
+    old.sort_unstable_by(cand_order);
+    old.truncate(MAX_CAND);
+    let mut share: Vec<Share> = cb.drain().into_iter().filter(|&(n, i, _)| within(n, brs[i].cons.len())).map(|(n, i, f)| (n, i as u32, f)).collect();
+    share.sort_unstable_by_key(|x| x.1);
+    (old, share)
 }
 
-/// Works out the fits of `cands` (in candidate order) not known yet, each
-/// only as far as it could tie or beat the best fit before it, and returns
-/// how many. Candidates are only ever dropped from the end, with every one
-/// after them, so one that cannot tie a fit before it is never chosen.
-fn fit_cands(q: &Query, cands: &mut [Cand], reps: &[Rep], cp: &CompareParams, sc: &mut Scratch) -> usize {
-    let mut best: Best = None;
-    let mut n = 0;
-    for c in cands.iter_mut() {
-        let r = &reps[c.1].cons;
-        if c.2.is_none() {
-            c.2 = Some(fit(q, r, cp, sc, best));
-            n += 1;
-        }
-        if let Some(Some((identity, _))) = c.2 {
-            let ml = q.len.max(r.len());
-            let cost = ((1.0 - identity) * ml as f64).round() as u32;
-            if best.is_none_or(|(bc, bl)| cost as u64 * (bl as u64) < bc as u64 * ml as u64) {
-                best = Some((cost, ml));
-            }
-        }
-    }
-    n
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// [`fit`] with this thread's scratch.
+fn fit_here(q: &Query, r: &[u8], cp: &CompareParams, best: Best, fwd_first: bool) -> Fit {
+    // taken out while in use: a fit may run others on this thread while
+    // it waits for its own rotations
+    let mut sc = SCRATCH.take();
+    let f = fit(q, r, cp, &mut sc, best, fwd_first);
+    SCRATCH.set(sc);
+    f
+}
+
+/// Works out the fits of `cands` (in candidate order, none known yet): the
+/// first, then the others on all threads, each only as far as it could tie
+/// or beat the first's. Candidates are only ever dropped from the end, with
+/// every one after them, so one that cannot tie a fit before it is never
+/// chosen.
+fn fit_cands(q: &Query, cands: &mut [Cand], reps: &[Rep], cp: &CompareParams) {
+    let Some((first, rest)) = cands.split_first_mut() else { return };
+    let r = &reps[first.1].cons;
+    first.2 = Some(fit_here(q, r, cp, None, first.3));
+    let best = better(None, first.2, q.len, r.len());
+    rest.par_iter_mut().with_max_len(1).for_each(|c| c.2 = Some(fit_here(q, &reps[c.1].cons, cp, best, c.3)));
+}
+
+/// `best` updated with a candidate's fit (`l`: the candidate's length).
+fn better(best: Best, f: Option<Fit>, lq: usize, l: usize) -> Best {
+    let Some(Some((identity, _))) = f else { return best };
+    let ml = lq.max(l);
+    let cost = ((1.0 - identity) * ml as f64).round() as u32;
+    if best.is_none_or(|(bc, bl)| cost as u64 * (bl as u64) < bc as u64 * ml as u64) { Some((cost, ml)) } else { best }
 }
 
 /// The best fit among candidates: highest identity, ties to the earlier
@@ -1084,6 +1440,187 @@ fn best_of(cands: &[Cand]) -> Option<(usize, f64, bool)> {
         .iter()
         .filter_map(|c| c.2.flatten().map(|(id, st)| (c.1, id, st)))
         .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+}
+
+/// Where a family goes: None founds a new founder (numbered in founding
+/// order), Some((founder, identity, strand)) joins one.
+type Placed = Option<(usize, f64, bool)>;
+
+/// Counts and times of [`place`], for the timing line.
+#[derive(Default, Debug)]
+struct PlaceStats {
+    blocks: usize,
+    founders: usize,
+    /// fits on the founders before each block
+    fits: usize,
+    /// fits ahead of founding, and those the order used
+    ahead: usize,
+    ahead_used: usize,
+    /// fits worked out in order (on all threads), in how many rounds
+    late: usize,
+    rounds: usize,
+    t_cands: f64,
+    t_ahead: f64,
+    t_order: f64,
+}
+
+/// Places the families with consensuses `cons` (largest first) by the
+/// rule in the module notes: each family's candidates are the founders
+/// before it sharing the most k-mers, at most [`MAX_CAND`]; it joins the
+/// one it fits best, or founds one. The families go in blocks of `block`.
+/// On all threads, each one's candidates among the founders before its
+/// block are counted and fitted, and how many k-mers it shares with each
+/// earlier member of its block. A family with no fit on the founders
+/// before its block may found one, unless an earlier member founds one that
+/// takes it: the later members that would have such a family among their
+/// candidates are fitted to it ahead of founding, at most [`SPEC_FITS`]
+/// each and only to members that look like founding (not sharing half
+/// their k-mers with an earlier one that does, so the copies of one new
+/// family in a block are fitted to the first, not to each other). Then
+/// the block is taken in order; a fit not worked out ahead is worked out
+/// when needed, with those of every later member of the block on the
+/// founders so far, on all threads. Every fit depends only on the two
+/// consensuses, and each fit not worked out (or cut short by a better fit)
+/// is on a candidate that a fit before it in the final list beats, so the
+/// result is the same as taking the families one at a time.
+fn place(cons: &[&[u8]], cp: &CompareParams, block: usize, max_post: usize) -> (Vec<Placed>, PlaceStats) {
+    let mut st = PlaceStats::default();
+    let mut reps: Vec<Rep> = Vec::new();
+    let mut index = Index::new(max_post);
+    let mut out: Vec<Placed> = Vec::with_capacity(cons.len());
+    for blk in cons.chunks(block.max(1)) {
+        st.blocks += 1;
+        let (nr0, m) = (reps.len(), blk.len());
+        let t0 = Instant::now();
+        // each member as a query and as a founder
+        let (qs, mut brs): (Vec<Query>, Vec<Rep>) = blk.par_iter().with_max_len(1).map(|c| (Query::new(c), Rep::new(c, cp))).unzip();
+        let tables = block_tables(&brs);
+        // candidates among the founders so far, with their fits, and the
+        // earlier members sharing enough
+        let pre: Vec<(Vec<Cand>, Vec<Share>)> = (0..m)
+            .into_par_iter()
+            .with_max_len(1)
+            .map_init(
+                || (Counter::default(), Counter::default()),
+                |(cn, cb), j| {
+                    let (mut old, share) = count_cands(&qs[j], j, (&reps, &brs), &index, &tables, cp, (cn, cb));
+                    fit_cands(&qs[j], &mut old, &reps, cp);
+                    (old, share)
+                },
+            )
+            .collect();
+        st.fits += pre.iter().map(|x| x.0.len()).sum::<usize>();
+        let t1 = Instant::now();
+        st.t_cands += (t1 - t0).as_secs_f64();
+        // the members that look like founding: no fit on the founders so
+        // far, and not sharing half their k-mers with an earlier such
+        let mut looks = vec![false; m];
+        for j in 0..m {
+            let (old, share) = &pre[j];
+            let half = qs[j].kf.len().max(qs[j].kr.len()) as u32;
+            looks[j] = !old.iter().any(|c| matches!(c.2, Some(Some(_)))) && !share.iter().any(|&(n, i, _)| looks[i as usize] && 2 * n >= half);
+        }
+        // candidate lengths by founder number, members of the block
+        // numbered from nr0 on
+        let blen: Vec<usize> = brs.iter().map(|x| x.cons.len()).collect();
+        let len_of = |r: usize, reps: &[Rep]| if r < nr0 { reps[r].cons.len() } else { blen[r - nr0] };
+        // fits ahead: (member, earlier member, bound from the fits on the
+        // founders before it among the candidates, strand first)
+        let mut jobs: Vec<(usize, usize, Best, bool)> = Vec::new();
+        for j in 0..m {
+            let (old, share) = &pre[j];
+            let mut list: Vec<Cand> = old.clone();
+            list.extend(share.iter().filter(|x| looks[x.1 as usize]).map(|&(n, i, f)| (n, nr0 + i as usize, None, f)));
+            list.sort_by(cand_order);
+            list.truncate(MAX_CAND);
+            let mut best: Best = None;
+            let mut taken = 0;
+            for c in &list {
+                if c.2.is_none() {
+                    if taken < SPEC_FITS {
+                        jobs.push((j, c.1 - nr0, best, c.3));
+                        taken += 1;
+                    }
+                } else {
+                    best = better(best, c.2, qs[j].len, len_of(c.1, &reps));
+                }
+            }
+        }
+        let fitted: Vec<Fit> = jobs.par_iter().with_max_len(1).map(|&(j, i, b, f)| fit_here(&qs[j], &brs[i].cons, cp, b, f)).collect();
+        st.ahead += jobs.len();
+        // fits known on members of the block, by member: (member, fit)
+        let mut known: Vec<Vec<(usize, Fit, bool)>> = vec![Vec::new(); m];
+        for (&(j, i, _, _), f) in jobs.iter().zip(fitted) {
+            known[j].push((i, f, true));
+        }
+        let t2 = Instant::now();
+        st.t_ahead += (t2 - t1).as_secs_f64();
+        // in order
+        let mut founded: Vec<Option<usize>> = vec![None; m];
+        // member j's candidates: those before the block and the members
+        // founded so far (numbered nr0 + member), with the fits known
+        let cands_of = |j: usize, founded: &[Option<usize>], known: &[(usize, Fit, bool)]| -> Vec<Cand> {
+            let (old, share) = &pre[j];
+            let mut list: Vec<Cand> = old.clone();
+            for &(n, i, f) in share {
+                let i = i as usize;
+                if founded[i].is_some() {
+                    list.push((n, nr0 + i, known.iter().find(|x| x.0 == i).map(|x| x.1), f));
+                }
+            }
+            list.sort_by(cand_order);
+            list.truncate(MAX_CAND);
+            list
+        };
+        for j in 0..m {
+            let mut list = cands_of(j, &founded, &known[j]);
+            if list.iter().any(|c| c.2.is_none()) {
+                // the fits wanted on the founders so far, of this member
+                // and every later one, on all threads
+                st.rounds += 1;
+                let mut late: Vec<(usize, usize, Best, bool)> = Vec::new();
+                for j2 in j..m {
+                    let mut best: Best = None;
+                    for c in cands_of(j2, &founded, &known[j2]) {
+                        if c.2.is_none() {
+                            late.push((j2, c.1, best, c.3));
+                        } else {
+                            best = better(best, c.2, qs[j2].len, len_of(c.1, &reps));
+                        }
+                    }
+                }
+                let reps_r = &reps;
+                let fitted: Vec<Fit> = late
+                    .par_iter()
+                    .with_max_len(1)
+                    .map(|&(j2, r, b, f)| fit_here(&qs[j2], &reps_r[founded[r - nr0].expect("a founder")].cons, cp, b, f))
+                    .collect();
+                st.late += late.len();
+                for (&(j2, r, _, _), f) in late.iter().zip(fitted) {
+                    known[j2].push((r - nr0, f, false));
+                }
+                list = cands_of(j, &founded, &known[j]);
+            }
+            st.ahead_used += list.iter().filter(|c| c.1 >= nr0 && known[j].iter().any(|x| x.0 == c.1 - nr0 && x.2)).count();
+            match best_of(&list) {
+                Some((r, identity, strand)) => {
+                    let r = if r < nr0 { r } else { founded[r - nr0].expect("a founder") };
+                    out.push(Some((r, identity, strand)));
+                }
+                None => {
+                    founded[j] = Some(reps.len());
+                    reps.push(std::mem::take(&mut brs[j]));
+                    out.push(None);
+                }
+            }
+        }
+        for (r, rep) in reps.iter().enumerate().skip(nr0) {
+            index.add(r, rep);
+        }
+        st.t_order += t2.elapsed().as_secs_f64();
+    }
+    st.founders = reps.len();
+    (out, st)
 }
 
 /// Cross-input families: input families with arrays in a group, matched
@@ -1104,73 +1641,36 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
     let new_family = |cons: &[u8], m: Member| CrossFamily { consensus: cons.to_vec(), members: vec![m], groups: vec![GroupCount::default(); ng], analysed: false };
 
     // by identity, in blocks
-    let timing = std::env::var_os("MMSAT_TIMING").is_some();
-    let (mut t_index, mut t_serial, mut serial_fits) = (0f64, 0f64, 0usize);
-    let mut reps: Vec<Rep> = Vec::new();
+    let cons: Vec<&[u8]> = long.iter().map(|x| fam(x).consensus.as_slice()).collect();
+    let (placed, st) = place(&cons, cp, BLOCK, MAX_POST);
     let mut rep_family: Vec<usize> = Vec::new();
-    let mut index = Index::new();
-    for blk in long.chunks(BLOCK) {
-        let nr0 = reps.len();
-        let t0 = Instant::now();
-        // each member: as a query, its candidates among the founders in the
-        // index (with their fits), and itself as a founder
-        let pre: Vec<(Query, Vec<Cand>, Rep)> = blk
-            .par_iter()
-            .map_init(
-                || (Vec::new(), Vec::new(), (Vec::new(), Vec::new())),
-                |(counts, touched, sc), x| {
-                    let cons = &fam(x).consensus;
-                    let q = Query::new(cons);
-                    let c = candidates(&q, &reps, &index, counts, touched, cp, sc);
-                    (q, c, Rep { kmers: rep_kmers(cons, cp), cons: cons.clone() })
-                },
-            )
-            .collect();
-        let t1 = Instant::now();
-        let mut sc: Scratch = (Vec::new(), Vec::new());
-        for (x, (q, mut cands, rep)) in blk.iter().zip(pre) {
-            // founders of this block, not yet indexed
-            if reps.len() > nr0 {
-                let new: Vec<Cand> = (nr0..reps.len())
-                    .into_par_iter()
-                    .filter_map(|r| {
-                        let lr = reps[r].cons.len();
-                        if q.len.abs_diff(lr) as f64 > cp.max_len_diff * lr as f64 + 1e-9 {
-                            return None;
-                        }
-                        let n = shared_with(&q, &reps[r], &index);
-                        (n >= kmer_floor(q.len, lr, q.k)).then_some((n, r, None))
-                    })
-                    .collect();
-                cands.extend(new);
-                cands.sort_by(cand_order);
-                cands.truncate(MAX_CAND);
-                serial_fits += fit_cands(&q, &mut cands, &reps, cp, &mut sc);
+    for (x, p) in long.iter().zip(placed) {
+        let cons_len = fam(x).consensus.len();
+        match p {
+            Some((r, identity, strand)) => {
+                cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, strand, identity, cons_len });
             }
-            match best_of(&cands) {
-                Some((r, identity, strand)) => {
-                    cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, strand, identity, cons_len: q.len });
-                }
-                None => {
-                    rep_family.push(cross.len());
-                    cross.push(new_family(&rep.cons, Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len: q.len }));
-                    reps.push(rep);
-                }
+            None => {
+                rep_family.push(cross.len());
+                cross.push(new_family(&fam(x).consensus, Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len }));
             }
         }
-        for (r, rep) in reps.iter().enumerate().skip(nr0) {
-            index.add(r, rep);
-        }
-        t_index += (t1 - t0).as_secs_f64();
-        t_serial += t1.elapsed().as_secs_f64();
     }
-    if timing {
+    if std::env::var_os("MMSAT_TIMING").is_some() {
         eprintln!(
-            "compare: match {} families of {}+ bp in {} blocks: candidates {t_index:.2}s, in order {t_serial:.2}s ({serial_fits} fits); {} founders",
+            "compare: match {} families of {}+ bp in {} blocks: candidates {:.2}s ({} fits), ahead {:.2}s ({} fits, {} used), in order {:.2}s ({} fits in {} rounds); {} founders",
             long.len(),
             cp.min_unit,
-            long.len().div_ceil(BLOCK),
-            reps.len()
+            st.blocks,
+            st.t_cands,
+            st.fits,
+            st.t_ahead,
+            st.ahead,
+            st.ahead_used,
+            st.t_order,
+            st.late,
+            st.rounds,
+            st.founders
         );
     }
     // short units: identical canonical consensus
@@ -2045,6 +2545,253 @@ mod tests {
     fn private_needs_a_quarter_as_far_again_plus_three() {
         assert!(!is_private(0, 2, 1.25, 3) && is_private(0, 3, 1.25, 3));
         assert!(!is_private(10, 15, 1.25, 3) && is_private(10, 16, 1.25, 3));
+    }
+
+    /// A fit as the module notes define it, from both strands' circular
+    /// edit distances in full (the reverse strand only when strictly
+    /// better).
+    fn fit_ref(c: &[u8], r: &[u8], cp: &CompareParams) -> Fit {
+        let (lq, lr) = (c.len(), r.len());
+        if lr == 0 || !in_window(lq, lr, cp) {
+            return None;
+        }
+        let k = max_cost(lq, lr, cp.min_identity)?;
+        let f = crate::templates::circular_distance(c, r, k).map(|x| x.0);
+        let b = crate::templates::circular_distance(&revcomp(c), r, k).map(|x| x.0);
+        let (cost, strand) = match (f, b) {
+            (Some(f), Some(b)) if b < f => (b, false),
+            (Some(f), _) => (f, true),
+            (None, Some(b)) => (b, false),
+            (None, None) => return None,
+        };
+        Some((1.0 - cost as f64 / lq.max(lr) as f64, strand))
+    }
+
+    /// The cut-off scans give the least circular distance as the full one
+    /// does, at every bound, on consensuses of one block or several, with
+    /// Ns, related or not.
+    #[test]
+    fn circ_cost_is_the_circular_distance() {
+        let mut g = Rng(0x0dd_ba11);
+        let mut sc = Scratch::default();
+        for t in 0..2000 {
+            let l = [1, 5, 40, 63, 64, 65, 130, 200, 300, 700][t % 10] + g.below(8) as usize;
+            let a = g.bases(l);
+            let (kind, extra, pct) = (g.below(3), g.below(l as u64 / 4 + 1) as usize, [0, 2, 10, 25, 40][g.below(5) as usize]);
+            let b = if kind == 0 { g.bases(l + extra) } else { g.variant(&a, pct) };
+            let ra: Vec<u8> = a.iter().rev().copied().collect();
+            let (pa, pra) = (Pat::new(&a), Pat::new(&ra));
+            let third = (l / 3) as u32;
+            let at = crate::templates::circular_distance(&a, &b, third).map_or(third, |x| x.0);
+            for k in [0, l as u32 / 20, l as u32 / 8, at.saturating_sub(1), at, at + 1, third] {
+                let want = crate::templates::circular_distance(&a, &b, k).map(|x| x.0);
+                assert_eq!(circ_cost(&pa, &pra, &b, k, &mut sc), want, "case {t}: {l} and {} bp, k {k}", b.len());
+            }
+        }
+        // long consensuses of near-copies of a monomer (a higher-order
+        // repeat, or a short unit over and over): many rotations within
+        // reach, aligned on all threads, and many ruled out by a neighbour
+        for t in 0..16 {
+            let unit = [171, 31, 7, 171][t % 4];
+            let mono = g.bases(unit);
+            let n = (1200 + g.below(300) as usize) / unit;
+            let a: Vec<u8> = (0..n).flat_map(|_| g.variant(&mono, 2)).collect();
+            let pct = [3, 12, 25, 30][t % 3 + t / 12];
+            let b = g.variant(&a, pct);
+            let ra: Vec<u8> = a.iter().rev().copied().collect();
+            let (pa, pra) = (Pat::new(&a), Pat::new(&ra));
+            let third = (a.len().max(b.len()) as u32 * 3) / 10;
+            let at = crate::templates::circular_distance(&a, &b, third).map_or(third, |x| x.0);
+            for k in [at.saturating_sub(1), at, third] {
+                let want = crate::templates::circular_distance(&a, &b, k).map(|x| x.0);
+                assert_eq!(circ_cost(&pa, &pra, &b, k, &mut sc), want, "repeat case {t}: {} and {} bp, k {k}", a.len(), b.len());
+            }
+        }
+        // the fit on both strands
+        let cp = CompareParams::default();
+        for t in 0..1500 {
+            let l = [50, 63, 64, 100, 171, 340, 600][t % 7] + g.below(10) as usize;
+            let a = g.bases(l);
+            let pct = [0, 3, 12, 20, 30][g.below(5) as usize];
+            let b = g.variant(&a, pct);
+            let q = Query::new(&a);
+            let want = fit_ref(&a, &b, &cp);
+            assert_eq!(fit(&q, &b, &cp, &mut sc, None, true), want, "case {t}");
+            assert_eq!(fit(&q, &b, &cp, &mut sc, None, false), want, "case {t}");
+        }
+    }
+
+    /// Matching one family at a time, as the module notes define it: the
+    /// reference for [`place`]. Each family's candidates are counted
+    /// against every founder before it (a k-mer is skipped when more
+    /// founders than `max_post` had it in that table when the family's
+    /// block of `block` started), and every candidate is fitted in full.
+    fn place_plain(cons: &[&[u8]], cp: &CompareParams, block: usize, max_post: usize) -> Vec<Placed> {
+        let mut reps: Vec<Rep> = Vec::new();
+        let mut out = Vec::new();
+        for blk in cons.chunks(block) {
+            let mut lists: HashMap<(usize, u32), usize> = HashMap::new();
+            for rep in &reps {
+                for (k, km) in &rep.kmers {
+                    for &x in km {
+                        *lists.entry((*k, x)).or_default() += 1;
+                    }
+                }
+            }
+            for c in blk {
+                let q = Query::new(c);
+                let crowded = |x: u32| lists.get(&(q.k, x)).is_some_and(|&n| n > max_post);
+                let shared = |a: &[u32], b: &[u32]| a.iter().filter(|&&x| b.binary_search(&x).is_ok() && !crowded(x)).count() as u32;
+                let mut cands: Vec<(u32, usize)> = reps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(r, rep)| {
+                        let lr = rep.cons.len();
+                        if q.len.abs_diff(lr) as f64 > cp.max_len_diff * lr as f64 + 1e-9 {
+                            return None;
+                        }
+                        let rk = &rep.kmers.iter().find(|x| x.0 == q.k)?.1;
+                        let n = shared(&q.kf, rk).max(shared(&q.kr, rk));
+                        (n >= kmer_floor(q.len, lr, q.k)).then_some((n, r))
+                    })
+                    .collect();
+                cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                cands.truncate(MAX_CAND);
+                let best = cands
+                    .iter()
+                    .filter_map(|&(_, r)| fit_ref(c, &reps[r].cons, cp).map(|(id, st)| (r, id, st)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
+                if best.is_none() {
+                    reps.push(Rep::new(c, cp));
+                }
+                out.push(best);
+            }
+        }
+        out
+    }
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn bases(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.below(4) as u8).collect()
+        }
+        /// `s` with substitutions, insertions and deletions at `pct`% in
+        /// all (an N now and then), rotated, and on either strand.
+        fn variant(&mut self, s: &[u8], pct: u64) -> Vec<u8> {
+            let mut v = Vec::with_capacity(s.len() + 8);
+            for &b in s {
+                if self.below(1000) >= pct * 10 {
+                    v.push(b);
+                    continue;
+                }
+                match self.below(10) {
+                    0..=5 => v.push((b + 1 + self.below(3) as u8) % 4),
+                    6 | 7 => {
+                        v.push(b);
+                        v.push(self.below(4) as u8);
+                    }
+                    8 => {}
+                    _ => v.push(if self.below(4) == 0 { 4 } else { b }),
+                }
+            }
+            if v.is_empty() {
+                v.push(0);
+            }
+            let r = self.below(v.len() as u64) as usize;
+            v.rotate_left(r);
+            if self.below(2) == 0 { crate::seq::revcomp(&v) } else { v }
+        }
+    }
+
+    /// Random families: unrelated consensuses of 50 to 900 bp and
+    /// low-complexity ones (many sharing k-mers, so some lists are long),
+    /// each with copies from 0% to 35% apart, shuffled.
+    fn random_families(g: &mut Rng, n: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let l = match g.below(4) {
+                0 => 50 + g.below(20) as usize,
+                1 => 60 + g.below(100) as usize,
+                2 => 400 + g.below(250) as usize,
+                _ => 500 + g.below(400) as usize,
+            };
+            let base = if g.below(5) == 0 {
+                let ml = 2 + g.below(4) as usize;
+                let motif = g.bases(ml);
+                let s: Vec<u8> = motif.iter().cycle().take(l).copied().collect();
+                g.variant(&s, 10)
+            } else {
+                g.bases(l)
+            };
+            out.push(base.clone());
+            for _ in 0..g.below(6) {
+                let pct = [0, 1, 3, 8, 15, 25, 35][g.below(7) as usize];
+                out.push(g.variant(&base, pct));
+            }
+        }
+        for i in (1..out.len()).rev() {
+            out.swap(i, g.below(i as u64 + 1) as usize);
+        }
+        out
+    }
+
+    fn stats_fits(st: &PlaceStats) -> usize {
+        st.fits + st.ahead + st.late
+    }
+
+    #[test]
+    fn blocks_match_one_at_a_time() {
+        let cp = CompareParams::default();
+        for seed in 1..=6u64 {
+            let mut g = Rng(0x9e37_79b9_7f4a_7c15 ^ seed);
+            let fams = random_families(&mut g, 40);
+            let cons: Vec<&[u8]> = fams.iter().map(|c| c.as_slice()).collect();
+            for (block, max_post) in [(1, 5), (7, 3), (32, 6), (256, MAX_POST), (13, 1)] {
+                let want = place_plain(&cons, &cp, block, max_post);
+                let (got, st) = place(&cons, &cp, block, max_post);
+                assert_eq!(got, want, "seed {seed}, block {block}, max_post {max_post}");
+                assert!(got.iter().any(|x| x.is_some()) && got.iter().any(|x| x.is_none()));
+                assert_eq!(st.founders, got.iter().filter(|x| x.is_none()).count());
+            }
+        }
+    }
+
+    /// Many copies of one new family in one block, a few percent apart
+    /// (each shares most k-mers with the first) or more (fewer shared
+    /// k-mers, so many look like founding): the same result as one at a
+    /// time, and fits and time that grow with the copies, not their square.
+    #[test]
+    fn copies_of_one_new_family_in_a_block() {
+        let cp = CompareParams::default();
+        let mut g = Rng(0x00c0_ffee);
+        for (l, pct) in [(171, 2), (171, 12), (680, 3), (60, 10)] {
+            let base = g.bases(l);
+            // other families first, so some copies have old candidates
+            let others = random_families(&mut g, 4);
+            let mut runs = Vec::new();
+            for m in [48, BLOCK - others.len()] {
+                let mut fams = others.clone();
+                fams.extend((0..m).map(|_| g.variant(&base, pct)));
+                let cons: Vec<&[u8]> = fams.iter().map(|c| c.as_slice()).collect();
+                let t = Instant::now();
+                let (got, st) = place(&cons, &cp, BLOCK, MAX_POST);
+                let secs = t.elapsed().as_secs_f64();
+                assert_eq!(got, place_plain(&cons, &cp, BLOCK, MAX_POST), "{l} bp, {pct}%, {m} copies");
+                // a few fits a family (fitted ahead to every earlier copy
+                // among its candidates, it would be up to MAX_CAND)
+                let n = stats_fits(&st);
+                assert!(n <= 6 * fams.len(), "{l} bp, {pct}%, {m} copies: {n} fits, {st:?}");
+                runs.push((m, n, secs));
+            }
+            // five times the copies: about five times the fits and time
+            // (25 times if quadratic)
+            let (a, b) = (runs[0], runs[1]);
+            let size = b.0 as f64 / a.0 as f64;
+            assert!((b.1 as f64) < 1.5 * size * a.1 as f64, "{l} bp, {pct}%: (copies, fits, seconds) {runs:?}");
+            assert!(b.2 < 2.5 * size * a.2 + 0.02, "{l} bp, {pct}%: (copies, fits, seconds) {runs:?}");
+        }
     }
 
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
