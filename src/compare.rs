@@ -3555,9 +3555,16 @@ mod tests {
                 let mut fams = others.clone();
                 fams.extend((0..m).map(|_| g.variant(&base, pct)));
                 let cons: Vec<&[u8]> = fams.iter().map(|c| c.as_slice()).collect();
-                let t = Instant::now();
-                let (got, st) = place(&cons, &cp, BLOCK, MAX_POST);
-                let secs = t.elapsed().as_secs_f64();
+                // the least of three timings, so that a busy machine
+                // (tests run in parallel) does not fail the test
+                let mut secs = f64::INFINITY;
+                let mut placed = None;
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    placed = Some(place(&cons, &cp, BLOCK, MAX_POST));
+                    secs = secs.min(t.elapsed().as_secs_f64());
+                }
+                let (got, st) = placed.expect("placed three times");
                 assert_eq!(got, place_plain(&cons, &cp, BLOCK, MAX_POST), "{l} bp, {pct}%, {m} copies");
                 // a few fits a family (fitted ahead to every earlier copy
                 // among its candidates, it would be up to MAX_CAND)
