@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (Triadenum)
 
-An output change: every table now starts with a provenance line, so the next release is 0.4.0. It also takes in 0.3.1 (Athalamia), a crash fix that was never released on its own.
+Every table now starts with a provenance line, an output change, hence 0.4.0; and a new command, `mmsat compare`, compares tandem repeats across genomes, haplotypes or subgenomes. It also takes in 0.3.1 (Athalamia), a crash fix that was never released on its own.
 
 - Edge trimming could remove both copies of a two-copy run of satellite copies, and the array was then read from an empty list: `mmsat find` panicked with "index out of bounds: the len is 0 but the index is 0" (`src/array.rs`). It happened on *Viscum album* (94 Gb) after 4.5 hours; 0.2.0 to 0.3.0 have the same code. Such runs are now dropped, as runs with too few copies always were. Regression test MS-07.
 - Every table and BED that `mmsat find` writes starts with `#mm {json}`, the provenance line of every mm\* tool (mm-io 0.2.1): tool, version, git commit, the command line, and each input's path, size and xxh3 fingerprint ([docs/output.md](docs/output.md#provenance-line)). The header line follows it. `--no-provenance` or `MM_NO_PROVENANCE=1` leaves it out, and the tables are then byte for byte those of 0.3.0; `--provenance-full` fingerprints whole input files. bedtools `sort`, `merge` and `maskfasta`, `sort -k1,1 -k2,2n` and `mmft mask -b` read the BED with the line in place. pandas needs `skiprows=1`. The `--json` line on stdout stays a bare JSON object, with no provenance line, and so do `PREFIX.dat` and `PREFIX.rm.out`, which TRF's and RepeatMasker's readers read by skipping a fixed header.

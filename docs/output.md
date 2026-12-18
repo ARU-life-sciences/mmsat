@@ -342,7 +342,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 
 ```json
 {
-  "mmsat": "0.3.1",
+  "mmsat": "0.4.0",
   "input": "chr21.fa",
   "outputs": {
     "tandem_bed": "v2.tandem.bed",
