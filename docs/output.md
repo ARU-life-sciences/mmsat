@@ -418,7 +418,9 @@ Each input goes through `mmsat find` in turn, with the same detectors and the sa
 
 **Families across inputs.** The inputs' families are matched by the rule of `--templates`: identity = 1 − circular edit distance / longer length ≥ `--match-identity` (0.7), over every rotation and both strands, consensus lengths within `--match-len-diff` (15%). Largest family first (bases in groups), each joins the family across inputs whose founder it matches best, or founds one. Candidates are the founders sharing the most k-mers with it (up to 32); the decision is the exact distance. Families shorter than `--min-unit` (50 bp) match only by identical canonical unit, as `find` groups short arrays. The result does not depend on the order of the inputs except in ties, nor on the threads.
 
-**Analysed families.** Families of `--min-unit` to `--max-unit` bp (50 to 5,000) with arrays in two groups or more. Every copy of every array is aligned to the family's shared consensus (the founder's), in the array's strand and phase, and put on its coordinates as for [HOR pairs](#hor-pairs-prefixhor_pairstsv-prefixhor_summarytsv): a base, a deletion or unknown at each position, the copies cut again where the shared consensus starts (n copies give n + 1 monomers). Every group's monomers then read in the same coordinates.
+**Multiples and fractions.** `find` calls an array of higher-order repeats at its unit of k monomers when the unit's monomer types are about 20% or more apart, and some arrays at half a monomer when the monomer's two halves are alike enough (its period is the smallest one supported). Lengths within 15% keep these apart from the monomer's family, so after the matching, largest family first, a family of `--min-unit` to `--max-unit` bp whose consensus is k times a larger family's (k ≥ 2, within `--match-len-diff` of the multiple) joins it when it matches that consensus repeated k times at `--match-identity`. One whose consensus is 1/k of a larger family's joins it by its arrays: of its members' eight largest arrays of their own unit (within `--match-len-diff` of their consensus), those whose middle (4,000 bp, or two lengths of the larger consensus if more) reads as that consensus at `--match-identity`, and at least as well as the family's own, must hold half their bases or more. A fraction's consensus blends the parts of the monomer its copies alternate between, so its repeat says little. An array shorter than two lengths of the larger consensus is not read, since a short repeat inside a longer unit matches part of that unit's consensus; nor is an array of another unit, which a family may hold. A family may also hold arrays of a related repeat of its own length beside arrays called at half a longer unit (on white clover, a 169 bp family held both: a 292 kb array whose copies fit half of the 347 bp satellite's consensus at 0.97, and arrays of 88 to 311 kb that blastn aligns to their own consensus at 97–98% identity and to the 347 bp one at 73–74%), so it goes with what most of its bases are. Candidates come from shared k-mers; a family joins the candidate it fits best (multiples before fractions) that has not itself joined another. Each member keeps its own multiple (`multiple` in `compare_members.tsv`), so units of 12 and 13 monomers, or of 7 and 8 (within 15% of each other, so matched as one family), are each read at their own. The test can err on small families whose arrays read the larger consensus and their own about equally, near `--match-identity`: on the seven primates, where 372 input families joined others as fractions, blastn found two arrays wrongly joined (3.3 kb in siamang, 5.5 kb in gorilla), and most of the doubtful joins were of 50–57 bp families at half or a quarter of a monomer. `--no-multiples` skips this step.
+
+**Analysed families.** Families of `--min-unit` to `--max-unit` bp (50 to 5,000) with arrays in two groups or more. Every copy of every array is aligned to the family's shared consensus (the founder's), in the array's strand and phase, and put on its coordinates as for [HOR pairs](#hor-pairs-prefixhor_pairstsv-prefixhor_summarytsv): a base, a deletion or unknown at each position, the copies cut again where the shared consensus starts (n copies give n + 1 monomers). A copy of k monomers is aligned to the shared consensus repeated k times and cut into its k monomers (a monomer it lacks is left out); copies of 1/k are joined k at a time, starting at whichever of the first k copies aligns with the fewest edits, and aligned as one. Every group's monomers then read in the same coordinates.
 
 **Statistics.** A satellite array is a clonal expansion: the copies of one array, and the arrays of one sequence, are near-copies of each other whatever the groups. Diversity within a group is therefore measured between monomers on *different* sequences, like divergence between groups, and the nearest relatives of a monomer are looked for on other sequences only. From symbol counts at each position (A, C, G, T, deletion; unknown left out), without comparing monomers pair by pair:
 
@@ -444,7 +446,7 @@ The thresholds were set on simulations (50 replicates each of one pool, two grou
 
 The call compares a group with the other group, not with time: two species whose arrays stayed with their chromosomes since they split read as one pool when an array's orthologue in the other species is closer than its paralogues at home. Use `nn_between`, `dxy` and `net_divergence` to order pairs of groups by divergence.
 
-Calls are sound for families of tight copies and noisy for loose ones. Between two accessions of einkorn (*Triticum monococcum* TA299 and TA10622), where every shared family should read as one pool, all 104 calls on families whose two groups' mean `diversity` is under 0.15 were `homogenised`, and 213 of the 215 under 0.2. Of the 194 calls that were not, 192 were on families of diversity 0.2 or more, and 189 on families whose copies are far from the shared consensus (`family_identity` under 0.8 in `compare_groups.tsv`): degenerate copies, whose nearest relatives at home and away are both distant, so that the private margin is crossed by chance. Satellites with higher-order repeats are an exception: human alpha-satellite monomers on different chromosomes differ at 27% of positions on average (diversity 0.274), but a monomer's nearest relative on another chromosome is much closer (`nn_within` 0 to 0.08 in CHM13 and six T2T apes), and the calls follow the species tree ([benchmarks.md](benchmarks.md#comparing-genomes)). In *A. thaliana* Kew-1 (chromosomes 1–2 against 3–5), a 65 bp AT-rich family of 81 short `diverged` arrays has diversity 0.60 and 0.59: its statistics measure the scatter of the copies.
+Calls are sound for families of tight copies and noisy for loose ones. Between two accessions of einkorn (*Triticum monococcum* TA299 and TA10622), where every shared family should read as one pool, all 99 calls on families whose two groups' mean `diversity` is under 0.15 were `homogenised`, and 203 of the 205 under 0.2. Of the 191 calls that were not, 189 were on families of diversity 0.2 or more, and 185 on families whose copies are far from the shared consensus (`family_identity` under 0.8 in `compare_groups.tsv`): degenerate copies, whose nearest relatives at home and away are both distant, so that the private margin is crossed by chance. Satellites with higher-order repeats are an exception: human alpha-satellite monomers on different chromosomes differ at 27% of positions on average (diversity 0.274), but a monomer's nearest relative on another chromosome is much closer (`nn_within` 0 to 0.08 in CHM13 and six T2T apes), and the calls follow the species tree ([benchmarks.md](benchmarks.md#comparing-genomes)). In *A. thaliana* Kew-1 (chromosomes 1–2 against 3–5), a 65 bp AT-rich family of 81 short `diverged` arrays has diversity 0.60 and 0.59: its statistics measure the scatter of the copies.
 
 **Exchange.** Runs of monomers that pair one to one between arrays of two groups, in every analysed family (whatever `--min-unit` and `--max-unit` are), as `--hor-pairs` finds them (each pair differs at no more than `--exchange-div` of the positions, 0.03; at least `--exchange-min` pairs, 10), between groups only: stretches copied between groups too recently to have diverged. `--no-exchange` skips them.
 
@@ -459,7 +461,7 @@ One row per family across inputs, largest first (bases in groups):
 | 1 | `family` | `X…` |
 | 2 | `cons_len` | length of the founder's consensus |
 | 3 | `groups` | groups with arrays of the family |
-| 4–6 | `arrays`, `copies`, `bp` | over all groups |
+| 4–6 | `arrays`, `copies`, `bp` | over all groups; copies in lengths of the founder's consensus (a copy of a member at `multiple` k counts k, k copies at 1/k count one, rounded per member and group) |
 | 7 | `inputs` | inputs with arrays of the family |
 | 8 | `analysed` | `yes` or `no` (above) |
 | 9 | `consensus` | the founder's consensus, canonical (least rotation over both strands, as in `families.tsv`) |
@@ -475,8 +477,9 @@ One row per input family that has arrays in a group:
 | 2 | `input` | the input's name |
 | 3 | `input_family` | its number in that input's own run, `F…`, as `mmsat find` with the same settings numbers it |
 | 4 | `strand` | `+` when its consensus matches the founder's as given, `-` its reverse complement |
-| 5 | `identity` | to the founder's consensus (1 for the founder) |
+| 5 | `identity` | to the founder's consensus (1 for the founder); at a multiple k, its consensus against the founder's repeated k times; at 1/k, its consensus repeated k times against the founder's (fractions join by their arrays, so this can be under `--match-identity`) |
 | 6 | `cons_len` | its consensus length |
+| 7 | `multiple` | its consensus against the founder's: `1`, `k` for a unit of k monomers (`12`), or `1/k` (`1/2`) |
 
 ### PREFIX.compare_groups.tsv
 
@@ -536,12 +539,13 @@ One row per array of an analysed family, by family, group, input, sequence and s
 | 3–4 | `group`, `input` | |
 | 5–7 | `seq`, `start`, `end` | 0-based, half-open |
 | 8 | `strand` | relative to the shared consensus |
-| 9 | `copies` | copies |
+| 9 | `copies` | copies, of the array's own unit |
 | 10 | `identity` | length-weighted mean copy identity to the array's own consensus |
-| 11 | `family_identity` | the same to the shared consensus |
+| 11 | `family_identity` | the same to the shared consensus (repeated k times at a multiple k; at 1/k, of the copies joined k at a time) |
 | 12 | `family_identity_median` | median over interior copies, to the shared consensus |
 | 13 | `cons_identity` | identity of the array's consensus to the shared one (circular) |
 | 14 | `detector` | `satellite`, `short` or `diverged` |
+| 15 | `multiple` | its input family's `multiple` (`compare_members.tsv`) |
 
 ### PREFIX.compare_exchange.tsv
 

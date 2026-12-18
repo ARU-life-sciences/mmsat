@@ -121,8 +121,8 @@ ends that stop at its window edges. Genome runs alternated mmsat and FasTAN on o
 - **HORs.** In CHM13 the `--hor-pairs` shifts within alpha-satellite arrays are multiples of the
   known HOR lengths (12 monomers on chrX, 6 on chr7, 16 on chr17, 34 on chrY).
 - **compare.** On simulated groups 1,380 of 1,400 calls were right. Across CHM13 and six T2T apes,
-  human alpha-satellite monomers are nearer their relatives in chimpanzee (0.086 differences per
-  position) than in gorilla (0.095), the orangutans (0.134, 0.137) and siamang (0.182).
+  human alpha-satellite monomers are nearer their relatives in chimpanzee (0.083 differences per
+  position) than in gorilla (0.095), the orangutans (0.137) and siamang (0.179).
 
 [docs/benchmarks.md](docs/benchmarks.md) has the method, every result and the scripts (`bench/`).
 
@@ -134,7 +134,8 @@ ends that stop at its window edges. Genome runs alternated mmsat and FasTAN on o
 - Array and family IDs (`A1`, `F1`) hold within one run; compare families by consensus, or with
   `compare`.
 - `--rm-out` writes `Simple_repeat` and `Satellite` lines, never `Low_complexity`.
-- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more).
+- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more). It can join
+  a small family at half or a quarter of a larger one's length by mistake (`--no-multiples` stops it).
 - A `compare` call says whether two groups' monomers mix, not how long ago they split.
 
 ## More
