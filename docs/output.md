@@ -418,15 +418,15 @@ With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_
 stderr is the run log, in the form every mm\* tool writes. For `mmsat find chm13v2.0.fa.gz -o chm13 -j 16 --monomers` on a shared node:
 
 ```
-mmsat 0.4.0 find · started 2026-12-28 19:09:38 UTC · 16 threads · chm13v2.0.fa.gz (981 MB)
+mmsat 0.4.0 find · started 2026-12-28 20:53:07 UTC · 16 threads · chm13v2.0.fa.gz (981 MB)
 mmsat [0:00:00] finding tandem arrays in chm13v2.0.fa.gz, 100 Mb at a time
-mmsat [0:02:40] read 25 sequences, 3117292070 bp; grouping arrays into families
-mmsat [0:03:02] writing tables to chm13.*
-mmsat [0:03:07] 25 sequences, 3117292070 bp; 680740 arrays (366231967 bp), 201788 families; scan 13.3s, arrays 95.1s, HOR 60.0s, diverged 65.4s (165042 arrays), short 97.4s (560929 arrays), families 7.0s
-mmsat done in 3m08s · CPU 30m29s (9.7 cores) · peak memory 2.4 GB
+mmsat [0:02:14] read 25 sequences, 3117292070 bp; grouping arrays into families
+mmsat [0:02:37] writing tables to chm13.*
+mmsat [0:02:44] 25 sequences, 3117292070 bp; 680740 arrays (366231967 bp), 201788 families; scan 13.9s, arrays 74.4s, HOR 17.8s, diverged 55.8s (165042 arrays), short 116.1s (560929 arrays), families 9.7s
+mmsat done in 2m46s · CPU 25m25s (9.2 cores) · peak memory 2.4 GB
 ```
 
-The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. Stage times are wall seconds summed over batches, and the stages overlap: within a batch the short-period detector runs alongside the satellite engine and the diverged detector, and HOR analysis alongside the diverged detector, on one pool of threads. HOR is timed from its start until its last array is done (on CHM13 about 15 s, and 64 thread-seconds); until 0.4.0 its time also took in diverged work that its thread picked up while it waited for the others, hence the 70.2 s above. The short-period and diverged times can still take in work of the other stages in the same way. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189257110 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
+The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. Stage times are wall seconds summed over batches, and the stages overlap: within a batch the short-period detector runs alongside the satellite engine and the diverged detector, and HOR analysis alongside the diverged detector, on one pool of threads. HOR is timed from its start until its last array is done (17.8 s above, and about 65 thread-seconds); in 0.4.0 its time also took in diverged work that its thread picked up while it waited for the others, and read 70.2 s on CHM13. The short-period and diverged times can still take in work of the other stages in the same way. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189257110 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
 
 | Flag | Environment | Shows |
 |---|---|---|
