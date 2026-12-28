@@ -426,7 +426,7 @@ mmsat [0:04:21] 25 sequences, 3117292070 bp; 701407 arrays (377093890 bp), 20065
 mmsat done in 4m22s · CPU 33m26s (7.7 cores) · peak memory 2.4 GB
 ```
 
-The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189321420 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
+The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. Stage times are wall seconds summed over batches, and the stages overlap: within a batch the short-period detector runs alongside the satellite engine and the diverged detector, and HOR analysis alongside the diverged detector, on one pool of threads. HOR is timed from its start until its last array is done (on CHM13 about 15 s, and 64 thread-seconds); until 0.4.0 its time also took in diverged work that its thread picked up while it waited for the others, hence the 70.2 s above. The short-period and diverged times can still take in work of the other stages in the same way. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189321420 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
 
 | Flag | Environment | Shows |
 |---|---|---|
