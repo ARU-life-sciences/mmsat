@@ -1,7 +1,8 @@
 //! Analyses run once families are known, all off by default
 //! ([`crate::Params::analyses`]): each copy's identity to its family's
-//! consensus, names from known repeats ([`crate::templates`]), and HOR
-//! pairs ([`crate::hor_pairs`]). None changes the arrays or families.
+//! consensus, names from known repeats ([`crate::templates`]), HOR
+//! pairs ([`crate::hor_pairs`]), and superfamilies
+//! ([`crate::superfamilies`]). None changes the arrays or families.
 //!
 //! **Family identity.** The family consensus is turned to the array's
 //! strand ([`crate::Array::strand`]) and rotated to the array consensus's
@@ -32,6 +33,7 @@ use crate::family::Family;
 use crate::hor_pairs::{self, DELETED, HorPairParams, MonomerSet, PairRun, UNKNOWN};
 use crate::packed::Packed;
 use crate::seq::{revcomp, rotate};
+use crate::superfamilies::{Superfamily, SuperfamilyParams};
 use crate::templates::{Namer, TemplateHit, TemplateParams};
 use rayon::prelude::*;
 use std::time::Instant;
@@ -49,16 +51,25 @@ pub struct Analyses {
     /// HOR pairs within and between arrays ([`crate::Report::hor_pairs`]).
     /// Holds every array's bases until [`crate::Engine::finish`].
     pub hor_pairs: Option<HorPairParams>,
+    /// Families that are one satellite at another length, a multiple or a
+    /// fraction of a larger family's ([`crate::Report::superfamilies`]).
+    /// Holds every array's bases until [`crate::Engine::finish`].
+    pub superfamilies: Option<SuperfamilyParams>,
 }
 
 impl Analyses {
     /// True when any analysis is on.
     pub fn any(&self) -> bool {
-        self.family_divergence || self.templates.is_some() || self.hor_pairs.is_some()
+        self.family_divergence || self.templates.is_some() || self.hor_pairs.is_some() || self.superfamilies.is_some()
     }
 
-    /// True when the analyses need the arrays' bases and copies at the end.
+    /// True when the analyses need the arrays' bases at the end.
     pub fn needs_bases(&self) -> bool {
+        self.needs_copies() || self.superfamilies.is_some()
+    }
+
+    /// True when the analyses need the arrays' copies at the end.
+    pub fn needs_copies(&self) -> bool {
         self.family_divergence || self.hor_pairs.is_some()
     }
 }
@@ -346,9 +357,11 @@ pub(crate) struct Results {
     pub divergence: Option<Vec<ArrayDivergence>>,
     pub templates: Option<Vec<Option<TemplateHit>>>,
     pub hor_pairs: Option<HorPairs>,
+    pub superfamilies: Option<Vec<Option<Superfamily>>>,
     pub divergence_s: f64,
     pub templates_s: f64,
     pub hor_pairs_s: f64,
+    pub superfamilies_s: f64,
 }
 
 /// An array's monomers for HOR pairs: their symbols ([`MonomerSet`]) and
@@ -460,8 +473,8 @@ fn push_monomer(set: &mut MonomerSet, spans: &mut Vec<(usize, usize)>, m: &mut (
 }
 
 /// Runs the analyses `an` on arrays with their families assigned and,
-/// when [`Analyses::needs_bases`], their copies and `bases` (parallel to
-/// `arrays`).
+/// when [`Analyses::needs_bases`], their `bases` (parallel to `arrays`),
+/// and when [`Analyses::needs_copies`] their copies.
 pub(crate) fn run(arrays: &[Array], families: &[Family], bases: &[Packed], an: &Analyses, keep_costs: bool) -> Results {
     let mut r = Results::default();
     if let Some(tp) = &an.templates {
@@ -470,7 +483,13 @@ pub(crate) fn run(arrays: &[Array], families: &[Family], bases: &[Packed], an: &
         r.templates = Some(families.par_iter().map(|f| namer.name(&f.consensus)).collect());
         r.templates_s = t0.elapsed().as_secs_f64();
     }
-    if !an.needs_bases() {
+    if let Some(sp) = &an.superfamilies {
+        assert_eq!(bases.len(), arrays.len(), "bases for every array");
+        let t0 = Instant::now();
+        r.superfamilies = Some(crate::superfamilies::find(arrays, families, bases, sp));
+        r.superfamilies_s = t0.elapsed().as_secs_f64();
+    }
+    if !an.needs_copies() {
         return r;
     }
     assert_eq!(bases.len(), arrays.len(), "bases for every array");
@@ -721,7 +740,7 @@ mod tests {
         let bases = vec![Packed::new(&seq0a), Packed::new(&seq0b), Packed::new(&seq1), Packed::new(&seq2)];
         let fam = Family { consensus: f.clone(), members: vec![0, 1, 2, 3], total_bp: 0, n_seqs: 3 };
         let hp = HorPairParams { max_div: 0.03, min_run: 3, min_unit: 50, max_unit: 5000 };
-        let an = Analyses { family_divergence: true, templates: None, hor_pairs: Some(hp.clone()) };
+        let an = Analyses { family_divergence: true, templates: None, hor_pairs: Some(hp.clone()), superfamilies: None };
         let res = run(&arrays, &[fam], &bases, &an, true);
         // the monomers expected, cut where the family consensus starts
         let unk = |x: &[u8], from: usize| -> Vec<u8> { (0..l).map(|p| if p < from { UNKNOWN } else { x[p] }).collect() };

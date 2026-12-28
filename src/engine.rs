@@ -9,6 +9,7 @@ use crate::packed::Packed;
 use crate::scan;
 use crate::seq::Sequence;
 use crate::short::{self, ShortParams};
+use crate::superfamilies::Superfamily;
 use crate::templates::TemplateHit;
 use crate::trf::{self, TandemStats};
 use rayon::prelude::*;
@@ -61,8 +62,8 @@ pub struct Params {
     /// cost of holding two batches and their work (results never change)
     pub batches_in_flight: usize,
     /// analyses run once families are known (family identity of every
-    /// copy, names from known repeats, HOR pairs); none by default, and
-    /// none changes the arrays or families
+    /// copy, names from known repeats, HOR pairs, superfamilies); none by
+    /// default, and none changes the arrays or families
     pub analyses: Analyses,
     /// TRF's statistics of every array ([`Report::tandem_stats`], see
     /// [`crate::trf`]), and every array's bases kept in [`Report::bases`]
@@ -167,6 +168,8 @@ pub struct Timings {
     pub templates_s: f64,
     /// [`Analyses`]: HOR pairs.
     pub hor_pairs_s: f64,
+    /// [`Analyses`]: superfamilies.
+    pub superfamilies_s: f64,
 }
 
 /// Name and length of a sequence the engine has seen (its codes may be gone).
@@ -198,6 +201,9 @@ pub struct Report {
     /// With [`Analyses::hor_pairs`]: runs of monomers that pair with another
     /// run, by family, then in order of the first block.
     pub hor_pairs: Option<HorPairs>,
+    /// With [`Analyses::superfamilies`]: each family's place in its
+    /// superfamily, parallel to `families` (None for a family in none).
+    pub superfamilies: Option<Vec<Option<Superfamily>>>,
     /// With [`Params::tandem_stats`]: TRF's statistics of each array,
     /// parallel to `arrays`.
     pub tandem_stats: Option<Vec<TandemStats>>,
@@ -218,6 +224,7 @@ impl Report {
             divergence: None,
             templates: None,
             hor_pairs: None,
+            superfamilies: None,
             tandem_stats: None,
             bases: None,
         }
@@ -664,7 +671,7 @@ impl Engine {
         );
         // the analyses need the copies until finish, as compare does those
         // of the arrays whose bases it keeps
-        let keep = self.p.keep_copies || self.p.analyses.needs_bases();
+        let keep = self.p.keep_copies || self.p.analyses.needs_copies();
         let kept = |a: &Array| self.keep.is_some_and(|(lo, hi)| (lo..=hi).contains(&a.consensus.len()));
         for a in arrays.iter_mut() {
             if keep || kept(a) {
@@ -722,6 +729,7 @@ impl Engine {
             divergence: None,
             templates: None,
             hor_pairs: None,
+            superfamilies: None,
             tandem_stats: None,
             bases: None,
         };
@@ -731,8 +739,9 @@ impl Engine {
             if !self.p.tandem_stats {
                 bases = Vec::new();
             }
-            (r.divergence, r.templates, r.hor_pairs) = (x.divergence, x.templates, x.hor_pairs);
-            (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s) = (x.divergence_s, x.templates_s, x.hor_pairs_s);
+            (r.divergence, r.templates, r.hor_pairs, r.superfamilies) = (x.divergence, x.templates, x.hor_pairs, x.superfamilies);
+            (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s, r.timings.superfamilies_s) =
+                (x.divergence_s, x.templates_s, x.hor_pairs_s, x.superfamilies_s);
             if !self.p.keep_copies {
                 r.arrays.par_iter_mut().for_each(|a| a.drop_copies());
             }

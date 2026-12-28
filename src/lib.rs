@@ -116,7 +116,7 @@
 //!
 //! # Analyses
 //!
-//! Three analyses run once the families are known, each only when asked for
+//! Four analyses run once the families are known, each only when asked for
 //! in [`Params::analyses`] ([`Analyses`]). They never change the arrays or
 //! families, and fill fields of the [`Report`] that are `None` otherwise:
 //! - `family_divergence`: each copy aligned once more, to its family's
@@ -130,10 +130,16 @@
 //!   run one to one, in the same order on the same strand or in reverse
 //!   order on the other (an inversion), within and between arrays and
 //!   sequences ([`Report::hor_pairs`]: [`HorPairs`], read as [`HorPair`]s,
-//!   or by array pair and shift with [`HorPairs::summary`]).
+//!   or by array pair and shift with [`HorPairs::summary`]);
+//! - `superfamilies` ([`SuperfamilyParams`]): families that are one
+//!   satellite at another length, a higher-order repeat unit of k monomers
+//!   or an array called at a fraction of a monomer, linked to the largest
+//!   family of the satellite by the rule of `mmsat compare`'s multiples
+//!   ([`Report::superfamilies`]: a [`Superfamily`] per family that is in
+//!   one).
 //!
 //! ```
-//! use mmsat::{Analyses, HorPairParams, Params, Template, TemplateParams};
+//! use mmsat::{Analyses, HorPairParams, Params, SuperfamilyParams, Template, TemplateParams};
 //!
 //! let p = Params {
 //!     analyses: Analyses {
@@ -144,6 +150,7 @@
 //!             ..TemplateParams::default()
 //!         }),
 //!         hor_pairs: Some(HorPairParams::default()),
+//!         superfamilies: Some(SuperfamilyParams::default()),
 //!     },
 //!     ..Params::default()
 //! };
@@ -151,7 +158,7 @@
 //! ```
 //!
 //! [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#analyses)
-//! defines what each reports. The idea of all three comes from TRASH_2 (MIT
+//! defines what each reports. The idea of the first three comes from TRASH_2 (MIT
 //! licence, © 2024 TRASH); the methods are mmsat's own.
 //!
 //! # Comparing genomes
@@ -171,8 +178,8 @@
 //! [`report::write_arrays`], [`report::write_families`] and
 //! [`report::write_monomers`] take any [`std::io::Write`]; with the
 //! analyses, [`report::write_divergence`], [`report::write_templates`],
-//! [`report::write_hor_pairs`], [`report::write_hor_summary`] and
-//! [`report::write_monomers_family`].
+//! [`report::write_hor_pairs`], [`report::write_hor_summary`],
+//! [`report::write_superfamilies`] and [`report::write_monomers_family`].
 //!
 //! **Only some arrays**: [`Report::arrays_by`] (one detector),
 //! [`Report::arrays_on`] (one sequence), or filter `arrays` directly, for
@@ -265,7 +272,9 @@
 //!    family's consensus with a bit-parallel aligner ([`align::Profile`]);
 //!    template names by exact circular edit distance ([`templates`]); HOR
 //!    pairs on monomers packed as bit-planes, compared by XOR and popcount
-//!    among candidates from pigeonhole bands ([`hor_pairs`]).
+//!    among candidates from pigeonhole bands ([`hor_pairs`]); superfamilies
+//!    by fits to the consensus repeated, or of arrays read as a longer
+//!    consensus ([`superfamilies`], with the code of [`compare`]'s multiples).
 //!
 //! # Building blocks
 //!
@@ -303,6 +312,7 @@ pub mod hor_pairs;
 pub mod input;
 pub mod kmer;
 pub mod mask;
+mod multiples;
 pub mod packed;
 pub mod period;
 pub mod report;
@@ -311,6 +321,7 @@ pub mod scan;
 pub mod segment;
 pub mod seq;
 pub mod short;
+pub mod superfamilies;
 pub mod templates;
 mod timing;
 pub mod trf;
@@ -327,6 +338,7 @@ pub use hor_pairs::HorPairParams;
 pub use input::{ReadOptions, find_file, find_file_with, read_templates};
 pub use seq::Sequence;
 pub use short::ShortParams;
+pub use superfamilies::{Superfamily, SuperfamilyParams};
 pub use templates::{Template, TemplateHit, TemplateParams};
 pub use trf::TandemStats;
 
