@@ -257,11 +257,19 @@ fn circular_distance_periodic(
 /// times against `h` when it is the shorter; the least circular edit
 /// distance over every rotation and both strands, at identity
 /// `min_identity` or more ([`circular_distance_periodic`], as the matching).
-/// The best k by differences per base; ties to the earlier in `ks`.
-fn fold_fit_at(q: &[u8], h: &[u8], ks: &[u32], min_identity: f64, sc: &mut (Vec<u32>, Vec<(u32, usize)>)) -> Option<Fold> {
+/// The best k by differences per base; ties to the earlier in `ks`. Starts
+/// from `best`, a fit at a multiple before those in `ks` (None at first),
+/// which is kept unless one in `ks` is strictly better.
+fn fold_fit_at(
+    q: &[u8],
+    h: &[u8],
+    ks: &[u32],
+    min_identity: f64,
+    mut best: Option<Fold>,
+    sc: &mut (Vec<u32>, Vec<(u32, usize)>),
+) -> Option<Fold> {
     let host_short = h.len() < q.len();
     let rev = |s: &[u8]| -> Vec<u8> { s.iter().rev().copied().collect() };
-    let mut best: Option<Fold> = None;
     for &k in ks {
         let (a, b) = if host_short { (q.to_vec(), h.repeat(k as usize)) } else { (q.repeat(k as usize), h.to_vec()) };
         let l = a.len().max(b.len());
@@ -297,7 +305,36 @@ fn fold_fit_at(q: &[u8], h: &[u8], ks: &[u32], min_identity: f64, sc: &mut (Vec<
 
 /// [`fold_fit_at`] over every multiple whose lengths fit.
 pub(crate) fn fold_fit(q: &[u8], h: &[u8], fp: &FoldParams, sc: &mut (Vec<u32>, Vec<(u32, usize)>)) -> Option<Fold> {
-    fold_fit_at(q, h, &folds(q.len(), h.len(), fp.max_len_diff), fp.min_identity, sc)
+    fold_fit_at(q, h, &folds(q.len(), h.len(), fp.max_len_diff), fp.min_identity, None, sc)
+}
+
+/// Pairs with more multiples to try than this fit them on all threads
+/// ([`fold_fit_split`]); others in turn, each from the best so far.
+const SPLIT_FOLDS: usize = 8;
+
+/// [`fold_fit`] with the multiples after the nearest on all threads, for
+/// the same fit, when there are more than [`SPLIT_FOLDS`]: a long consensus
+/// against a short one has many multiples to try (a 7,436 bp family
+/// against one of 51 bp, 45), and one such pair could hold up all the
+/// others. Each later multiple starts from the nearest's fit alone rather
+/// than the best so far, so it finds every fit [`fold_fit`] finds there
+/// (the cost of a rotation does not depend on the bound it is searched
+/// within), and some that lose to the best; the best is then taken in the
+/// same order, ties to the earlier multiple. Starting from the best so far
+/// saves work, hence the threshold.
+pub(crate) fn fold_fit_split(q: &[u8], h: &[u8], fp: &FoldParams, sc: &mut (Vec<u32>, Vec<(u32, usize)>)) -> Option<Fold> {
+    let ks = folds(q.len(), h.len(), fp.max_len_diff);
+    if ks.len() <= SPLIT_FOLDS {
+        return fold_fit_at(q, h, &ks, fp.min_identity, None, sc);
+    }
+    let (k0, rest) = ks.split_first()?;
+    let first = fold_fit_at(q, h, &[*k0], fp.min_identity, None, sc);
+    let later: Vec<Option<Fold>> = rest
+        .par_iter()
+        .with_max_len(1)
+        .map_init(|| (Vec::new(), Vec::new()), |sc, &k| fold_fit_at(q, h, &[k], fp.min_identity, first, sc))
+        .collect();
+    later.into_iter().flatten().fold(first, |b, f| if b.is_none_or(|b| f.order(&b).is_lt()) { Some(f) } else { b })
 }
 
 /// For each family of [`FoldParams::min_unit`] to
@@ -537,7 +574,9 @@ impl Stretch {
 
 /// What [`find_hosts`] did, for the timing lines: candidate pairs and the
 /// time to find them, the time of the fits, and the pairs fitted by
-/// consensus and by arrays, with their time summed over threads.
+/// consensus and by arrays, with their time summed over pairs (about the
+/// time over threads: a pair's multiples can run on several threads, and
+/// its time then counts any work a waiting thread takes up meanwhile).
 pub(crate) struct HostStats {
     pub(crate) pairs: usize,
     pub(crate) cands_s: f64,
@@ -575,31 +614,48 @@ pub(crate) fn find_hosts(
     let new_sc = || (Vec::new(), Vec::new());
     // each candidate's way in, best first, ties to the earlier family
     let t1 = Instant::now();
+    // the candidates of one family at a multiple on all threads too, and
+    // its multiples after the nearest ([`fold_fit_split`]): one family of
+    // 7,436 bp took 53 of the 55 s of fits on CHM13 when its 23 candidates
+    // ran on one thread
     let fits: Vec<(usize, Vec<(usize, Join)>)> = cands
         .into_par_iter()
         .with_max_len(1)
-        .map_init(new_sc, |sc, (j, hosts)| {
+        .map(|(j, hosts)| {
             let jc = cons[j];
-            let mut arr: Option<Vec<Stretch>> = None;
-            let mut v: Vec<(usize, Join)> = Vec::new();
-            for h in hosts {
-                let hc = cons[h];
-                let t = Instant::now();
-                if jc.len() > hc.len() {
-                    if let Some(fold) = fold_fit(jc, hc, fp, sc) {
-                        v.push((h, Join { fold, arrays: None }));
+            let multiples: Vec<Option<(usize, Join)>> = hosts
+                .par_iter()
+                .with_max_len(1)
+                .map_init(new_sc, |sc, &h| {
+                    let hc = cons[h];
+                    if jc.len() <= hc.len() {
+                        return None;
                     }
+                    let t = Instant::now();
+                    let fit = fold_fit_split(jc, hc, fp, sc).map(|fold| (h, Join { fold, arrays: None }));
                     n_cons[0].fetch_add(1, Relaxed);
                     n_cons[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-                } else {
-                    let ss = arr.get_or_insert_with(|| stretches(j));
-                    if let Some((cost, len, strand)) = fraction_by_vote(ss, jc, hc, fp.min_identity) {
-                        let k = folds(jc.len(), hc.len(), fp.max_len_diff)[0];
-                        v.push((h, Join { fold: fold_on(jc, hc, k, strand, sc), arrays: Some((cost, len)) }));
-                    }
-                    n_arrays[0].fetch_add(1, Relaxed);
-                    n_arrays[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                    fit
+                })
+                .collect();
+            // the fractions in turn: its largest arrays are read once, and
+            // each keeps its reading as its own consensus between them
+            let (mut arr, mut sc): (Option<Vec<Stretch>>, _) = (None, new_sc());
+            let mut v: Vec<(usize, Join)> = Vec::new();
+            for (&h, m) in hosts.iter().zip(multiples) {
+                let hc = cons[h];
+                if jc.len() > hc.len() {
+                    v.extend(m);
+                    continue;
                 }
+                let t = Instant::now();
+                let ss = arr.get_or_insert_with(|| stretches(j));
+                if let Some((cost, len, strand)) = fraction_by_vote(ss, jc, hc, fp.min_identity) {
+                    let k = folds(jc.len(), hc.len(), fp.max_len_diff)[0];
+                    v.push((h, Join { fold: fold_on(jc, hc, k, strand, &mut sc), arrays: Some((cost, len)) }));
+                }
+                n_arrays[0].fetch_add(1, Relaxed);
+                n_arrays[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             }
             v.sort_by(|a, b| a.1.order(&b.1).then(a.0.cmp(&b.0)));
             (j, v)
@@ -653,6 +709,50 @@ mod tests {
         assert_eq!(folds(57, 171, d), [3]);
         assert_eq!((Multiple::Times(12).as_string(), Multiple::Part(2).as_string(), Multiple::ONE.as_string()), ("12".into(), "1/2".into(), "1".into()));
         assert_eq!((Multiple::Times(12).copies(9), Multiple::Part(2).copies(7), Multiple::Part(3).copies(7)), (108, 4, 2));
+    }
+
+    /// Fitting the multiples after the nearest on other threads, each from
+    /// the nearest's fit alone, gives the fit of fitting them in turn, at a
+    /// multiple and at a fraction, on either strand, where several
+    /// multiples fit (identity 0.5) and where none does, with few multiples
+    /// to try (fitted in turn) and many (more than [`SPLIT_FOLDS`]).
+    #[test]
+    fn multiples_on_all_threads_fit_as_in_turn() {
+        let mut g = Rng(0x51ab);
+        let seq = |n: usize, g: &mut Rng| -> Vec<u8> { (0..n).map(|_| (g.next() % 4) as u8).collect() };
+        let key = |f: Option<Fold>| f.map(|f| (f.multiple, f.cost, f.len, f.strand));
+        let mut sc = (Vec::new(), Vec::new());
+        let (mut fits, mut several, mut split) = (0, 0, 0);
+        for t in 0..40 {
+            // a unit of 12 to 68 bp 3 to 11 times, or one of 12 to 14 bp 28
+            // to 33 times (many multiples to try), and part of one more
+            let (h, reps) = if t % 2 == 0 { (seq(12 + (t % 9) * 7, &mut g), 3 + t % 9) } else { (seq(12 + t % 3, &mut g), 28 + t % 6) };
+            let mut q = h.repeat(reps);
+            q.extend_from_slice(&h[..(t * 5) % h.len()]);
+            let rate = [20, 8, 5, 3][t % 4];
+            let mut q: Vec<u8> = q.iter().map(|&c| if g.next().is_multiple_of(rate) { (g.next() % 4) as u8 } else { c }).collect();
+            if t % 5 == 4 {
+                q = revcomp(&q);
+            }
+            if t % 7 == 6 {
+                q = seq(q.len(), &mut g);
+            }
+            for &mi in if t % 2 == 0 { &[0.7, 0.5][..] } else { &[0.5][..] } {
+                let fp = FoldParams { min_identity: mi, max_len_diff: 0.15, min_unit: 1, max_unit: 100_000 };
+                for (a, b) in [(&q, &h), (&h, &q)] {
+                    let want = fold_fit(a, b, &fp, &mut sc);
+                    assert_eq!(key(fold_fit_split(a, b, &fp, &mut sc)), key(want), "case {t}, identity {mi}");
+                    fits += want.is_some() as usize;
+                    let ks = folds(a.len(), b.len(), fp.max_len_diff);
+                    if ks.len() > SPLIT_FOLDS {
+                        split += want.is_some() as usize;
+                    } else {
+                        several += (ks.iter().filter(|&&k| fold_fit_at(a, b, &[k], mi, None, &mut sc).is_some()).count() > 1) as usize;
+                    }
+                }
+            }
+        }
+        assert!(fits > 60 && several > 25 && split > 15, "{fits} fits, {several} with several multiples, {split} split");
     }
 
     /// Rotations of a repeated unit past the unit repeat the earlier ones:
