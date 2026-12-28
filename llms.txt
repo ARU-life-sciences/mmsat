@@ -13,7 +13,7 @@ Facts to rely on:
 
 ## Command line
 
-`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--mask-min N] [--trf] [--rm-out] [--no-provenance] [-q | -v | -vv] [--log FILE]`
+`mmsat find INPUT -o PREFIX [-j THREADS] [--json] [--monomers] [--satellites-only] [--min-len 1000] [--min-copies 3] [--max-period 10000] [--min-identity 0.65] [--batch-mb 100] [--family-divergence] [--templates FASTA [--template-identity 0.7]] [--hor-pairs [--hor-pairs-div 0.03] [--hor-pairs-min 10]] [--superfamilies] [--mask-min N] [--trf] [--rm-out] [--no-provenance] [-q | -v | -vv] [--log FILE]`
 
 Writes:
 
@@ -28,6 +28,7 @@ Analyses, each only when asked for; they never change the tables above:
 - `PREFIX.templates.tsv` (`--templates FASTA`): one row per family named after a known repeat: family, template, identity, distance, strand, offset, cons_len, template_len, arrays, total_bp. Exact circular edit distance over every rotation and both strands; identity = 1 - distance / longer length >= 0.7 and lengths within 15%.
 - `PREFIX.hor_pairs.tsv` (`--hor-pairs`): runs of >= 10 monomers matching another run monomer by monomer (each pair differs at <= 3% of the family consensus positions), within an array, between arrays and between sequences: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, monomers, mismatches, max_mismatches, divergence. `parallel` (same order) only between arrays on the same strand, `inverted` (reverse order, an inversion) only between arrays on opposite strands. Families with consensus 50-5,000 bp. Large for human: CHM13 gives 6.4 million rows (953,629 in the summary).
 - `PREFIX.hor_summary.tsv` (`--hor-pairs`): the runs by array pair, orientation and shift: family, seq1, start1, end1, array1, strand1, seq2, start2, end2, array2, strand2, orientation, shift, runs, monomers, longest, mismatches, divergence. Shift: monomers from a monomer of array1 to its partner in array2, each array counted along the family's orientation; within one array, the HOR length and its multiples.
+- `PREFIX.superfamilies.tsv` (`--superfamilies`): families that are one satellite at another length, one row per family in a superfamily of >= 2 families, founder first: superfamily, family, relation, strand, identity, array_identity, cons_len, founder_len, arrays, total_bp. The founder is the largest family; relation `1` (founder), `k` (consensus k times the founder's: a HOR unit of k monomers; joins when it matches the founder's consensus repeated k times at identity >= 0.7, lengths within 15% of k times) or `1/k` (an array called at a fraction of a monomer; joins when most bases of its 8 largest arrays read as the founder's consensus at >= 0.7 and at least as well as their own; array_identity is that identity, NA otherwise). Families of 50-10,000 bp. A family joins only a founder (star, no chaining); the rule and code of `mmsat compare`'s multiples.
 
 More outputs, each only when asked for; they never change the tables above:
 
@@ -44,7 +45,7 @@ More outputs, each only when asked for; they never change the tables above:
 - `with_hor`, `families`, `satellites_only`, `threads`, `seconds`;
 - only with `--trf`: `outputs.trf`; only with `--rm-out`: `outputs.rm_out`;
 - only with `--mask-min`: `outputs.mask` and `mask_bp` (bases in mask.bed, after `families`);
-- only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, and `named_families`, `hor_pair_runs` after `families`.
+- only with the analyses: `outputs.divergence`, `outputs.templates`, `outputs.hor_pairs`, `outputs.hor_summary`, `outputs.superfamilies`, and `named_families`, `hor_pair_runs`, `superfamilies`, `families_joined` after `families`.
 
 `mmsat compare A.fa B.fa [C.fa ...] -o PREFIX [--names a,b,c] [--groups seq2group.tsv] [-j THREADS] [--json]` compares tandem repeats across groups (genomes, haplotypes, subgenomes). Each input is one group named after its file (or `--names`); `--groups` maps `sequence<TAB>group` or `input<TAB>sequence<TAB>group` and leaves out sequences not listed (one input with `--groups` splits a polyploid into subgenomes). It runs `find` on each input with the same options (`--min-len`, `--min-copies`, `--max-period`, `--min-identity`, `--satellites-only`), matches families across inputs (circular identity >= 0.7 over every rotation and both strands, lengths within 15%), joins families whose consensus is a multiple or a fraction of a larger family's (HOR units, half monomers; `--no-multiples` keeps them apart), and analyses families of 50-5,000 bp found in two groups or more. Writes:
 
@@ -76,13 +77,13 @@ Add `mmsat = { version = "0.4", default-features = false, features = ["fasta"] }
   - `families: Vec<Family>`, largest first;
   - `summary() -> Summary` (counts per detector, `covered_bp`);
   - `seq_name(&Array)`, `family_of(&Array)`, `arrays_by(Detector)`, `arrays_on(name)`;
-  - with `Params::analyses` set: `divergence: Option<Vec<ArrayDivergence>>` (one per array), `templates: Option<Vec<Option<TemplateHit>>>` (one per family; `template_of(&Array)`), `hor_pairs: Option<HorPairs>` (`len()`, `iter()` and `of_family(f)` give `HorPair { family, a: Block, b: Block, monomers, inverted, mismatches, max_mismatches, unit_len }`; `summary()` gives `HorPairSummary { family, a, b, inverted, shift, runs, monomers, longest, mismatches, unit_len }`).
-- `Analyses { family_divergence: bool, templates: Option<TemplateParams>, hor_pairs: Option<HorPairParams> }`, all off by default. `mmsat::read_templates(path)` reads templates from a FASTA.
+  - with `Params::analyses` set: `divergence: Option<Vec<ArrayDivergence>>` (one per array), `templates: Option<Vec<Option<TemplateHit>>>` (one per family; `template_of(&Array)`), `hor_pairs: Option<HorPairs>` (`len()`, `iter()` and `of_family(f)` give `HorPair { family, a: Block, b: Block, monomers, inverted, mismatches, max_mismatches, unit_len }`; `summary()` gives `HorPairSummary { family, a, b, inverted, shift, runs, monomers, longest, mismatches, unit_len }`), `superfamilies: Option<Vec<Option<Superfamily>>>` (one per family: `Superfamily { founder, relation: Multiple, strand, identity, array_identity: Option<f64> }` for a family in a superfamily of two or more, the founder included; `None` for a family on its own).
+- `Analyses { family_divergence: bool, templates: Option<TemplateParams>, hor_pairs: Option<HorPairParams>, superfamilies: Option<SuperfamilyParams> }`, all off by default. `mmsat::read_templates(path)` reads templates from a FASTA.
 - `Array`:
   - fields `seq` (index into `seqs`), `start`, `end`, `family` (index into `families`), `strand`, `detector`, `hor: Option<Hor>` (`mult`, `unit_bp`, `fraction`), `gc`, `score`;
   - methods `period()`, `n_copies()`, `identity()`, `identity_median()`, `consensus_seq()` (bases), `len()`.
 - Consensus fields (`consensus`, `consensus_family`, `Family::consensus`) are codes (A=0, C=1, G=2, T=3, other 4). Use the `*_seq()` methods for bases.
-- `mmsat::report::{write_bed, write_arrays, write_families, write_monomers}(&mut impl Write, &Report)` write the CLI's tables; `write_divergence`, `write_templates`, `write_hor_pairs`, `write_monomers_family` the analyses'.
+- `mmsat::report::{write_bed, write_arrays, write_families, write_monomers}(&mut impl Write, &Report)` write the CLI's tables; `write_divergence`, `write_templates`, `write_hor_pairs`, `write_superfamilies`, `write_monomers_family` the analyses'.
 - `mmsat::compare`: `let mut c = Comparer::new(Params::default(), CompareParams::default());` then `c.add_file(name, path, &ReadOptions, |seq| Some(group))` (or `add_sequences(name, &[Sequence], ...)`) per input, then `c.finish() -> Comparison` with `families` (`CrossFamily`: consensus, members, per-group `GroupCount`, analysed), `group_stats`, `pairs` (`PairStats`, `call: Call`), `arrays`, `exchange`, `timings`. `compare::write_{families,members,groups,pairs,arrays,exchange}` write the CLI's tables.
 - Threads: everything runs on rayon's current pool. `rayon::ThreadPoolBuilder::new().num_threads(n).build()?.install(|| ...)` limits them.
 

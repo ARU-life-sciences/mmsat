@@ -9,7 +9,7 @@
 | `PREFIX.families.tsv` | family | total length, largest first |
 | `PREFIX.monomers.tsv` (`--monomers`) | monomer copy | array, then start |
 
-Three analyses run after the families are known, each only when asked for ([Analyses](#analyses)). They never change the four tables above, and each writes a table of its own:
+Four analyses run after the families are known, each only when asked for ([Analyses](#analyses)). They never change the four tables above, and each writes a table of its own:
 
 | File | One row per | Sorted by |
 |---|---|---|
@@ -17,6 +17,7 @@ Three analyses run after the families are known, each only when asked for ([Anal
 | `PREFIX.templates.tsv` (`--templates FASTA`) | family named after a template | as `families.tsv` |
 | `PREFIX.hor_pairs.tsv` (`--hor-pairs`) | run of paired monomers | family, then first block, then second |
 | `PREFIX.hor_summary.tsv` (`--hor-pairs`) | array pair, orientation and shift | family, first array, second array, orientation, shift |
+| `PREFIX.superfamilies.tsv` (`--superfamilies`) | family in a superfamily of two families or more | founder (as `families.tsv`), founder first, then family |
 
 More outputs, each only when asked for, also never change the tables above ([More outputs](#more-outputs)):
 
@@ -173,7 +174,7 @@ With `--family-divergence` a sixth column follows:
 
 ## Analyses
 
-`--family-divergence`, `--templates` and `--hor-pairs` each add a table. They run once the families are known, on the arrays as they are, so the arrays, families and BED are byte for byte what a run without them writes. The idea of all three comes from TRASH_2 (MIT licence, © 2024 TRASH); the methods are mmsat's own.
+`--family-divergence`, `--templates`, `--hor-pairs` and `--superfamilies` each add a table. They run once the families are known, on the arrays as they are, so the arrays, families and BED are byte for byte what a run without them writes. The idea of the first three comes from TRASH_2 (MIT licence, © 2024 TRASH); the methods are mmsat's own.
 
 ### Family identity (`PREFIX.divergence.tsv`)
 
@@ -268,6 +269,32 @@ Within an HOR array every copy of the HOR pairs with every other copy, so the ta
 | 16 | `longest` | pairs in the longest run |
 | 17 | `mismatches` | differences summed over the pairs |
 | 18 | `divergence` | mismatches / (monomers × family consensus length), 4 decimals |
+
+### Superfamilies (`PREFIX.superfamilies.tsv`)
+
+`--superfamilies` links families that are one satellite at another length. Arrays share a family when their consensuses are 0.7 alike and their lengths within a ratio of 1.3, so an array that `find` calls at a higher-order repeat unit of k monomers (when the unit's monomer types are about 20% or more apart), or at half a monomer (when the monomer's halves are alike), makes a family of its own. Largest family first, a family of 50 to 10,000 bp joins a larger one by the rule `mmsat compare` uses to join families across genomes ([below](#mmsat-compare)):
+
+- at **k times** its length (k ≥ 2, within 15% of k times) when its consensus matches the larger consensus repeated k times at identity 0.7 or more (exact circular edit distance, over every rotation and both strands);
+- at **1/k** of its length when its own arrays read as the larger consensus: of its eight largest arrays of its own unit, those whose middle (4,000 bp, or two lengths of the larger consensus if more) aligns to that consensus, read circularly, at identity 0.7 or more and at least as well as to the family's own consensus must hold half their bases or more. Shorter arrays are not read: a short repeat inside a longer unit matches part of it. A fraction's consensus blends the parts of the monomer its copies alternate between, so it is not compared repeated.
+
+Candidates come from shared k-mers. A family joins the one it fits best (multiples before fractions, then fewer differences per base) that has not itself joined another, so every member is linked directly to its superfamily's **founder**, the largest family in it, and loosely similar families cannot chain into one superfamily. Units that are not multiples of one another (HOR units of 12 and 16 monomers, say) are linked only through a founder at the monomer.
+
+One row per family in a superfamily of two families or more, superfamily by superfamily (in the founders' order in `families.tsv`), founder first, then in family order. A family not in the table is a superfamily on its own.
+
+| # | Column | Meaning |
+|---|---|---|
+| 1 | `superfamily` | the founder's `F…` |
+| 2 | `family` | `F…` |
+| 3 | `relation` | the family's unit against the founder's consensus: `1` (the founder), `k` (k times it: a unit of k monomers) or `1/k` |
+| 4 | `strand` | `+`: the family's consensus matches the founder's as given; `-`: its reverse complement does |
+| 5 | `identity` | for `k`, of the family's consensus to the founder's repeated k times; for `1/k`, of the family's consensus repeated k times to the founder's (it can be below 0.7: fractions join by their arrays); 1 for the founder; 4 decimals |
+| 6 | `array_identity` | for `1/k`, of the arrays read to the founder's consensus: 1 − edits / bases, summed over the arrays that read as it; `NA` otherwise |
+| 7 | `cons_len` | the family's consensus length |
+| 8 | `founder_len` | the founder's consensus length |
+| 9 | `arrays` | arrays in the family |
+| 10 | `total_bp` | their total length |
+
+In human CHM13 the 171 bp alpha-satellite family F1 (81.2 Mb) founds a superfamily with families of 7 monomers (1,192 bp, 21 arrays of a few copies each, from the neighbour-copy detector, in monomeric alpha satellite) and 13 monomers (2,214 bp, 2 arrays). The active HOR arrays themselves are in F1 already: `find` calls them at the monomer and gives the HOR in `hor_mult` (12 on chrX, 6 on chr7, 16 on chr17, 34 on chrY). Checked with blastn (each family's consensus against its founder's, repeated; e ≤ 10⁻⁵), 152 of CHM13's 157 links hold, 24 of 26 on *A. thaliana* Kew-1, 266 of 274 on white clover and 83 of 88 on the fly *Loewia submetallica*; of as many unlinked pairs of the same shape (a family k times, or 1/k of, a founder's length that did not join it), 5, 0, 1 and 0. The links blastn does not support join short families (founders of 50 to 80 bp, or fractions of about 50 bp) near identity 0.7, the same limit as in `mmsat compare`. On CHM13 at 16 threads `--superfamilies` took 131.5 s against 121.0 s without it (medians of three runs, alternating on one node; the step itself 13.5 s) and 2.29 GB against 2.19 GB; on Kew-1, 6.3 s against 5.9 s.
 
 ## More outputs
 
@@ -378,7 +405,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 | `satellites_only` | whether `--satellites-only` was given |
 | `threads`, `seconds` | threads used and wall-clock time |
 
-With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_out`. With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs` and `hor_summary` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`) and `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`).
+With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_out`. With `--mask-min`, `outputs` gains `mask` and, after `families` (and the analyses' keys), `mask_bp` gives the bases in `mask.bed`. The analyses add keys only when they run, so without them the line is exactly as above: `outputs` gains `divergence`, `templates`, `hor_pairs`, `hor_summary` and `superfamilies` (the tables' paths), and after `families` come `named_families` (rows of `templates.tsv`, with `--templates`), `hor_pair_runs` (rows of `hor_pairs.tsv`, with `--hor-pairs`), and `superfamilies` and `families_joined` (superfamilies of two families or more, and the families that joined a founder, with `--superfamilies`).
 
 ## Exit status and messages
 
