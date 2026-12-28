@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Grouping arrays into families is faster again, with the same output: with `--no-provenance` the tables are byte for byte those of 0.4.0 on *A. thaliana* Kew-1 and human CHM13 (1 and 16 threads, `--monomers`, and with `--trf --rm-out --mask-min 10000 --hor-pairs --family-divergence`) and on the three largest *Viscum album* chromosomes (16 threads). On those three chromosomes (6.4 Gb) at 16 threads the family stage took 121.3 and 121.7 s instead of 303.5 and 290.8 s, and the whole run 584 and 581 s instead of 783 and 753 s; on CHM13 the stage took 4.0 and 4.6 s instead of 7.3 and 7.8 s (one node, runs in the order old, new, new, old). Most of the stage is aligning arrays' consensuses to candidate families, and most of those alignments fail. Each now aligns both strands at once, as the two 64-bit lanes of SSE2 registers, each up to the cost cut-off, where it aligned one strand and then the other up to the first one's cost (the same result), and the one-strand alignments compute two columns of the text at a time. The search for candidate families reads its k-mer lists 16 entries at a time; a family's k-mers are read in one pass round the circle, and its 10-mer lists are a flat table instead of a hash map; and arrays that may found a family get their canonical rotation and k-mers on all threads beforehand. The family timing lines (`-vv`) keep their layout; "fits ahead of founding" now includes that work, and founding in order is shorter by as much. Library: `align::search_within2` and `align::circular_within2`, two patterns of one length against one text at once.
+
 ## 0.4.0 (Triadenum)
 
 Every table now starts with a provenance line, an output change, hence 0.4.0; and a new command, `mmsat compare`, compares tandem repeats across genomes, haplotypes or subgenomes. It also takes in 0.3.1 (Athalamia), a crash fix that was never released on its own.
