@@ -229,9 +229,21 @@ impl MonomerSet {
         #[cfg(target_arch = "x86_64")]
         if simd_ok() {
             // SAFETY: the CPU has AVX2 and POPCNT
-            return unsafe { nearest_avx2(self, q, targets, skip) };
+            return unsafe { nearest_avx2(self, q, targets, skip, u32::MAX) };
         }
-        nearest_with::<false>(self, q, targets, skip)
+        nearest_with::<false>(self, q, targets, skip, u32::MAX)
+    }
+
+    /// [`MonomerSet::nearest`] when it is under `bound`, else `bound`: each
+    /// comparison stops once over `bound` or the fewest so far, so a
+    /// distant group of targets costs less.
+    pub fn nearest_under(&self, q: usize, targets: &[u32], bound: u32) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if simd_ok() {
+            // SAFETY: the CPU has AVX2 and POPCNT
+            return unsafe { nearest_avx2(self, q, targets, 0..0, bound) };
+        }
+        nearest_with::<false>(self, q, targets, 0..0, bound)
     }
 
     /// i and i + 1 are neighbours.
@@ -322,11 +334,10 @@ unsafe fn ham_known_avx2(a: &[u64], b: &[u64], w: usize, t: u32) -> u32 {
     s
 }
 
-/// [`MonomerSet::nearest`] on kernel `SIMD`.
+/// [`MonomerSet::nearest`] on kernel `SIMD`, counting only below `best`.
 #[inline(always)]
-fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
+fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>, mut best: u32) -> u32 {
     let pq = set.planes(q);
-    let mut best = u32::MAX;
     for &j in targets {
         let j = j as usize;
         if skip.contains(&j) {
@@ -347,8 +358,8 @@ fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], s
 /// The CPU must have AVX2 and POPCNT.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn nearest_avx2(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>) -> u32 {
-    nearest_with::<true>(set, q, targets, skip)
+unsafe fn nearest_avx2(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>, best: u32) -> u32 {
+    nearest_with::<true>(set, q, targets, skip, best)
 }
 
 /// [`ham`] four words at a time.
@@ -1071,7 +1082,14 @@ pub(crate) mod tests {
                     .min()
                     .unwrap_or(u32::MAX);
                 assert_eq!(set.nearest(q, &targets, skip.clone()), want, "l {l}, q {q}");
-                assert_eq!(nearest_with::<false>(&set, q, &targets, skip), want);
+                assert_eq!(nearest_with::<false>(&set, q, &targets, skip, u32::MAX), want);
+                // under a bound: the least count below it, else the bound
+                let all = targets.iter().map(|&j| set.mismatches_known(q, j as usize)).min().unwrap_or(u32::MAX);
+                for bound in [0, 1, all.saturating_sub(1), all, all.saturating_add(1), u32::MAX] {
+                    let got = set.nearest_under(q, &targets, bound);
+                    assert_eq!(got, all.min(bound), "l {l}, q {q}, bound {bound}");
+                    assert_eq!(nearest_with::<false>(&set, q, &targets, 0..0, bound), got);
+                }
             }
             assert_eq!(set.nearest(0, &[], 0..0), u32::MAX);
         }

@@ -2,7 +2,8 @@
 //! sharing one satellite family whose copies are one pool (homogenised),
 //! kept apart (separate), or of one group's type in both with a remnant of
 //! the other's (takeover); a family in one group only; a complete
-//! takeover told apart by a third group; one input split into groups.
+//! takeover told apart by a third group; one input split into groups; the
+//! support of calls.
 
 use mmsat::compare::{Call, CompareParams, Comparer, Comparison, Multiple};
 use mmsat::{Params, Sequence};
@@ -296,6 +297,44 @@ fn results_do_not_depend_on_threads() {
     assert!(one.iter().all(|t| !t.is_empty()));
 }
 
+/// Support (the share of bootstrap replicates over sequences giving the
+/// call) is high for a clear call, and is the only thing the replicates
+/// change: without them, the tables but those three columns are the same.
+#[test]
+fn support_comes_from_replicates_and_changes_nothing_else() {
+    let mut r = Rng(0x40_0002);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", (0..4).map(|_| chromosome(&mut r, &b)).collect());
+    let run = |reps: usize, seed: u64| {
+        let cp = CompareParams { replicates: reps, seed, exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() };
+        let mut c = Comparer::new(Params::default(), cp);
+        c.add_sequences("A", &ga, |_| Some("A".to_string()));
+        c.add_sequences("B", &gb, |_| Some("B".to_string()));
+        c.finish()
+    };
+    let c = run(200, 1);
+    let p = pair(&c, "A", "B");
+    // separate unless a group draws one chromosome only (1 in 64 for each)
+    assert_eq!(p.call, Call::Separate);
+    assert!(p.support > 0.9 && p.support + p.alt_support <= 1.0, "{p:#?}");
+    assert!(p.alt_call.is_none_or(|x| x == Call::Few), "{p:#?}");
+    let cut = |t: &[u8], k: usize| -> Vec<String> {
+        String::from_utf8_lossy(t).lines().map(|l| l.split('\t').take(k).collect::<Vec<_>>().join("\t")).collect()
+    };
+    let (with, without, other) = (tables(&c), tables(&run(0, 1)), tables(&run(200, 2)));
+    for i in [0, 1, 2, 4, 5] {
+        assert_eq!(with[i], without[i], "table {i}");
+    }
+    assert_eq!(cut(&with[3], 29), cut(&without[3], 29));
+    let last = |t: &[u8]| -> Vec<String> { String::from_utf8_lossy(t).lines().map(|l| l.split('\t').skip(29).collect::<Vec<_>>().join("\t")).collect() };
+    assert_eq!(last(&with[3])[0], "support\talt_call\talt_support");
+    assert!(last(&without[3])[1..].iter().all(|x| x == "NA\t-\tNA"), "{:?}", last(&without[3]));
+    // another seed, other draws, the same columns before
+    assert_eq!(cut(&with[3], 29), cut(&other[3], 29));
+    assert!(last(&other[3])[1..].iter().all(|x| !x.starts_with("NA")));
+}
+
 /// A chromosome as [`chromosome`], its founder `drift` per mille from
 /// `variant`.
 fn chromosome_with(r: &mut Rng, variant: &[u8], drift: u64) -> Vec<u8> {
@@ -310,7 +349,9 @@ fn chromosome_with(r: &mut Rng, variant: &[u8], drift: u64) -> Vec<u8> {
 }
 
 /// How often the call is right over many seeds, by scenario, chromosomes
-/// per group and per-chromosome drift, for several private margins
+/// per group and per-chromosome drift, for several private margins, and the
+/// mean support of right and wrong calls; `CALLS=1` also prints a `call`
+/// line per call
 /// (`REPLICATES=20 cargo test --release --test compare -- --ignored --nocapture`).
 #[test]
 #[ignore]
@@ -327,11 +368,14 @@ fn call_accuracy_over_replicates() {
         })
         .unwrap_or(vec![(1.5, 2), (1.25, 3), (1.25, 2), (1.0, 4), (1.0, 3)]);
     let seeds: u64 = std::env::var("REPLICATES").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
-    println!("scenario\tn\tdrift\tratio\tadd\tright\tof\tcalls");
+    let lines = std::env::var_os("CALLS").is_some();
+    println!("scenario\tn\tdrift\tratio\tadd\tright\tof\tcalls\tright_support\twrong_support");
     for scenario in ["pool", "pool1", "separate", "takeover", "outgroup"] {
         for n in [4usize, 8] {
             for drift in [15u64, 30] {
-                let mut tally: Vec<(usize, usize, std::collections::BTreeMap<String, usize>)> = vec![(0, 0, Default::default()); margins.len()];
+                // right, of, calls, support summed over right and over wrong calls
+                type Tally = (usize, usize, std::collections::BTreeMap<String, usize>, f64, f64);
+                let mut tally: Vec<Tally> = vec![(0, 0, Default::default(), 0.0, 0.0); margins.len()];
                 for seed in 0..seeds {
                     let mut r = Rng(0x51_0000 + seed * 7919 + n as u64 * 31 + drift);
                     let (a, b) = variants(&mut r);
@@ -379,12 +423,40 @@ fn call_accuracy_over_replicates() {
                             t.0 += usize::from(ok);
                             t.1 += 1;
                             *t.2.entry(format!("{x}{y}:{}", p.call.as_str())).or_default() += 1;
+                            if ok {
+                                t.3 += p.support;
+                            } else {
+                                t.4 += p.support;
+                            }
+                            if lines {
+                                println!(
+                                    "call\t{scenario}\t{n}\t{drift}\t{ratio}\t{add}\t{seed}\t{x}{y}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}\t{:.4}\t{:.4}",
+                                    want.as_str(),
+                                    p.call.as_str(),
+                                    if ok { "right" } else { "wrong" },
+                                    p.support,
+                                    p.alt_call.map_or("-", Call::as_str),
+                                    p.alt_support,
+                                    p.private[0],
+                                    p.private[1]
+                                );
+                            }
                         }
                     }
                 }
                 for (m, t) in tally.iter().enumerate() {
                     let calls: Vec<String> = t.2.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                    println!("{scenario}\t{n}\t{drift}\t{}\t{}\t{}\t{}\t{}", margins[m].0, margins[m].1, t.0, t.1, calls.join(","));
+                    let mean = |s: f64, k: usize| if k > 0 { format!("{:.3}", s / k as f64) } else { "NA".to_string() };
+                    println!(
+                        "{scenario}\t{n}\t{drift}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        margins[m].0,
+                        margins[m].1,
+                        t.0,
+                        t.1,
+                        calls.join(","),
+                        mean(t.3, t.0),
+                        mean(t.4, t.1 - t.0)
+                    );
                 }
             }
         }
