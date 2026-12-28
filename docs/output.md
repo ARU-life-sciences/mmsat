@@ -38,7 +38,7 @@ Conventions shared by every table:
   - a short-period array of another period inside a satellite or diverged array is kept (a microsatellite inside a satellite monomer, say);
   - a diverged array may run into the edge of a satellite array.
 
-  Where two detectors find the same repeat (a short array of the satellite's period, or a diverged array whose unit is a few short units), one array is kept. On human chr21, 2,439 of 12,825 arrays overlap another, mostly short arrays nested in satellite or diverged arrays. `bedtools merge` gives the bases covered.
+  Where two detectors find the same repeat (a short array of the satellite's period, or a diverged array whose unit is a few short units), one array is kept. On human chr21, 1,854 of 12,202 arrays overlap another, mostly short arrays nested in satellite or diverged arrays. `bedtools merge` gives the bases covered.
 - **Detectors.** Three detectors find arrays, and the `detector` column says which one found each array:
   - `satellite` (the satellite engine): k-mer recurrence, any period up to 10 kb, long arrays (at least 1 kb and 3 copies by default). Only these arrays get higher-order-repeat (HOR) columns.
   - `short` (the short-period detector): periods 1 to 50 bp, aligned with TRF's scores (match +2, mismatch and indel −7).
@@ -92,7 +92,7 @@ BED6, then four extra columns. It sorts and merges as plain BED (`sort -k1,1 -k2
 
 ```
 #seq	start	end	name	score	strand	period	copies	identity	cons_len
-chr21	0	3010	F64	923	+	6	499	0.9568	6
+chr21	0	3010	F52	923	+	6	499	0.9568	6
 ```
 
 ## PREFIX.arrays.tsv
@@ -121,9 +121,9 @@ chr21	0	3010	F64	923	+	6	499	0.9568	6
 
 ```
 #seq	start	end	length	array	family	strand	period	cons_len	copies	identity	identity_median	hor_mult	hor_unit_bp	hor_fraction	hor_identity	gc	consensus	detector
-chr21	468927	516000	47073	A114	F3	+	68	65	692	0.7965	0.7941	28	1906	0.182	0.9253	0.469	ACTCTTGTCTAGGCTCTGCCTACAGGGGACATTGAGACATCTGCACTGATCACCCAGGTGATGTA	satellite
-chr21	6588	6619	31	A4	F19	-	2	2	16	1.0000	1.0000	0	0	0.000	0.0000	0.484	AC	short
-chr21	45326	45602	276	A9	F27	+	23	23	14	0.7224	0.6538	0	0	0.000	0.0000	0.123	TTAATATAACTTTAATATAAGTA	diverged
+chr21	468927	516000	47073	A113	F3	+	68	65	692	0.7965	0.7941	28	1906	0.182	0.9253	0.469	ACTCTTGTCTAGGCTCTGCCTACAGGGGACATTGAGACATCTGCACTGATCACCCAGGTGATGTA	satellite
+chr21	6588	6619	31	A4	F15	-	2	2	16	1.0000	1.0000	0	0	0.000	0.0000	0.484	AC	short
+chr21	249993	252627	2634	A75	F32	+	75	74	36	0.7572	0.7632	0	0	0.000	0.0000	0.424	TCCTTTTCCCCATGGATATTAGGAACAATATCACAGGGGGGTGTACACTTCCTGCGCTATTTGGAGTAATATCA	diverged
 ```
 
 In the first row, a 65 bp monomer is organised into HOR units of 28 monomers (1,906 bp). 18% of its monomers lie in runs of supported monomers, and successive units are about 93% alike.
@@ -294,7 +294,7 @@ One row per family in a superfamily of two families or more, superfamily by supe
 | 9 | `arrays` | arrays in the family |
 | 10 | `total_bp` | their total length |
 
-In human CHM13 the 171 bp alpha-satellite family F1 (81.2 Mb) founds a superfamily with families of 7 monomers (1,192 bp, 21 arrays of a few copies each, from the neighbour-copy detector, in monomeric alpha satellite) and 13 monomers (2,214 bp, 2 arrays). The active HOR arrays themselves are in F1 already: `find` calls them at the monomer and gives the HOR in `hor_mult` (12 on chrX, 6 on chr7, 16 on chr17, 34 on chrY). Checked with blastn (each family's consensus against its founder's, repeated; e ≤ 10⁻⁵), 152 of CHM13's 157 links hold, 24 of 26 on *A. thaliana* Kew-1, 266 of 274 on white clover and 83 of 88 on the fly *Loewia submetallica*; of as many unlinked pairs of the same shape (a family k times, or 1/k of, a founder's length that did not join it), 5, 0, 1 and 0. The links blastn does not support join short families (founders of 50 to 80 bp, or fractions of about 50 bp) near identity 0.7, the same limit as in `mmsat compare`. On CHM13 at 16 threads `--superfamilies` took 131.5 s against 121.0 s without it (medians of three runs, alternating on one node; the step itself 13.5 s) and 2.29 GB against 2.19 GB; on Kew-1, 6.3 s against 5.9 s.
+In human CHM13 the 171 bp alpha-satellite family F1 (81.2 Mb) founds a superfamily with families of 7 monomers (1,192 bp, 21 arrays of a few copies each, from the neighbour-copy detector, in monomeric alpha satellite) and 13 monomers (2,214 bp, 2 arrays). The active HOR arrays themselves are in F1 already: `find` calls them at the monomer and gives the HOR in `hor_mult` (12 on chrX, 6 on chr7, 16 on chr17, 34 on chrY). Checked with blastn (each family's consensus against its founder's, repeated; e ≤ 10⁻⁵), 142 of CHM13's 147 links hold, 16 of 17 on *A. thaliana* Kew-1, 245 of 246 on white clover and 72 of 74 on the fly *Loewia submetallica*; of as many unlinked pairs of the same shape (a family k times, or 1/k of, a founder's length that did not join it), 4, 0, 1 and 0. The links blastn does not support join short families (founders of 50 to 123 bp, or fractions of 50 to 71 bp) near identity 0.7, the same limit as in `mmsat compare`. On CHM13 at 16 threads `--superfamilies` took 131.5 s against 121.0 s without it (medians of three runs, alternating on one node; the step itself 13.5 s) and 2.29 GB against 2.19 GB; on Kew-1, 6.3 s against 5.9 s.
 
 ## More outputs
 
@@ -335,7 +335,7 @@ Every array in the layout of Tandem Repeats Finder's `.dat` file (TRF 4.09, `-d`
 
 How they are computed: the array is aligned to its consensus, wrapping around from one copy to the next, end to end, with TRF's scores, starting at whichever position of the consensus scores best (the phase). Copies are cut where the alignment comes back to that position, and copy *k* is compared with copy *k* + 1 column by column through their alignments to the consensus: two bases a match or mismatch, a base against a deletion an indel; inserted bases after a position both cover are compared in order, the surplus counted as indels. These definitions were worked out from TRF's own output, run as a black box; recomputed from TRF's consensus and sequence they give TRF's value for 14,732 of TRF's 14,791 *A. thaliana* Kew-1 arrays (score), 14,765 (copies), 14,579 and 14,581 (% matches, % indels), 14,790 (composition) and 14,790 (entropy). The differences come from ties between equally good alignments and, for the score, from a phase that scores better than the one TRF fixed. Arrays longer than 16.8 million cells (length × consensus size) are aligned copy by copy at unit cost instead, and the counts are taken from those alignments; their score can be below TRF's minimum of 50, even negative, and arrays of the other detectors can also score below 50.
 
-On the 4,975 Kew-1 arrays that mmsat and TRF call at the same start, end and consensus size, the two agree on copies for 4,971, % matches 4,921, % indels 4,916, score 4,875, composition 4,975 and entropy 4,975; where the consensus is also the same (4,209 arrays), on copies, score, composition and entropy for all, and % matches for 4,203 and % indels for 4,198 (each within 3). `period` agrees for 4,860 (TRF estimates it from the distances between matches; mmsat takes its median copy length).
+On the 5,034 Kew-1 arrays that mmsat and TRF call at the same start, end and consensus size, the two agree on copies for 5,029, % matches 4,977, % indels 4,971, score 4,925, composition 5,034 and entropy 5,034; where the consensus is also the same (4,251 arrays), on copies, score, composition and entropy for all, and % matches for 4,245 and % indels for 4,240 (each within 3). `period` agrees for 4,915 (TRF estimates it from the distances between matches; mmsat takes its median copy length).
 
 ### RepeatMasker layout (`PREFIX.rm.out`, `--rm-out`)
 
@@ -361,7 +361,7 @@ score  div. del. ins.  sequence    begin     end    (left)    repeat         cla
 | position in repeat | `1`, the consensus positions the alignment covers, `(0)`, as RepeatMasker writes simple repeats (for `C`: `(0)`, covered, `1`) |
 | ID | the array's number (`A12` is 12) |
 
-**The class line.** RepeatMasker's `Simple_repeat` units go up to 13 bp in human CHM13, but the bases of mmsat's arrays with longer units are often its `Simple_repeat` too. Against the RepeatMasker annotation of CHM13 that UCSC serves for hs1 (`hs1.repeatMasker.out.gz`), each mmsat array was labelled `Simple_repeat` or `Satellite` by which of RepeatMasker's two classes covers more of its bases (314,875 of 701,407 arrays are covered by either). The rule "`Simple_repeat` up to T bp of consensus" agrees with that label for most bases at T = 20: 264,503 of the 314,875 arrays (84.0%) and 225.9 of their 300.2 Mb (75.3%), against 245,971 (78.1%) and 223.3 Mb (74.4%) at T = 13 and 292,466 (92.9%) but 202.1 Mb (67.3%) at T = 50. Adding an array-length cap only lowered agreement. Most of the disagreeing bases are RepeatMasker `Simple_repeat` calls inside mmsat arrays of longer units (62.8 Mb); the rest are arrays of units up to 20 bp that RepeatMasker calls `Satellite` (11.5 Mb). RepeatMasker is not consistent there either: it calls `(GAATG)n`, the HSat3 unit, `Satellite` for 9.5 Mb and `Simple_repeat` for 15.2 Mb. `Low_complexity` (A-rich, GA-rich and polypurine stretches) is about composition rather than periodicity, and mmsat leaves it out; `mmft dust` finds such stretches.
+**The class line.** RepeatMasker's `Simple_repeat` units go up to 13 bp in human CHM13, but the bases of mmsat's arrays with longer units are often its `Simple_repeat` too. Against the RepeatMasker annotation of CHM13 that UCSC serves for hs1 (`hs1.repeatMasker.out.gz`), each mmsat array was labelled `Simple_repeat` or `Satellite` by which of RepeatMasker's two classes covers more of its bases (305,738 of 680,740 arrays are covered by either). The rule "`Simple_repeat` up to T bp of consensus" agrees with that label for most bases at T = 20: 263,997 of the 305,738 arrays (86.3%) and 225.3 of their 294.2 Mb (76.6%), against 246,106 (80.5%) and 223.1 Mb (75.8%) at T = 13 and 285,401 (93.3%) but 198.0 Mb (67.3%) at T = 50. Adding an array-length cap only lowered agreement. Most of the disagreeing bases are RepeatMasker `Simple_repeat` calls inside mmsat arrays of longer units (57.4 Mb); the rest are arrays of units up to 20 bp that RepeatMasker calls `Satellite` (11.5 Mb). RepeatMasker is not consistent there either: it calls `(GAATG)n`, the HSat3 unit, `Satellite` for 9.5 Mb and `Simple_repeat` for 15.2 Mb. `Low_complexity` (A-rich, GA-rich and polypurine stretches) is about composition rather than periodicity, and mmsat leaves it out; `mmft dust` finds such stretches.
 
 ## JSON summary (`--json`)
 
@@ -379,15 +379,15 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
   },
   "sequences": 1,
   "bp": 45090682,
-  "arrays": 12825,
-  "array_bp": 7482089,
-  "covered_bp": 6919618,
-  "by_detector": {"satellite": 541, "short": 9771, "diverged": 2513},
+  "arrays": 12202,
+  "array_bp": 6890400,
+  "covered_bp": 6417826,
+  "by_detector": {"satellite": 541, "short": 9866, "diverged": 1795},
   "with_hor": 48,
-  "families": 4330,
+  "families": 4316,
   "satellites_only": false,
   "threads": 4,
-  "seconds": 7.4
+  "seconds": 8.3
 }
 ```
 
@@ -418,15 +418,15 @@ With `--trf`, `outputs` gains `trf` (the `.dat` file), and with `--rm-out`, `rm_
 stderr is the run log, in the form every mm\* tool writes. For `mmsat find chm13v2.0.fa.gz -o chm13 -j 16 --monomers` on a shared node:
 
 ```
-mmsat 0.4.0 find · started 2026-12-16 12:41:06 UTC · 16 threads · chm13v2.0.fa.gz (981 MB)
+mmsat 0.4.0 find · started 2026-12-28 19:09:38 UTC · 16 threads · chm13v2.0.fa.gz (981 MB)
 mmsat [0:00:00] finding tandem arrays in chm13v2.0.fa.gz, 100 Mb at a time
-mmsat [0:03:05] read 25 sequences, 3117292070 bp; grouping arrays into families
-mmsat [0:04:13] writing tables to chm13.*
-mmsat [0:04:21] 25 sequences, 3117292070 bp; 701407 arrays (377093890 bp), 200659 families; scan 16.7s, arrays 125.2s, HOR 70.2s, diverged 72.8s (194427 arrays), short 170.2s (560929 arrays), families 36.4s
-mmsat done in 4m22s · CPU 33m26s (7.7 cores) · peak memory 2.4 GB
+mmsat [0:02:40] read 25 sequences, 3117292070 bp; grouping arrays into families
+mmsat [0:03:02] writing tables to chm13.*
+mmsat [0:03:07] 25 sequences, 3117292070 bp; 680740 arrays (366231967 bp), 201788 families; scan 13.3s, arrays 95.1s, HOR 60.0s, diverged 65.4s (165042 arrays), short 97.4s (560929 arrays), families 7.0s
+mmsat done in 3m08s · CPU 30m29s (9.7 cores) · peak memory 2.4 GB
 ```
 
-The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189321420 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
+The second-last line holds what 0.3's one summary line held (sequences, arrays and their bases, families, time per stage); the last gives wall time, CPU time and peak memory. With `--mask-min`, a line before them gives the mask (`mask: 2125 intervals, 189257110 bp, from arrays of at least 10000 bp` on CHM13). An error ends the log with `mmsat failed after …` and `mmsat: error: …` naming the file. The level:
 
 | Flag | Environment | Shows |
 |---|---|---|

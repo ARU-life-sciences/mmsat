@@ -115,8 +115,8 @@ or 1 to 50 bp (short). TRASH_2's false positives are array ends cut at its windo
 runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l` limit.
 
 - **Threads.** Kew-1 output is identical on 1, 4 and 8 threads (46, 14, 8 s).
-- **TRF and RepeatMasker layouts.** The `--trf` score agrees with TRF's for 4,875 of the 4,975
-  Kew-1 arrays both call at one place; the `--rm-out` class matches RepeatMasker's for 84% of
+- **TRF and RepeatMasker layouts.** The `--trf` score agrees with TRF's for 4,925 of the 5,034
+  Kew-1 arrays both call at one place; the `--rm-out` class matches RepeatMasker's for 86% of
   CHM13 arrays it calls either class.
 - **HORs.** In CHM13 the `--hor-pairs` shifts within alpha-satellite arrays are multiples of the
   known HOR lengths (12 monomers on chrX, 16 on chr17, 34 on chrY).
