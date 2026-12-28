@@ -122,7 +122,7 @@ runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l`
   known HOR lengths (12 monomers on chrX, 16 on chr17, 34 on chrY).
 - **compare.** On simulated groups 1,380 of 1,400 calls were right. Across CHM13 and six T2T apes,
   human alpha-satellite monomers are nearer their relatives in chimpanzee (0.083 differences per
-  position) than in gorilla (0.095), the orangutans (0.137) and siamang (0.179).
+  position) than in gorilla (0.095), the orangutans (0.137–0.140) and siamang (0.179).
 
 [docs/benchmarks.md](docs/benchmarks.md) has the method, results and scripts (`bench/`).
 
