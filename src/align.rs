@@ -175,59 +175,142 @@ pub fn edit_distance(q: &[u8], r: &[u8]) -> u32 {
     prev[m]
 }
 
+/// The match masks of a pattern for the bit-parallel searches: for codes 0-3,
+/// `w` words each whose bit i of word b is set where row 64·b + i + 1 of the
+/// pattern holds that base; then `w` zero words, for codes above 3 (N
+/// matches nothing).
+fn peq_table(pat: &[u8], w: usize) -> Vec<u64> {
+    let mut peq = vec![0u64; 5 * w];
+    for (i, &c) in pat.iter().enumerate() {
+        if c < 4 {
+            peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    peq
+}
+
+/// One Myers/Hyyrö step of a block of 64 pattern rows to the next column,
+/// without branches: `pv` and `mv` hold the block's vertical deltas (+1, −1),
+/// `eq` its match mask for the column's text base, and the horizontal delta
+/// into its top row comes as two bits (`hp` for +1, `hm` for −1, at most one
+/// set). Returns the delta out of the row of bit `top` the same way.
+#[inline(always)]
+fn block_step(pv: &mut u64, mv: &mut u64, eq: u64, hp: u64, hm: u64, top: u32) -> (u64, u64) {
+    let (p, m) = (*pv, *mv);
+    let xv = eq | m;
+    let eqh = eq | hm;
+    let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
+    let ph = m | !(xh | p);
+    let mh = p & xh;
+    let out = ((ph >> top) & 1, (mh >> top) & 1);
+    let ph = (ph << 1) | hp;
+    let mh = (mh << 1) | hm;
+    *pv = mh | !(xv | ph);
+    *mv = ph & xv;
+    out
+}
+
+/// A block's vertical deltas, +1 and −1, as [`block_step`] keeps them.
+type Vd = (u64, u64);
+
+/// The sum of the vertical deltas over the first `rows` rows of a block:
+/// the cost at its last row less the cost above it.
+#[inline]
+fn vd_sum(s: Vd, rows: usize) -> i64 {
+    let mask = if rows >= 64 { !0 } else { (1u64 << rows) - 1 };
+    (s.0 & mask).count_ones() as i64 - (s.1 & mask).count_ones() as i64
+}
+
+/// Two text columns at once, the second a block behind the first, so that
+/// neither waits on the other's chain of deltas down the blocks (y >= 1):
+/// column A (match masks `ea`) on blocks 0..=y from the states in `st`, and
+/// column B (`eb`) on blocks 0..y from A's. B's states go to `st[..y]`, and
+/// A's to `sa[..=y]` when KEEP. Returns A's delta out of block y (out of the
+/// row of bit `top_y`), B's out of block y − 1, and A's state of block y.
+#[inline(always)]
+fn two_columns<const KEEP: bool>(st: &mut [Vd], sa: &mut [Vd], ea: &[u64], eb: &[u64], y: usize, top_y: u32) -> ((u64, u64), (u64, u64), Vd) {
+    let (st, ea, eb) = (&mut st[..=y], &ea[..=y], &eb[..y]);
+    let sa = if KEEP { &mut sa[..=y] } else { &mut sa[..0] };
+    let mut a = st[0];
+    let mut ha = block_step(&mut a.0, &mut a.1, ea[0], 0, 0, 63);
+    if KEEP {
+        sa[0] = a;
+    }
+    let mut hb = (0u64, 0u64);
+    for b in 1..y {
+        let mut a2 = st[b];
+        ha = block_step(&mut a2.0, &mut a2.1, ea[b], ha.0, ha.1, 63);
+        if KEEP {
+            sa[b] = a2;
+        }
+        hb = block_step(&mut a.0, &mut a.1, eb[b - 1], hb.0, hb.1, 63);
+        st[b - 1] = a;
+        a = a2;
+    }
+    let mut a2 = st[y];
+    ha = block_step(&mut a2.0, &mut a2.1, ea[y], ha.0, ha.1, top_y);
+    if KEEP {
+        sa[y] = a2;
+    }
+    hb = block_step(&mut a.0, &mut a.1, eb[y - 1], hb.0, hb.1, 63);
+    st[y - 1] = a;
+    (ha, hb, a2)
+}
+
 /// Best unit-cost alignment of all of `pat` to any substring of `text`:
 /// (edit distance, end position in `text`, exclusive). Bit-parallel,
-/// O(|text| · ⌈|pat|/64⌉). An empty pattern scores 0 at 0.
+/// O(|text| · ⌈|pat|/64⌉), two columns at a time (`two_columns`). An empty
+/// pattern scores 0 at 0.
 pub fn search(pat: &[u8], text: &[u8]) -> (u32, usize) {
     let m = pat.len();
     if m == 0 {
         return (0, 0);
     }
     let w = m.div_ceil(64);
-    let mut peq = vec![0u64; 4 * w];
-    for (i, &c) in pat.iter().enumerate() {
-        if c < 4 {
-            peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
-        }
-    }
-    let mut pv = vec![!0u64; w];
-    let mut mv = vec![0u64; w];
-    let high = 1u64 << ((m - 1) % 64);
+    let peq = peq_table(pat, w);
+    let last = ((m - 1) % 64) as u32;
     let mut score = m as i64;
     let mut best = (m as u32, 0usize);
-    for (j, &c) in text.iter().enumerate() {
-        let mut hin: i32 = 0;
-        for b in 0..w {
-            let eq = if c < 4 { peq[c as usize * w + b] } else { 0 };
-            let (p, mm) = (pv[b], mv[b]);
-            let xv = eq | mm;
-            let eqh = if hin < 0 { eq | 1 } else { eq };
-            let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
-            let mut ph = mm | !(xh | p);
-            let mut mh = p & xh;
-            let top = if b == w - 1 { high } else { 1u64 << 63 };
-            let hout = if ph & top != 0 {
-                1
-            } else if mh & top != 0 {
-                -1
-            } else {
-                0
-            };
-            ph <<= 1;
-            mh <<= 1;
-            if hin > 0 {
-                ph |= 1;
-            } else if hin < 0 {
-                mh |= 1;
+    if w == 1 {
+        let (mut pv, mut mv) = (!0u64, 0u64);
+        for (j, &c) in text.iter().enumerate() {
+            let (hp, hm) = block_step(&mut pv, &mut mv, peq[c.min(4) as usize], 0, 0, last);
+            score += hp as i64 - hm as i64;
+            if (score as u32) < best.0 {
+                best = (score as u32, j + 1);
             }
-            pv[b] = mh | !(xv | ph);
-            mv[b] = ph & xv;
-            hin = hout;
         }
-        score += hin as i64;
-        if (score as u32) < best.0 {
-            best = (score as u32, j + 1);
+        return best;
+    }
+    let row = |c: u8| &peq[c.min(4) as usize * w..][..w];
+    let mut st: Vec<Vd> = vec![(!0, 0); w];
+    let mut j = 0;
+    while j < text.len() {
+        let ea = row(text[j]);
+        let mut hs = [(0u64, 0u64); 2];
+        let cols = if j + 1 < text.len() {
+            let eb = row(text[j + 1]);
+            let (ha, hb, mut a) = two_columns::<false>(&mut st, &mut [], ea, eb, w - 1, last);
+            hs[0] = ha;
+            hs[1] = block_step(&mut a.0, &mut a.1, eb[w - 1], hb.0, hb.1, last);
+            st[w - 1] = a;
+            2
+        } else {
+            let mut h = (0u64, 0u64);
+            for (s, &e) in st[..w - 1].iter_mut().zip(&ea[..w - 1]) {
+                h = block_step(&mut s.0, &mut s.1, e, h.0, h.1, 63);
+            }
+            let s = &mut st[w - 1];
+            hs[0] = block_step(&mut s.0, &mut s.1, ea[w - 1], h.0, h.1, last);
+            1
+        };
+        for (i, h) in hs[..cols].iter().enumerate() {
+            score += h.0 as i64 - h.1 as i64;
+            if (score as u32) < best.0 {
+                best = (score as u32, j + i + 1);
+            }
         }
+        j += cols;
     }
     best
 }
@@ -239,7 +322,10 @@ pub fn search(pat: &[u8], text: &[u8]) -> (u32, usize) {
 /// column, so each column computes the blocks down to the one holding that
 /// row. Rows below it stand in as rising by one a row (an overestimate:
 /// cells within k come out exact, the rest above k). The search stops once
-/// the last row is out of reach within k for the rest of the text.
+/// the last row is out of reach within k for the rest of the text. Columns
+/// go two at a time (`two_columns`); the second gets the blocks the first
+/// leaves it once the first's last block is known, so each column computes
+/// what it would alone.
 pub fn search_within(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
     let m = pat.len();
     let w = m.div_ceil(64);
@@ -249,73 +335,128 @@ pub fn search_within(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
     if (w <= 2 * (k as usize / 64 + 1) && !cfg!(test)) || m == 0 {
         return search(pat, text);
     }
-    let mut peq = vec![0u64; 4 * w];
-    for (i, &c) in pat.iter().enumerate() {
-        if c < 4 {
-            peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
-        }
-    }
+    let peq = peq_table(pat, w);
+    let row = |c: u8| &peq[c.min(4) as usize * w..][..w];
     let rows = |b: usize| if b + 1 == w { m - 64 * b } else { 64 };
-    let high = 1u64 << ((m - 1) % 64);
-    let k = k as i64;
-    let mut pv = vec![!0u64; w];
-    let mut mv = vec![0u64; w];
-    // the cost at each block's last row (column 0: the row's index)
-    let mut score: Vec<i64> = (0..w).map(|b| (64 * b + rows(b)) as i64).collect();
-    // the last block computed: the one holding row min(k, m)
+    let top = |b: usize| if b + 1 == w { ((m - 1) % 64) as u32 } else { 63 };
+    let (k, n) = (k as i64, text.len());
+    // the blocks' states at the last column computed, and the first of two
+    // columns' (for its drops)
+    let mut st: Vec<Vd> = vec![(!0, 0); w];
+    let mut sa: Vec<Vd> = vec![(0, 0); w];
+    // the last block computed, the one holding row min(k, m) at first, and
+    // the cost at its last row (column 0: the row's index); the blocks above
+    // it are not kept, as one is worked out again when the last block drops
     let mut y = ((k.min(m as i64).max(1) - 1) / 64) as usize;
+    let mut sy = (64 * y + rows(y)) as i64;
     let mut best = (m as u32, 0usize);
-    for (j, &c) in text.iter().enumerate() {
+    let mut j = 0;
+    while j < n {
         // the last row within k may move into the next block
-        if y + 1 < w && score[y] <= k {
+        if y + 1 < w && sy <= k {
             y += 1;
-            pv[y] = !0;
-            mv[y] = 0;
-            score[y] = score[y - 1] + rows(y) as i64;
+            st[y] = (!0, 0);
+            sy += rows(y) as i64;
         }
-        let mut hin: i32 = 0;
-        for b in 0..=y {
-            let eq = if c < 4 { peq[c as usize * w + b] } else { 0 };
-            let (p, mm) = (pv[b], mv[b]);
-            let xv = eq | mm;
-            let eqh = if hin < 0 { eq | 1 } else { eq };
-            let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
-            let mut ph = mm | !(xh | p);
-            let mut mh = p & xh;
-            let top = if b == w - 1 { high } else { 1u64 << 63 };
-            let hout = if ph & top != 0 {
-                1
-            } else if mh & top != 0 {
-                -1
-            } else {
-                0
-            };
-            ph <<= 1;
-            mh <<= 1;
-            if hin > 0 {
-                ph |= 1;
-            } else if hin < 0 {
-                mh |= 1;
+        let ea = row(text[j]);
+        if j + 1 == n || y == 0 {
+            // one column: full blocks first; the pattern's last block ends
+            // at its last row
+            let full = if y + 1 == w { y } else { y + 1 };
+            let mut h = (0u64, 0u64);
+            for (s, &e) in st[..full].iter_mut().zip(&ea[..full]) {
+                h = block_step(&mut s.0, &mut s.1, e, h.0, h.1, 63);
             }
-            pv[b] = mh | !(xv | ph);
-            mv[b] = ph & xv;
-            score[b] += hout as i64;
-            hin = hout;
+            if full == y {
+                let s = &mut st[y];
+                h = block_step(&mut s.0, &mut s.1, ea[y], h.0, h.1, top(y));
+            }
+            sy += h.0 as i64 - h.1 as i64;
+            // drop the last block while all its rows are above k; the cost
+            // at the last row of the block above is this one's less its
+            // rows' deltas
+            while y > 0 && sy - (rows(y) as i64 - 1) > k {
+                sy -= vd_sum(st[y], rows(y));
+                y -= 1;
+            }
+            if y == w - 1 && sy < best.0 as i64 {
+                best = (sy as u32, j + 1);
+            }
+            // stop once the last row cannot come within k: rows within k
+            // end by the last of block y, and move down at most one a
+            // column (costs never fall along a diagonal), so the columns
+            // left cannot take them to the last row; their costs there are
+            // above k
+            if y + 1 < w && 64 * (y + 1) + (n - 1 - j) < m {
+                break;
+            }
+            j += 1;
+            continue;
         }
-        // drop the last block while all its rows are above k
-        while y > 0 && score[y] - (rows(y) as i64 - 1) > k {
+        // columns j (A) and j + 1 (B): B gets blocks 0..y0 from A's states
+        let (eb, y0) = (row(text[j + 1]), y);
+        let (ha, mut hb, mut a) = two_columns::<true>(&mut st, &mut sa, ea, eb, y0, top(y0));
+        sy += ha.0 as i64 - ha.1 as i64;
+        while y > 0 && sy - (rows(y) as i64 - 1) > k {
+            sy -= vd_sum(sa[y], rows(y));
             y -= 1;
         }
-        if y == w - 1 && score[y] < best.0 as i64 {
-            best = (score[y] as u32, j + 1);
+        if y == w - 1 && sy < best.0 as i64 {
+            best = (sy as u32, j + 1);
         }
-        // stop once the last row cannot come within k: rows within k end
-        // by the last of block y, and move down at most one a column
-        // (costs never fall along a diagonal), so the columns left cannot
-        // take them to the last row; their costs there are above k
-        if y + 1 < w && 64 * (y + 1) + (text.len() - 1 - j) < m {
+        if y + 1 < w && 64 * (y + 1) + (n - 1 - j) < m {
             break;
         }
+        // column j + 1: its advance, then the blocks B is still missing
+        let adv = y + 1 < w && sy <= k;
+        if adv {
+            y += 1;
+            sy += rows(y) as i64;
+        }
+        if y > y0 {
+            // block y0 from A's state, then the next afresh
+            hb = block_step(&mut a.0, &mut a.1, eb[y0], hb.0, hb.1, top(y0));
+            st[y0] = a;
+            let mut f = (!0u64, 0u64);
+            hb = block_step(&mut f.0, &mut f.1, eb[y], hb.0, hb.1, top(y));
+            st[y] = f;
+            sy += hb.0 as i64 - hb.1 as i64;
+        } else if y == y0 {
+            // block y0, from A's state, or afresh after one drop
+            let mut s = if adv { (!0u64, 0u64) } else { a };
+            hb = block_step(&mut s.0, &mut s.1, eb[y0], hb.0, hb.1, top(y0));
+            st[y0] = s;
+            sy += hb.0 as i64 - hb.1 as i64;
+        } else if y + 1 == y0 && !adv {
+            // B's last block is the last block
+            sy += hb.0 as i64 - hb.1 as i64;
+        } else {
+            // two drops or more: the cost at the last row above block y in
+            // column j + 1 from B's states (blocks above y0 are full ones)
+            let above: i64 = st[..y].iter().map(|&s| vd_sum(s, 64)).sum();
+            if adv {
+                // block y afresh, the delta into it that cost less column
+                // j's (the cost before the advance)
+                let h = above - (sy - rows(y) as i64);
+                let mut f = (!0u64, 0u64);
+                let hh = block_step(&mut f.0, &mut f.1, eb[y], (h > 0) as u64, (h < 0) as u64, top(y));
+                st[y] = f;
+                sy += hh.0 as i64 - hh.1 as i64;
+            } else {
+                sy = above + vd_sum(st[y], 64);
+            }
+        }
+        while y > 0 && sy - (rows(y) as i64 - 1) > k {
+            sy -= vd_sum(st[y], rows(y));
+            y -= 1;
+        }
+        if y == w - 1 && sy < best.0 as i64 {
+            best = (sy as u32, j + 2);
+        }
+        if y + 1 < w && 64 * (y + 1) + (n - 2 - j) < m {
+            break;
+        }
+        j += 2;
     }
     best
 }
@@ -357,6 +498,235 @@ pub fn circular_within(a: &[u8], b: &[u8], k: u32) -> (u32, usize) {
     let (cost, end) = search_within(a, &bb, k);
     let start = end.saturating_sub(a.len()) % b.len();
     (cost, start)
+}
+
+/// [`circular_within`] of `a` and of its reverse complement `arc` (as long)
+/// on the circular `b` at once, as two lanes of one search
+/// ([`search_within2`]); None where that does not run (patterns of a few
+/// blocks against a high k, which [`search_within`] leaves to [`search`];
+/// other targets than x86-64; an empty `b`).
+pub fn circular_within2(a: &[u8], arc: &[u8], b: &[u8], k: u32) -> Option<[(u32, usize); 2]> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut bb = Vec::with_capacity(2 * b.len() + a.len());
+    while bb.len() < b.len() + a.len() + k as usize {
+        bb.extend_from_slice(b);
+    }
+    // [`circular_within`]'s text
+    bb.truncate(b.len() + a.len() + k as usize);
+    let ends = search_within2(a, arc, &bb, k)?;
+    Some(ends.map(|(cost, end)| (cost, end.saturating_sub(a.len()) % b.len())))
+}
+
+/// [`search_within`] of two patterns of one length against one text at
+/// once (each its own result, by the same contract), as two 64-bit lanes
+/// of SSE2 registers (in every x86-64 target): one load gives both
+/// patterns' match masks for a text base. Both lanes compute the blocks
+/// either needs: a block is added below when the last row of either is
+/// within k, and dropped while all its rows are above k in both (extra
+/// blocks change costs above k only: see [`search_within`]). Columns go
+/// two at a time, the second a block behind the first, as in [`search`].
+/// None where [`search_within`] would take [`search`] (and outside
+/// x86-64).
+pub fn search_within2(pa: &[u8], pb: &[u8], text: &[u8], k: u32) -> Option<[(u32, usize); 2]> {
+    let (m, w) = (pa.len(), pa.len().div_ceil(64));
+    if pb.len() != m || m == 0 || (w <= 2 * (k as usize / 64 + 1) && !cfg!(test)) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is in every x86-64 target
+        Some(unsafe { lanes::search_within2(pa, pb, text, k) })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = text;
+        None
+    }
+}
+
+/// The SSE2 kernel of [`search_within2`].
+#[cfg(target_arch = "x86_64")]
+mod lanes {
+    use super::peq_table;
+    use std::arch::x86_64::*;
+
+    /// A block's vertical deltas (+1, −1) in both lanes.
+    type Vd2 = (__m128i, __m128i);
+
+    /// [`super::block_step`] in both lanes: the deltas out of the row of
+    /// bit 63, or of bit `top` (`cnt`, as `_mm_srl_epi64` takes it) when
+    /// not TOP63.
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn step<const TOP63: bool>(s: &mut Vd2, eq: __m128i, hp: __m128i, hm: __m128i, cnt: __m128i) -> (__m128i, __m128i) {
+        let (p, m) = *s;
+        let ones = _mm_set1_epi64x(-1);
+        let xv = _mm_or_si128(eq, m);
+        let eqh = _mm_or_si128(eq, hm);
+        let xh = _mm_or_si128(_mm_xor_si128(_mm_add_epi64(_mm_and_si128(eqh, p), p), p), eqh);
+        let ph = _mm_or_si128(m, _mm_andnot_si128(_mm_or_si128(xh, p), ones));
+        let mh = _mm_and_si128(p, xh);
+        let out = if TOP63 {
+            (_mm_srli_epi64(ph, 63), _mm_srli_epi64(mh, 63))
+        } else {
+            let one = _mm_set1_epi64x(1);
+            (_mm_and_si128(_mm_srl_epi64(ph, cnt), one), _mm_and_si128(_mm_srl_epi64(mh, cnt), one))
+        };
+        let ph = _mm_or_si128(_mm_slli_epi64(ph, 1), hp);
+        let mh = _mm_or_si128(_mm_slli_epi64(mh, 1), hm);
+        *s = (_mm_or_si128(mh, _mm_andnot_si128(_mm_or_si128(xv, ph), ones)), _mm_and_si128(ph, xv));
+        out
+    }
+
+    /// The two lanes of a vector.
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn split(v: __m128i) -> [u64; 2] {
+        [_mm_cvtsi128_si64(v) as u64, _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64]
+    }
+
+    /// The cost changes a delta out of a block (as [`step`] gives it) makes
+    /// in each lane.
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn delta(h: (__m128i, __m128i)) -> [i64; 2] {
+        let (p, m) = (split(h.0), split(h.1));
+        [p[0] as i64 - m[0] as i64, p[1] as i64 - m[1] as i64]
+    }
+
+    /// Each lane's sum of the vertical deltas over the first `rows` rows of
+    /// a block ([`super::vd_sum`]).
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn vd_sum(s: Vd2, rows: usize) -> [i64; 2] {
+        let mask = if rows >= 64 { !0u64 } else { (1u64 << rows) - 1 };
+        let (p, q) = (split(s.0), split(s.1));
+        [0, 1].map(|l| (p[l] & mask).count_ones() as i64 - (q[l] & mask).count_ones() as i64)
+    }
+
+    /// [`step`] on block b of `w`: out of the pattern's last row in its
+    /// last block.
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn step_at(b: usize, w: usize, s: &mut Vd2, eq: __m128i, h: (__m128i, __m128i), cnt: __m128i) -> (__m128i, __m128i) {
+        if b + 1 == w { step::<false>(s, eq, h.0, h.1, cnt) } else { step::<true>(s, eq, h.0, h.1, cnt) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) fn search_within2(pa: &[u8], pb: &[u8], text: &[u8], k: u32) -> [(u32, usize); 2] {
+        let m = pa.len();
+        let w = m.div_ceil(64);
+        let (qa, qb) = (peq_table(pa, w), peq_table(pb, w));
+        let mut peq: Vec<__m128i> = Vec::with_capacity(qa.len());
+        for (&x, &y) in qa.iter().zip(&qb) {
+            peq.push(_mm_set_epi64x(y as i64, x as i64));
+        }
+        let row = |c: u8| &peq[c.min(4) as usize * w..][..w];
+        let rows = |b: usize| if b + 1 == w { m - 64 * b } else { 64 };
+        let cnt = _mm_cvtsi32_si128(((m - 1) % 64) as i32);
+        let zero = _mm_setzero_si128();
+        let fresh: Vd2 = (_mm_set1_epi64x(-1), zero);
+        let (k, n) = (k as i64, text.len());
+        // the blocks' states at the last column computed; the last block,
+        // the one holding row min(k, m) at first, and each lane's cost at
+        // its last row (column 0: the row's index)
+        let mut st: Vec<Vd2> = vec![fresh; w];
+        let mut y = ((k.min(m as i64).max(1) - 1) / 64) as usize;
+        let mut sy = [(64 * y + rows(y)) as i64; 2];
+        let mut best = [(m as u32, 0usize); 2];
+        // each lane's best so far, the first end at its lowest cost
+        let take = |best: &mut [(u32, usize); 2], sy: &[i64; 2], end: usize| {
+            for (b, &s) in best.iter_mut().zip(sy) {
+                if s < b.0 as i64 {
+                    *b = (s as u32, end);
+                }
+            }
+        };
+        let mut j = 0;
+        while j < n {
+            // the last row within k in either lane may move into the next
+            // block
+            if y + 1 < w && (sy[0] <= k || sy[1] <= k) {
+                y += 1;
+                st[y] = fresh;
+                sy = sy.map(|s| s + rows(y) as i64);
+            }
+            // column j (A) on blocks 0..=y, and column j + 1 (B), if any, a
+            // block behind from A's states
+            let ea = row(text[j]);
+            let mut a = st[0];
+            let mut ha = step_at(0, w, &mut a, ea[0], (zero, zero), cnt);
+            let cols = if j + 1 < n {
+                let eb = row(text[j + 1]);
+                let mut hb = (zero, zero);
+                // blocks 1..y are never the pattern's last (y < w); block y
+                // may be
+                for b in 1..y {
+                    let mut a2 = st[b];
+                    ha = step::<true>(&mut a2, ea[b], ha.0, ha.1, cnt);
+                    hb = step::<true>(&mut a, eb[b - 1], hb.0, hb.1, cnt);
+                    st[b - 1] = a;
+                    a = a2;
+                }
+                if y > 0 {
+                    let mut a2 = st[y];
+                    ha = step_at(y, w, &mut a2, ea[y], ha, cnt);
+                    hb = step::<true>(&mut a, eb[y - 1], hb.0, hb.1, cnt);
+                    st[y - 1] = a;
+                    a = a2;
+                }
+                let d = delta(ha);
+                sy = [sy[0] + d[0], sy[1] + d[1]];
+                if y == w - 1 {
+                    take(&mut best, &sy, j + 1);
+                }
+                // B's block y from A's state; then, when the last row of
+                // either lane is within k there, the next afresh
+                hb = step_at(y, w, &mut a, eb[y], hb, cnt);
+                st[y] = a;
+                if y + 1 < w && (sy[0] <= k || sy[1] <= k) {
+                    y += 1;
+                    sy = sy.map(|s| s + rows(y) as i64);
+                    let mut f = fresh;
+                    hb = step_at(y, w, &mut f, eb[y], hb, cnt);
+                    st[y] = f;
+                }
+                let d = delta(hb);
+                sy = [sy[0] + d[0], sy[1] + d[1]];
+                if y == w - 1 {
+                    take(&mut best, &sy, j + 2);
+                }
+                2
+            } else {
+                st[0] = a;
+                for b in 1..y + 1 {
+                    ha = step_at(b, w, &mut st[b], ea[b], ha, cnt);
+                }
+                let d = delta(ha);
+                sy = [sy[0] + d[0], sy[1] + d[1]];
+                if y == w - 1 {
+                    take(&mut best, &sy, j + 1);
+                }
+                1
+            };
+            j += cols;
+            // drop the last block while all its rows are above k in both
+            // lanes
+            while y > 0 && sy.iter().all(|&s| s - (rows(y) as i64 - 1) > k) {
+                let d = vd_sum(st[y], rows(y));
+                sy = [sy[0] - d[0], sy[1] - d[1]];
+                y -= 1;
+            }
+            // stop once the last row cannot come within k in either lane
+            // (as in [`super::search_within`])
+            if y + 1 < w && 64 * (y + 1) + (n - j) < m {
+                break;
+            }
+        }
+        best
+    }
 }
 
 /// Edit distance of `a` to the best rotation of the circular sequence `b`,
@@ -879,6 +1249,295 @@ mod tests {
         *seed
     }
 
+    /// [`search`] as first written (a branch an entry), for [`kernels_match_first_written`].
+    fn search_old(pat: &[u8], text: &[u8]) -> (u32, usize) {
+        let m = pat.len();
+        if m == 0 {
+            return (0, 0);
+        }
+        let w = m.div_ceil(64);
+        let mut peq = vec![0u64; 4 * w];
+        for (i, &c) in pat.iter().enumerate() {
+            if c < 4 {
+                peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let mut pv = vec![!0u64; w];
+        let mut mv = vec![0u64; w];
+        let high = 1u64 << ((m - 1) % 64);
+        let mut score = m as i64;
+        let mut best = (m as u32, 0usize);
+        for (j, &c) in text.iter().enumerate() {
+            let mut hin: i32 = 0;
+            for b in 0..w {
+                let eq = if c < 4 { peq[c as usize * w + b] } else { 0 };
+                let (p, mm) = (pv[b], mv[b]);
+                let xv = eq | mm;
+                let eqh = if hin < 0 { eq | 1 } else { eq };
+                let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
+                let mut ph = mm | !(xh | p);
+                let mut mh = p & xh;
+                let top = if b == w - 1 { high } else { 1u64 << 63 };
+                let hout = if ph & top != 0 {
+                    1
+                } else if mh & top != 0 {
+                    -1
+                } else {
+                    0
+                };
+                ph <<= 1;
+                mh <<= 1;
+                if hin > 0 {
+                    ph |= 1;
+                } else if hin < 0 {
+                    mh |= 1;
+                }
+                pv[b] = mh | !(xv | ph);
+                mv[b] = ph & xv;
+                hin = hout;
+            }
+            score += hin as i64;
+            if (score as u32) < best.0 {
+                best = (score as u32, j + 1);
+            }
+        }
+        best
+    }
+
+    /// [`search_within`] as first written (every block's cost kept), always
+    /// with the cut-off.
+    fn search_within_old(pat: &[u8], text: &[u8], k: u32) -> (u32, usize) {
+        let m = pat.len();
+        let w = m.div_ceil(64);
+        // the cut-off pays when the rows within k are under half the blocks
+        // (EPYC 7713: 0.7x at 1 block; at 4 blocks 1.0-1.2x for k near 64,
+        // 1.2-2.5x for k under 25; 1.2-8x from 7 blocks)
+        if (w <= 2 * (k as usize / 64 + 1) && !cfg!(test)) || m == 0 {
+            return search_old(pat, text);
+        }
+        let mut peq = vec![0u64; 4 * w];
+        for (i, &c) in pat.iter().enumerate() {
+            if c < 4 {
+                peq[c as usize * w + i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let rows = |b: usize| if b + 1 == w { m - 64 * b } else { 64 };
+        let high = 1u64 << ((m - 1) % 64);
+        let k = k as i64;
+        let mut pv = vec![!0u64; w];
+        let mut mv = vec![0u64; w];
+        // the cost at each block's last row (column 0: the row's index)
+        let mut score: Vec<i64> = (0..w).map(|b| (64 * b + rows(b)) as i64).collect();
+        // the last block computed: the one holding row min(k, m)
+        let mut y = ((k.min(m as i64).max(1) - 1) / 64) as usize;
+        let mut best = (m as u32, 0usize);
+        for (j, &c) in text.iter().enumerate() {
+            // the last row within k may move into the next block
+            if y + 1 < w && score[y] <= k {
+                y += 1;
+                pv[y] = !0;
+                mv[y] = 0;
+                score[y] = score[y - 1] + rows(y) as i64;
+            }
+            let mut hin: i32 = 0;
+            for b in 0..=y {
+                let eq = if c < 4 { peq[c as usize * w + b] } else { 0 };
+                let (p, mm) = (pv[b], mv[b]);
+                let xv = eq | mm;
+                let eqh = if hin < 0 { eq | 1 } else { eq };
+                let xh = ((eqh & p).wrapping_add(p) ^ p) | eqh;
+                let mut ph = mm | !(xh | p);
+                let mut mh = p & xh;
+                let top = if b == w - 1 { high } else { 1u64 << 63 };
+                let hout = if ph & top != 0 {
+                    1
+                } else if mh & top != 0 {
+                    -1
+                } else {
+                    0
+                };
+                ph <<= 1;
+                mh <<= 1;
+                if hin > 0 {
+                    ph |= 1;
+                } else if hin < 0 {
+                    mh |= 1;
+                }
+                pv[b] = mh | !(xv | ph);
+                mv[b] = ph & xv;
+                score[b] += hout as i64;
+                hin = hout;
+            }
+            // drop the last block while all its rows are above k
+            while y > 0 && score[y] - (rows(y) as i64 - 1) > k {
+                y -= 1;
+            }
+            if y == w - 1 && score[y] < best.0 as i64 {
+                best = (score[y] as u32, j + 1);
+            }
+            // stop once the last row cannot come within k: rows within k end
+            // by the last of block y, and move down at most one a column
+            // (costs never fall along a diagonal), so the columns left cannot
+            // take them to the last row; their costs there are above k
+            if y + 1 < w && 64 * (y + 1) + (text.len() - 1 - j) < m {
+                break;
+            }
+        }
+        best
+    }
+
+    /// The branchless kernels ([`search`], [`search_within`]) give what they
+    /// gave as first written, cost and end, within k and above it: patterns
+    /// of 1 bp to 2 kb (one to 32 blocks) against texts holding a copy 0-40%
+    /// changed or none, with Ns, at k from 0 past the cost.
+    #[test]
+    fn kernels_match_first_written() {
+        let mut x = 0x5eed_0b1du64;
+        for trial in 0..1500 {
+            let m = 1 + (xs(&mut x) % if trial % 10 == 0 { 2000 } else { 300 }) as usize;
+            let p: Vec<u8> = (0..m).map(|_| (xs(&mut x) % if trial % 7 == 0 { 5 } else { 4 }) as u8).collect();
+            let mut t: Vec<u8> = (0..xs(&mut x) as usize % (2 * m + 1)).map(|_| (xs(&mut x) % 5) as u8).collect();
+            if trial % 4 != 0 {
+                let rate = xs(&mut x) % 41;
+                for &c in &p {
+                    match if xs(&mut x) % 100 < rate { xs(&mut x) % 3 } else { 3 } {
+                        0 => t.push((xs(&mut x) % 4) as u8),
+                        1 => t.extend([c, (xs(&mut x) % 4) as u8]),
+                        2 => {}
+                        _ => t.push(c),
+                    }
+                }
+            }
+            t.extend((0..xs(&mut x) as usize % (2 * m + 1)).map(|_| (xs(&mut x) % 5) as u8));
+            let want = search_old(&p, &t);
+            assert_eq!(search(&p, &t), want, "trial {trial}: m {m}");
+            let mf = m as f64;
+            for k in [0, 1, (0.05 * mf) as u32, (0.1 * mf) as u32, (0.3 * mf) as u32, 63, 64, 65, want.0.saturating_sub(1), want.0, want.0 + 1, 2 * m as u32] {
+                assert_eq!(search_within(&p, &t, k), search_within_old(&p, &t, k), "trial {trial}: m {m}, k {k}");
+            }
+        }
+    }
+
+    /// Both strands of a fit one after the other ([`circular_within`], the
+    /// second up to the first one's cost) against both at once
+    /// ([`circular_within2`]), on the fits' lengths, the unit related to the
+    /// forward strand (15% changed) or to neither (run with --ignored
+    /// --nocapture; release): µs a fit, best of five rounds.
+    #[test]
+    #[ignore]
+    fn bench_two_lanes() {
+        let mut x = 0x5eed_0b4bu64;
+        println!("len\tk\tkind\tone_by_one\ttwo_lanes\tx");
+        for len in [100usize, 400, 1000, 2000, 6500] {
+            for kf in [0.3f64, 0.1] {
+                for related in [true, false] {
+                    let a: Vec<u8> = (0..len).map(|_| (xs(&mut x) % 4) as u8).collect();
+                    let arc: Vec<u8> = a.iter().rev().map(|&c| 3 - c).collect();
+                    let mut b: Vec<u8> = if related {
+                        a.iter().map(|&c| if xs(&mut x) % 100 < 15 { (xs(&mut x) % 4) as u8 } else { c }).collect()
+                    } else {
+                        (0..len).map(|_| (xs(&mut x) % 4) as u8).collect()
+                    };
+                    b.rotate_left(len / 3);
+                    let k = (kf * len as f64) as u32;
+                    let reps = (10_000_000 / (len * len.div_ceil(64))).max(3);
+                    let one = |a: &[u8], arc: &[u8], b: &[u8]| {
+                        let f = circular_within(a, b, k);
+                        (f, circular_within(arc, b, k.min(f.0)))
+                    };
+                    let mut best = [f64::INFINITY; 2];
+                    for _ in 0..5 {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..reps {
+                            std::hint::black_box(one(std::hint::black_box(&a), &arc, &b));
+                        }
+                        best[0] = best[0].min(t0.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..reps {
+                            std::hint::black_box(circular_within2(std::hint::black_box(&a), &arc, &b, k));
+                        }
+                        best[1] = best[1].min(t0.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                    }
+                    let kind = if related { "related" } else { "unrelated" };
+                    println!("{len}\t{k}\t{kind}\t{:.1}\t{:.1}\t{:.2}", best[0], best[1], best[0] / best[1]);
+                }
+            }
+        }
+    }
+
+    /// The kernels against those first written on long patterns, related (5%
+    /// changed) and not, as the families' fits run them (run with --ignored
+    /// --nocapture; release).
+    #[test]
+    #[ignore]
+    fn bench_kernels() {
+        let mut x = 0x5eed_0b2bu64;
+        for len in [32usize, 100, 200, 400, 1000, 2000, 6500] {
+            for kf in [0.3f64, 0.1, 0.03] {
+                for related in [true, false] {
+                    let a: Vec<u8> = (0..len).map(|_| (xs(&mut x) % 4) as u8).collect();
+                    let mut b: Vec<u8> = if related {
+                        a.iter().map(|&c| if xs(&mut x) % 100 < 5 { (xs(&mut x) % 4) as u8 } else { c }).collect()
+                    } else {
+                        (0..len).map(|_| (xs(&mut x) % 4) as u8).collect()
+                    };
+                    b.rotate_left(len / 3);
+                    let k = (kf * len as f64) as u32;
+                    let mut t: Vec<u8> = Vec::new();
+                    while t.len() < 2 * len + k as usize {
+                        t.extend_from_slice(&b);
+                    }
+                    t.truncate(2 * len + k as usize);
+                    let reps = (40_000_000 / (len * len.div_ceil(64))).max(3);
+                    let mut best = [f64::INFINITY; 4];
+                    for _ in 0..3 {
+                        let ts = [
+                            std::time::Instant::now(),
+                            {
+                                for _ in 0..reps {
+                                    std::hint::black_box(search_old(&a, &t));
+                                }
+                                std::time::Instant::now()
+                            },
+                            {
+                                for _ in 0..reps {
+                                    std::hint::black_box(search(&a, &t));
+                                }
+                                std::time::Instant::now()
+                            },
+                            {
+                                for _ in 0..reps {
+                                    std::hint::black_box(search_within_old(&a, &t, k));
+                                }
+                                std::time::Instant::now()
+                            },
+                            {
+                                for _ in 0..reps {
+                                    std::hint::black_box(search_within(&a, &t, k));
+                                }
+                                std::time::Instant::now()
+                            },
+                        ];
+                        for i in 0..4 {
+                            best[i] = best[i].min((ts[i + 1] - ts[i]).as_secs_f64() / reps as f64 * 1e6);
+                        }
+                    }
+                    eprintln!(
+                        "len\t{len}\tk\t{k}\t{}\tcost\t{}\tsearch_us\t{:.2}\t{:.2}\twithin_us\t{:.2}\t{:.2}\tx\t{:.2}\t{:.2}",
+                        if related { "related" } else { "unrelated" },
+                        search(&a, &t).0,
+                        best[0],
+                        best[1],
+                        best[2],
+                        best[3],
+                        best[0] / best[1],
+                        best[2] / best[3]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn search_within_matches_search() {
         let mut x = 0x5eed_0a11u64;
@@ -965,6 +1624,85 @@ mod tests {
             }
         }
         assert!(within > 400 && above > 400, "{within} within, {above} above");
+    }
+
+    /// [`search_within2`] gives each of its two patterns what [`search`]
+    /// gives it whenever that cost is at most k, otherwise a cost above k,
+    /// and [`circular_within2`] each what [`circular`] gives (cost and
+    /// start): patterns of 1 bp to 2 kb with their reverse complements or
+    /// other patterns of the same length, texts holding a copy of either
+    /// 0-40% changed (or none) amid random text with Ns, circular units
+    /// related to one or neither, and k from 0 past the costs.
+    #[test]
+    fn two_lanes_match_one() {
+        let rc = |p: &[u8]| -> Vec<u8> { p.iter().rev().map(|&c| if c < 4 { 3 - c } else { c }).collect() };
+        let mutate = |x: &mut u64, p: &[u8], rate: u64| -> Vec<u8> {
+            let mut t = Vec::new();
+            for &c in p {
+                match if xs(x) % 100 < rate { xs(x) % 3 } else { 3 } {
+                    0 => t.push((xs(x) % 4) as u8),
+                    1 => t.extend([c, (xs(x) % 4) as u8]),
+                    2 => {}
+                    _ => t.push(c),
+                }
+            }
+            t
+        };
+        let mut x = 0x5eed_2a2eu64;
+        let (mut within, mut above) = ([0usize; 2], [0usize; 2]);
+        for trial in 0..1200 {
+            let m = 1 + (xs(&mut x) % if trial % 8 == 0 { 2000 } else { 400 }) as usize;
+            let pa: Vec<u8> = (0..m).map(|_| (xs(&mut x) % if trial % 9 == 0 { 5 } else { 4 }) as u8).collect();
+            let pb = if trial % 3 == 0 { (0..m).map(|_| (xs(&mut x) % 4) as u8).collect() } else { rc(&pa) };
+            // a text with a mutated copy of either pattern, or none
+            let mut t: Vec<u8> = (0..xs(&mut x) as usize % (2 * m + 1)).map(|_| (xs(&mut x) % 5) as u8).collect();
+            let rate = xs(&mut x) % 41;
+            match trial % 4 {
+                0 => {}
+                1 => t.extend(mutate(&mut x, &pb, rate)),
+                _ => t.extend(mutate(&mut x, &pa, rate)),
+            }
+            t.extend((0..xs(&mut x) as usize % (2 * m + 1)).map(|_| (xs(&mut x) % 5) as u8));
+            let want = [search(&pa, &t), search(&pb, &t)];
+            let mf = m as f64;
+            let lo = want[0].0.min(want[1].0);
+            for k in [0, 1, (0.05 * mf) as u32, (0.1 * mf) as u32, (0.3 * mf) as u32, 63, 64, 65, lo.saturating_sub(1), lo, lo + 1, want[0].0.max(want[1].0), 2 * m as u32] {
+                let got = search_within2(&pa, &pb, &t, k).expect("x86-64, test build");
+                for l in 0..2 {
+                    if want[l].0 <= k {
+                        assert_eq!(got[l], want[l], "trial {trial}: m {m}, n {}, k {k}, lane {l}", t.len());
+                        within[l] += 1;
+                    } else {
+                        assert!(got[l].0 > k, "trial {trial}: m {m}, n {}, k {k}, lane {l}: {got:?} vs {want:?}", t.len());
+                        above[l] += 1;
+                    }
+                }
+            }
+            // circular: a unit related to the first pattern, the second, or neither
+            let mut u = match trial % 3 {
+                0 => (0..1 + xs(&mut x) as usize % (m + m / 2 + 1)).map(|_| (xs(&mut x) % 4) as u8).collect(),
+                1 => mutate(&mut x, &pb, rate),
+                _ => mutate(&mut x, &pa, rate),
+            };
+            if u.is_empty() {
+                u.push(2);
+            }
+            let rot = (xs(&mut x) % u.len() as u64) as usize;
+            u.rotate_left(rot);
+            let want = [circular(&pa, &u), circular(&pb, &u)];
+            let lmax = m.max(u.len()) as u32;
+            for k in [0, lmax / 10, lmax / 4, lmax / 3, want[0].0, want[1].0, lmax] {
+                let got = circular_within2(&pa, &pb, &u, k).expect("x86-64, test build");
+                for l in 0..2 {
+                    if want[l].0 <= k {
+                        assert_eq!(got[l], want[l], "circular {trial}: m {m}, |u| {}, k {k}, lane {l}", u.len());
+                    } else {
+                        assert!(got[l].0 > k, "circular {trial}: m {m}, |u| {}, k {k}, lane {l}: {got:?} vs {want:?}", u.len());
+                    }
+                }
+            }
+        }
+        assert!(within.iter().chain(&above).all(|&n| n > 2000), "{within:?} within, {above:?} above");
     }
 
     /// [`circular_within`] (text cut after |b| + |a| + k) gives what
