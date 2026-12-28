@@ -13,7 +13,7 @@ cargo install mmsat --locked                              # the mmsat command
 cargo add mmsat --no-default-features --features fasta    # the library, reading files
 ```
 
-`--locked` uses the dependency versions mmsat was tested with. Building needs Rust 1.88 or later.
+`--locked` keeps the tested dependency versions. Building needs Rust 1.88 or later.
 Binaries for Linux (x86_64), macOS (arm64 and x86_64) and Windows are on the
 [releases page](https://github.com/ARU-life-sciences/mmsat/releases).
 
@@ -53,8 +53,8 @@ its canonical consensus, so the same satellite reads the same in every genome.
 `compare` makes one group per input, or `--groups` assigns sequences to groups. For each family of
 50 to 5,000 bp in two groups or more, it gives the diversity within each group and the divergence
 between them (d_xy, net divergence, F_ST). Each pair of groups gets a call: `homogenised` (one
-pool), `separate`, `takeover`, `partial` or `few`. Its support is the share of 200 bootstrap
-replicates over each group's sequences that give the same call.
+pool), `separate`, `takeover`, `partial` or `few`, with its support: the share of 200 bootstrap
+replicates over the sequences that agree.
 
 ### Library
 
@@ -111,16 +111,15 @@ Exit status 0 means success, 1 an error, 2 bad arguments.
 | Human CHM13 (3.1 Gb), 16 threads | 104 s, 2.33 GB | 179 s, 2.61 GB | | |
 
 Planted arrays (`bench/planted.py`) have periods of 20 to 2,000 bp, up to 30% diverged (long),
-or 1 to 50 bp (short). TRASH_2 looks for periods of 7 to 1,000 bp; its false positives are array
-ends cut at its window edges. Genome runs alternated mmsat and FasTAN on one node; TRF stalls on
-arrays over its `-l` limit.
+or 1 to 50 bp (short). TRASH_2's false positives are array ends cut at its window edges. Genome
+runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l` limit.
 
 - **Threads.** Kew-1 output is identical on 1, 4 and 8 threads (46, 14, 8 s).
 - **TRF and RepeatMasker layouts.** The `--trf` score agrees with TRF's for 4,875 of the 4,975
   Kew-1 arrays both call at one place; the `--rm-out` class matches RepeatMasker's for 84% of
   CHM13 arrays it calls either class.
 - **HORs.** In CHM13 the `--hor-pairs` shifts within alpha-satellite arrays are multiples of the
-  known HOR lengths (12 monomers on chrX, 6 on chr7, 16 on chr17, 34 on chrY).
+  known HOR lengths (12 monomers on chrX, 16 on chr17, 34 on chrY).
 - **compare.** On simulated groups 1,380 of 1,400 calls were right. Across CHM13 and six T2T apes,
   human alpha-satellite monomers are nearer their relatives in chimpanzee (0.083 differences per
   position) than in gorilla (0.095), the orangutans (0.137) and siamang (0.179).
@@ -129,14 +128,13 @@ arrays over its `-l` limit.
 
 ## Limitations
 
-- A sequence may be up to 4,294,967,295 bp long.
+- Sequences may be up to 4,294,967,295 bp.
 - Only satellite-engine arrays (1 kb and 3 copies or more by default) get HOR columns.
 - Arrays from different detectors can overlap (a microsatellite inside a satellite monomer, say).
-- Array and family IDs (`A1`, `F1`) hold within one run; compare families by consensus or
-  with `compare`.
+- Array and family IDs (`A1`, `F1`) hold within one run.
 - `--rm-out` writes `Simple_repeat` and `Satellite` lines, never `Low_complexity`.
-- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more); low support
-  flags many such calls, not all, and groups of two sequences cap support near 0.5. It can wrongly
+- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more), and low
+  support flags only some of them; groups of two sequences cap support near 0.5. It can wrongly
   join a small family at half or a quarter of a larger one's length (`--no-multiples` stops it).
 - A `compare` call says whether two groups' monomers mix, not how long ago they split.
 
@@ -157,8 +155,7 @@ Cite the repository and the version used.
   *Bioinformatics* 39:btad308,
   [doi:10.1093/bioinformatics/btad308](https://doi.org/10.1093/bioinformatics/btad308)): ideas for
   three analyses.
-- [cdet](https://github.com/ARU-life-sciences/cdet) finds centromeres with mmsat as its engine;
-  mmsat knows nothing of centromeres.
+- [cdet](https://github.com/ARU-life-sciences/cdet) finds centromeres with mmsat as its engine.
 - [mmft](https://github.com/ARU-life-sciences/mmft) reads the sequences;
   [mm-io](https://crates.io/crates/mm-io) writes the provenance line and the run log.
 
