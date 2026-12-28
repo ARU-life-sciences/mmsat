@@ -25,6 +25,18 @@
 //!    lenient wraparound alignments (match +2, mismatch and indel −3), as
 //!    in the short-period detector, and the final alignment gives the
 //!    array's ends, its copies and their statistics.
+//! 5. **Periodicity.** Each copy is aligned with the copy before it (in
+//!    phase) and with two backgrounds: as many bases half a period further
+//!    on (out of phase, sequence of the same composition and local
+//!    structure with no common descent) and its neighbour's bases shuffled.
+//!    The in-phase score less the higher background score is the pair's
+//!    contrast (less the shuffle alone when the consensus resembles itself
+//!    half a period on, being built of a short unit or of two similar
+//!    halves, so that the out-of-phase stretch aligns as a copy would). The
+//!    array becomes the runs of copies whose contrasts clear 0.08 a base
+//!    and, summed, clear the background by three standard deviations; the
+//!    rest is dropped. Low-complexity and AT-rich sequence aligns to any
+//!    consensus at a profit, which this step discounts.
 //!
 //! Arrays the satellite engine found are masked first: seeds inside them
 //! are dropped.
@@ -50,6 +62,8 @@ static CELLS_FINAL: AtomicU64 = AtomicU64::new(0);
 static ROUNDS: AtomicU64 = AtomicU64::new(0);
 static N_UNITS: AtomicU64 = AtomicU64::new(0);
 static N_UNITS_WON: AtomicU64 = AtomicU64::new(0);
+static T_PAIRS: AtomicU64 = AtomicU64::new(0);
+static CELLS_PAIRS: AtomicU64 = AtomicU64::new(0);
 
 /// Settings of the neighbour-copy detector.
 #[derive(Clone, Debug)]
@@ -1059,6 +1073,190 @@ fn identity(x: &ShortArray) -> f64 {
     if t == 0 { 0.0 } else { m as f64 / t as f64 }
 }
 
+/// Per base of a copy, how much better it must align with its neighbour one
+/// period away (in phase) than with background, in the self-alignment
+/// scores (match +1, mismatch -1, indel -2), for the pair to extend a run of
+/// copies. There are two backgrounds, and the copy must beat both: the
+/// sequence half a period further on (out of phase: the same composition
+/// and local structure, but no common descent), and the neighbour's own
+/// bases shuffled (the same composition, no structure). The first misses
+/// composition that changes along the unit, which puts an AT-rich half of
+/// one copy against a GC-rich half of the next out of phase; the second
+/// misses short-range structure that both copies share by chance. Copies
+/// 30% diverged clear them by 0.2 to 0.4 a base.
+const CONTRAST: f64 = 0.08;
+/// Points a pair of neighbouring copies gains in contrast against either
+/// background in sequence with no repeat (the mean on random sequence of 50
+/// to 90% AT, whatever the period): the copies are cut where the consensus
+/// alignment found them.
+const PAIR_BIAS: f64 = 2.0;
+/// Standard deviation of a pair's contrast against either background in
+/// sequence with no repeat, per square root of the bases compared (measured
+/// as for [`PAIR_BIAS`], periods 20 to 500).
+const NULL_SD: f64 = 0.9;
+/// How many standard deviations of background a run of pairs must clear,
+/// its contrast summed less [`PAIR_BIAS`] a pair. Against the higher of the
+/// two backgrounds the contrast's mean is lower than against either, so the
+/// test is stricter than three standard deviations.
+const MIN_Z: f64 = 3.0;
+
+/// Global alignment score of `x` with `y` (match +1, mismatch -1, indel -2),
+/// in a band of `h` columns either side of the line from (0, 0) to the far
+/// corner (widened so that rows overlap when the lengths differ much).
+fn pair_score(x: &[u8], y: &[u8], h: usize) -> i32 {
+    let (n, m) = (x.len(), y.len());
+    if n == 0 || m == 0 {
+        return -S_GAP * (n + m) as i32;
+    }
+    let h = h.max(m.div_ceil(n) + 1);
+    let lo_of = |i: usize| (i * m / n).saturating_sub(h);
+    let hi_of = |i: usize| (i * m / n + h).min(m);
+    let mut prev = vec![NEG; 2 * h + 1];
+    let mut cur = vec![NEG; 2 * h + 1];
+    let (mut plo, mut phi) = (0, hi_of(0));
+    for (j, v) in prev.iter_mut().enumerate().take(phi + 1) {
+        *v = -S_GAP * j as i32;
+    }
+    for i in 1..=n {
+        let (lo, hi) = (lo_of(i), hi_of(i));
+        let xi = x[i - 1];
+        let mut left = NEG;
+        for j in lo..=hi {
+            let up = if j >= plo && j <= phi { prev[j - plo] } else { NEG };
+            let diag = if j > plo && j <= phi + 1 {
+                prev[j - 1 - plo] + if xi == y[j - 1] && xi < NB { S_MATCH } else { -S_MISS }
+            } else {
+                NEG
+            };
+            let v = if j == 0 { -S_GAP * i as i32 } else { (up - S_GAP).max(diag).max(left - S_GAP) };
+            cur[j - lo] = v;
+            left = v;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+        (plo, phi) = (lo, hi);
+    }
+    prev[m - plo]
+}
+
+/// Half-width of the band of a copy pair's alignments for a consensus of
+/// `m` bases.
+fn pair_band(m: usize) -> usize {
+    (m / 10).clamp(4, 32)
+}
+
+/// `y` shuffled (Fisher-Yates), the same way for the same `seed`.
+fn shuffled(y: &[u8], seed: u64) -> Vec<u8> {
+    let mut t = y.to_vec();
+    let mut r = seed ^ 0x9e37_79b9_7f4a_7c15;
+    for i in (1..t.len()).rev() {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        t.swap(i, (r % (i as u64 + 1)) as usize);
+    }
+    t
+}
+
+/// Scores of copy `b` against copy `a` before it: in phase (their
+/// alignment), out of phase (`a` against as many bases half a period on
+/// from the start of `b`, or half a period before `a` near the end of the
+/// sequence) and shuffled (`a` against the bases of `b` shuffled, the same
+/// shuffle on every run), and the bases compared. Copies are cut where the
+/// consensus starts again, so a first copy short of a whole one is the end
+/// of a unit and is set against the end of `b`, and a last one, the start
+/// of a unit, against the start of `a`. None when the out-of-phase stretch
+/// would run off the sequence.
+fn pair_scores(s: &[u8], a: &CopyStats, b: &CopyStats, first: bool, last: bool, m: usize) -> Option<(i32, i32, i32, usize)> {
+    let (xa, mut xb, mut ya, yb) = (a.start, a.end, b.start, b.end);
+    if first && xb - xa < yb - ya {
+        ya = yb - (xb - xa);
+    }
+    if last && yb - ya < xb - xa {
+        xb = xa + (yb - ya);
+    }
+    let ny = yb - ya;
+    let c0 = if ya + m / 2 + ny <= s.len() { ya + m / 2 } else { xa.checked_sub(m / 2)? };
+    if c0 + ny > s.len() {
+        return None;
+    }
+    let h = pair_band(m);
+    let x = &s[xa..xb];
+    let t = shuffled(&s[ya..yb], ya as u64);
+    CELLS_PAIRS.fetch_add((3 * (xb - xa) * (2 * h + 1)) as u64, Relaxed);
+    Some((pair_score(x, &s[ya..yb], h), pair_score(x, &s[c0..c0 + ny], h), pair_score(x, &t, h), ny))
+}
+
+/// Whether consensus `c` resembles itself half a period on: aligned with
+/// its own rotation by half its length, in a pair's band, it scores at least
+/// halfway from its bases shuffled to itself. A unit built of a short unit
+/// (as human HSat2 and HSat3's are of (GGAAT)n) or of two similar halves
+/// does; its copies then align with the stretch half a period on much as
+/// they do with each other, and only the shuffle can be background.
+fn self_similar(c: &[u8]) -> bool {
+    let m = c.len();
+    let h = pair_band(m);
+    let rot: Vec<u8> = c[m / 2..].iter().chain(&c[..m / 2]).copied().collect();
+    2 * pair_score(c, &rot, h) >= m as i32 + pair_score(c, &shuffled(c, m as u64), h)
+}
+
+/// The runs of copies of `x` that resemble their neighbours more than
+/// background does, each as an array (a run of pairs keeps both copies of
+/// each pair). A pair's contrast is its in-phase score less the higher of
+/// its two backgrounds (the shuffle alone when the consensus resembles
+/// itself half a period on, see [`self_similar`]). The ends are those of the
+/// maximal segments of the contrasts less [`CONTRAST`] a base and
+/// [`PAIR_BIAS`]; a segment is kept when its contrast less [`PAIR_BIAS`] a
+/// pair is [`MIN_Z`] standard deviations of background or more. Random
+/// AT-rich sequence aligns to a consensus at a profit, so without this
+/// whole stretches of it were called, and true arrays ran on into AT-rich
+/// flanks.
+fn periodic(s: &[u8], x: &ShortArray, sp: &ShortParams, debug: Option<usize>) -> Vec<ShortArray> {
+    let (m, n) = (x.cons.len(), x.copies.len());
+    if n < 2 {
+        return Vec::new();
+    }
+    let pairs: Vec<Option<(i32, i32, i32, usize)>> =
+        (1..n).map(|i| pair_scores(s, &x.copies[i - 1], &x.copies[i], i == 1, i == n - 1, m)).collect();
+    let sub = self_similar(&x.cons);
+    // a pair whose out-of-phase stretch ran off the sequence counts as its
+    // bases with no contrast
+    let dn: Vec<(f64, f64)> = pairs
+        .iter()
+        .zip(&x.copies[1..])
+        .map(|(pc, c)| match *pc {
+            Some((o, f, u, ny)) => ((o - if sub { u } else { f.max(u) }) as f64, ny as f64),
+            None => (0.0, (c.end - c.start) as f64),
+        })
+        .collect();
+    let w: Vec<f64> = dn.iter().map(|&(d, ny)| d - CONTRAST * ny - PAIR_BIAS).collect();
+    let mut out = Vec::new();
+    for (a, e) in crate::segment::max_segments(&w) {
+        let (sd, sn) = dn[a..e].iter().fold((0.0, 0.0), |(sd, sn), &(d, ny)| (sd + d - PAIR_BIAS, sn + ny));
+        if sd < MIN_Z * NULL_SD * sn.sqrt() {
+            continue;
+        }
+        // pairs a..e join copies a..=e
+        let cs = x.copies[a..=e].to_vec();
+        out.push(ShortArray {
+            start: cs[0].start,
+            end: cs[cs.len() - 1].end,
+            cons: x.cons.clone(),
+            score: cs.iter().map(|c| c.score(sp)).sum(),
+            copies: cs,
+        });
+    }
+    if let Some(seq) = debug {
+        // per pair: in-phase, out-of-phase and shuffled scores and bases;
+        // per copy: score, matches and columns against the consensus
+        let pv: Vec<String> = pairs.iter().map(|pc| pc.map_or("-".to_string(), |(o, f, u, ny)| format!("{o}/{f}/{u}/{ny}"))).collect();
+        let cv: Vec<String> =
+            x.copies.iter().map(|c| format!("{}/{}/{}", c.score(sp), c.matches, c.matches + c.mismatches + c.ins + c.dels)).collect();
+        let kept: Vec<String> = out.iter().map(|y| format!("{}-{}", y.start, y.end)).collect();
+        eprintln!("diverged_pairs\t{seq}\t{}-{}\t{m}\t{}\t{}\t{}\t{}", x.start, x.end, pv.join(","), cv.join(","), kept.join(","), sub as u8);
+    }
+    out
+}
+
 /// Arrays whose seeds lie in `from..to`.
 #[allow(clippy::too_many_arguments)]
 fn chunk(s: &[u8], from: usize, to: usize, p: &DivergedParams, sp: &ShortParams, mask: &Mask, bins: &[(Vec<u32>, Vec<usize>); 2], debug: Option<usize>) -> Vec<ShortArray> {
@@ -1106,22 +1304,19 @@ fn chunk(s: &[u8], from: usize, to: usize, p: &DivergedParams, sp: &ShortParams,
         let rx = refine(s, &sa, sp, p.min_period);
         T_REFINE.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
         N_REFINE.fetch_add(1, Relaxed);
-        if let Some(x) = rx {
-            let pass = passes(&x, sp, p);
-            if let Some(seq) = debug {
-                eprintln!(
-                    "diverged_aln\t{seq}\t{}-{}\t{}\t{}\t{:.3}\t{}",
-                    x.start,
-                    x.end,
-                    x.cons.len(),
-                    x.score,
-                    identity(&x),
-                    pass
-                );
-            }
-            if pass {
-                done.push((x.start, x.end));
-                out.push(x);
+        let Some(x) = rx else { continue };
+        // the runs of copies that repeat more than background (worth
+        // looking for only when the whole array has the score and copies)
+        let t3 = std::time::Instant::now();
+        let runs = if short::passes(&x, sp) { periodic(s, &x, sp, debug) } else { Vec::new() };
+        T_PAIRS.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
+        if let Some(seq) = debug {
+            eprintln!("diverged_aln\t{seq}\t{}-{}\t{}\t{}\t{:.3}\t{}", x.start, x.end, x.cons.len(), x.score, identity(&x), runs.len());
+        }
+        for y in runs {
+            if passes(&y, sp, p) {
+                done.push((y.start, y.end));
+                out.push(y);
             }
         }
     }
@@ -1170,7 +1365,7 @@ pub fn find(s: &[u8], seq: usize, p: &DivergedParams, mask: &[(usize, usize)]) -
 pub fn timing_summary() -> String {
     let f = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e9;
     format!(
-        "diverged stages (thread-seconds): seeds+clusters {:.2}s ({} clusters), self-align {:.2}s ({} runs, {:.0}M cells), refine {:.2}s ({} runs, {} polish rounds, {:.0}M polish cells, {:.0}M final cells; shorter units {:.2}s, {} tried, {} won)",
+        "diverged stages (thread-seconds): seeds+clusters {:.2}s ({} clusters), self-align {:.2}s ({} runs, {:.0}M cells), refine {:.2}s ({} runs, {} polish rounds, {:.0}M polish cells, {:.0}M final cells; shorter units {:.2}s, {} tried, {} won), copy contrasts {:.2}s ({:.0}M cells)",
         f(&T_SEED),
         N_CLUSTERS.load(Relaxed),
         f(&T_SELF),
@@ -1183,7 +1378,9 @@ pub fn timing_summary() -> String {
         CELLS_FINAL.load(Relaxed) as f64 / 1e6,
         f(&T_UNITS),
         N_UNITS.load(Relaxed),
-        N_UNITS_WON.load(Relaxed)
+        N_UNITS_WON.load(Relaxed),
+        f(&T_PAIRS),
+        CELLS_PAIRS.load(Relaxed) as f64 / 1e6
     )
 }
 
@@ -1328,6 +1525,185 @@ mod tests {
             let ov = x.end.min(b).saturating_sub(x.start.max(a));
             2 * ov >= b - a && (x.consensus.len() as f64 - per as f64).abs() <= 0.02 * per as f64 + 1.0
         })
+    }
+
+    /// Random bases, A or T at `at` per thousand.
+    fn random_at(n: usize, at: u64, x: &mut u64) -> Vec<u8> {
+        (0..n).map(|_| if rng(x) % 1000 < at { [0, 3][(rng(x) % 2) as usize] } else { [1, 2][(rng(x) % 2) as usize] }).collect()
+    }
+
+    /// As [`plant`], with the unit and the flanks A or T at `at` per thousand.
+    fn plant_at(per: usize, copies: usize, sub: u64, indel: u64, at: u64, seed: u64) -> (Vec<u8>, usize, usize) {
+        let mut x = seed;
+        let unit = random_at(per, at, &mut x);
+        let mut s = random_at(3000, at, &mut x);
+        let a = s.len();
+        for _ in 0..copies {
+            for &c in &unit {
+                let r = rng(&mut x) % 1000;
+                if r < sub {
+                    s.push((c + 1 + (rng(&mut x) % 3) as u8) % 4);
+                } else if r < sub + indel / 2 {
+                } else if r < sub + indel {
+                    s.push(c);
+                    s.push((rng(&mut x) % 4) as u8);
+                } else {
+                    s.push(c);
+                }
+            }
+        }
+        let b = s.len();
+        s.extend(random_at(3000, at, &mut x));
+        (s, a, b)
+    }
+
+    /// Copies align with each other by their length, and better than with
+    /// either background; random sequence of any composition does about as
+    /// well against its neighbour as against the backgrounds. A consensus
+    /// built of a short unit, even with variants, or of two similar halves
+    /// resembles itself half a period on; random sequence of any composition
+    /// does not.
+    #[test]
+    fn pair_contrast_marks_copies_not_composition() {
+        let mut x = 21u64;
+        let u = random(100, &mut x);
+        assert_eq!(pair_score(&u, &u, 10), 100);
+        assert_eq!(pair_score(&u, &u[..90], 10), 90 - 2 * 10);
+        let (s, a, _) = plant(100, 4, 0, 0, 5);
+        let c = |i: usize| CopyStats { start: a + 100 * i, end: a + 100 * (i + 1), matches: 100, mismatches: 0, ins: 0, dels: 0 };
+        let (o, f, u, n) = pair_scores(&s, &c(0), &c(1), false, false, 100).expect("in the sequence");
+        assert_eq!((o, n), (100, 100));
+        assert!(o - f.max(u) >= 80, "{o} {f} {u}");
+        for at in [500, 800, 900] {
+            let s = random_at(20_000, at, &mut x);
+            let (mut sd, mut sn) = (0.0, 0.0);
+            for i in 0..150 {
+                let c = |k: usize| CopyStats { start: 100 * (i + k), end: 100 * (i + k + 1), matches: 0, mismatches: 0, ins: 0, dels: 0 };
+                let (o, f, u, n) = pair_scores(&s, &c(0), &c(1), false, false, 100).expect("in the sequence");
+                sd += (o - f.max(u)) as f64 - PAIR_BIAS;
+                sn += n as f64;
+            }
+            // under the threshold a base, and inside the background's spread
+            assert!(sd < CONTRAST * sn && sd < MIN_Z * NULL_SD * sn.sqrt(), "AT {at}: {sd} over {sn} bases");
+        }
+        assert!(self_similar(&encode(b"GGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAT")));
+        assert!(self_similar(&encode(b"GGAATGGAACGGAATGGTATGGAATGCAATGGAATGGAAT")));
+        let half = random(150, &mut x);
+        let mut two = half.clone();
+        two.extend(half.iter().map(|&c| if rng(&mut x).is_multiple_of(10) { (c + 1) % 4 } else { c }));
+        assert!(self_similar(&two));
+        for _ in 0..20 {
+            assert!(!self_similar(&random(171, &mut x)));
+            assert!(!self_similar(&random_at(40, 800, &mut x)));
+            assert!(!self_similar(&random_at(300, 900, &mut x)));
+        }
+    }
+
+    /// AT-rich random sequence aligns to a consensus at a profit: no arrays
+    /// may come of it.
+    #[test]
+    fn at_rich_random_sequence_is_quiet() {
+        let mut x = 7u64;
+        for at in [750, 850, 900] {
+            let s = random_at(30_000, at, &mut x);
+            let got = find(&s, 0, &DivergedParams::default(), &[]);
+            assert!(got.is_empty(), "AT {at}: {:?}", got.iter().map(|x| (x.start, x.end, x.consensus.len())).collect::<Vec<_>>());
+        }
+    }
+
+    /// A diverged AT-rich array in AT-rich flanks is found, and ends near
+    /// where the copies end: a flank copy's contrast clears the threshold by
+    /// chance about one time in eight, so a run can take in one or two (it
+    /// ran on for kilobases before). The last two arrays are not found (the
+    /// consensus is polished on copies that are mostly flank), but nothing is
+    /// called in their flanks either (arrays of the wrong period were).
+    #[test]
+    fn diverged_array_in_at_rich_flanks() {
+        let p = DivergedParams::default();
+        let mut bad = Vec::new();
+        for (i, &(per, copies, sub, indel, must)) in
+            [(120usize, 10usize, 200u64, 50u64, true), (250, 6, 220, 40, true), (90, 12, 150, 40, false), (400, 5, 200, 50, false)].iter().enumerate()
+        {
+            let (s, a, b) = plant_at(per, copies, sub, indel, 800, 31 + i as u64);
+            let got = find(&s, 0, &p, &[]);
+            let spans: Vec<_> = got.iter().map(|x| (x.start, x.end, x.consensus.len())).collect();
+            if (must && !found(&got, a, b, per)) || got.iter().any(|x| x.start + 3 * per < a || x.end > b + 3 * per) {
+                bad.push(format!("period {per}: {spans:?} vs {a}-{b}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Copies laid end to end at `a`, `n` of `m` bases, as an array of
+    /// consensus `cons`.
+    fn laid(a: usize, n: usize, m: usize, cons: Vec<u8>) -> ShortArray {
+        let copies: Vec<CopyStats> = (0..n).map(|i| CopyStats { start: a + m * i, end: a + m * (i + 1), matches: m as u32, ..Default::default() }).collect();
+        ShortArray { start: a, end: a + n * m, cons, copies, score: 0 }
+    }
+
+    /// Copies of a unit that is itself a tandem of a short unit, as human
+    /// HSat3's are of (GGAAT)n, align as well half a period on as in phase,
+    /// so the shuffle alone is background for them, and the array is kept.
+    #[test]
+    fn copies_of_a_short_unit_are_kept() {
+        let mut x = 41u64;
+        let unit = encode(b"GGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAT");
+        let mut s = random(1000, &mut x);
+        let a = s.len();
+        for _ in 0..30 {
+            for &c in &unit {
+                s.push(if rng(&mut x) % 100 < 10 { (c + 1 + (rng(&mut x) % 3) as u8) % 4 } else { c });
+            }
+        }
+        s.extend(random(1000, &mut x));
+        let got = periodic(&s, &laid(a, 30, 40, unit), &DivergedParams::default().aln(), None);
+        let kept: usize = got.iter().map(|y| y.end - y.start).sum();
+        assert!(2 * kept >= 30 * 40, "{kept} of 1200 bp kept");
+    }
+
+    /// Copies of a unit of two halves closer to each other than the copies
+    /// are (a higher-order repeat of two monomers) align half a period on
+    /// nearly as well as in phase, so the shuffle alone is background for
+    /// them, and the array is kept.
+    #[test]
+    fn copies_of_a_unit_of_two_halves_are_kept() {
+        let mut x = 47u64;
+        let half = random(200, &mut x);
+        let mut unit = half.clone();
+        unit.extend(half.iter().map(|&c| if rng(&mut x) % 100 < 1 { (c + 1) % 4 } else { c }));
+        let mut s = random(2000, &mut x);
+        let a = s.len();
+        for _ in 0..6 {
+            for &c in &unit {
+                s.push(if rng(&mut x) % 100 < 10 { (c + 1 + (rng(&mut x) % 3) as u8) % 4 } else { c });
+            }
+        }
+        s.extend(random(2000, &mut x));
+        let got = periodic(&s, &laid(a, 6, 400, unit), &DivergedParams::default().aln(), None);
+        let kept: usize = got.iter().map(|y| y.end - y.start).sum();
+        assert!(2 * kept >= 6 * 400, "{kept} of 2400 bp kept");
+    }
+
+    /// Two unrelated AT-rich stretches before GC-rich sequence are not
+    /// copies, though half a period on the second meets GC-rich bases and
+    /// aligns worse than with the first: the shuffle keeps the composition.
+    #[test]
+    fn copies_beside_a_change_in_composition_are_not_kept() {
+        let mut x = 43u64;
+        let sp = DivergedParams::default().aln();
+        let mut bad = Vec::new();
+        for m in [100usize, 200, 400] {
+            let mut s = random_at(1000, 900, &mut x);
+            let a = s.len();
+            s.extend(random_at(2 * m, 900, &mut x));
+            s.extend(random_at(1000, 100, &mut x));
+            let cons = s[a..a + m].to_vec();
+            let got = periodic(&s, &laid(a, 2, m, cons), &sp, None);
+            if !got.is_empty() {
+                bad.push(m);
+            }
+        }
+        assert!(bad.is_empty(), "copies of {bad:?} bp kept");
     }
 
     #[test]

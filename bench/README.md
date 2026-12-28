@@ -21,6 +21,20 @@ on Lustre (`/lustre/scratch122/tol/teams/blaxter/users/mb39/mmsat_bench`), not i
   `period_ok` (a call covering ≥ half with the planted period; exact below 10 bp, else within 2%),
   end error, and false-positive bp and calls in the flanks; writes `.cases.tsv` and `.summary.tsv`.
 - `ano2bed.awk`: FasTAN `.1ano` (via `ONEview`) to BED (from cdet).
+- `decoys.py iid OUT.fa [--at 0.5,0.6,0.7,0.8,0.85,0.9] [--mb 20]` and `decoys.py markov OUT.fa
+  GENOME --name NAME [--order 4] [--mb 100]`: sequence with no tandem arrays, as 1 Mb records:
+  i.i.d. bases at each AT fraction, or an order-k Markov chain trained per chromosome (pseudocount
+  1) on a genome read with `mmft seq`, so it keeps the genome's composition and short-range
+  structure. Records are named `iid_at0.8_3` or `NAME_CHROM_m4_0`.
+- `decoy_table.py OUTPREFIX SEQ_GC.tsv LABEL=DIR...`: false arrays on the decoys per run (DIR holds
+  `dec_*.arrays.tsv`), per set and detector: arrays and bp, per Mb, and arrays of 1 kb or more
+  (`.summary.tsv`), and binned by identity, copies, length and period (`.bins.tsv`). Every array
+  on a decoy counts as false, though a Markov chain makes short periodic runs by chance (the
+  period bins show them).
+- `copy_contrast.rs`: the diverged detector's copy-pair contrast on any mmsat run's copies
+  (`--monomers`): per array, the pairs below the line, the runs that would be kept, and the
+  interior runs of background copies that splitting would cut out (`rustc -O --edition 2021`;
+  usage in the file).
 - `agree.py OUTPREFIX LABEL=CALLS...`: agreement between call sets on a real genome (no truth): per
   pair and period class, the share of A's bp inside B's calls and of A's calls at least half covered,
   and whether B has the same period or a multiple. Agreement is not accuracy.
