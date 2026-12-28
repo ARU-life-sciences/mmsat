@@ -6,7 +6,7 @@
 //! consensus is its founder's, in canonical form (least rotation over both
 //! strands), so the same satellite reads the same in every genome.
 
-use crate::align::{circular_within, max_cost};
+use crate::align::{circular_within, circular_within2, max_cost};
 use crate::array::{Array, Detector};
 use std::collections::HashMap;
 use crate::seq::{canonical_rotation, revcomp, rotate};
@@ -417,10 +417,13 @@ fn qgrams_exclude(la: usize, k: u32, qg: &QGrams, fc: &[u8], bits: &mut Vec<u64>
 /// order), with their consensus lengths' bins ([`len_bin`]), so a query
 /// counts only the families its length ratio reaches.
 struct KmerIndex {
-    /// posting lists by k-mer: k = 6 and 8 in flat tables, k = 10 hashed
+    /// posting lists by k-mer: k = 6 and 8 in flat tables; k = 10 in the
+    /// order first met, `s10` holding each k-mer's place in `p10` plus one
+    /// (0 for none)
     p6: Vec<Postings>,
     p8: Vec<Postings>,
-    p10: HashMap<u32, Postings>,
+    s10: Vec<u32>,
+    p10: Vec<Postings>,
     /// longest posting list followed ([`MAX_POST`])
     max_post: usize,
     /// lists (k, k-mer) that grew past `max_post` since the last clear
@@ -503,27 +506,43 @@ fn index_k(len: usize) -> usize {
 /// k-mers).
 const MAX_CANDIDATES: usize = 16;
 
-/// Distinct k-mers of `c` read circularly (k-mers over N skipped).
+/// Distinct k-mers of `c` read circularly (k-mers over N skipped), k up to
+/// 16: one rolling pass over `c` and its first k - 1 bases again.
 fn circ_kmers(c: &[u8], k: usize) -> Vec<u32> {
     let n = c.len();
-    if n < k {
+    if n < k || k == 0 {
         return Vec::new();
     }
+    let mask = (((1u64 << (2 * k)) - 1) & u32::MAX as u64) as u32;
     let mut out = Vec::with_capacity(n);
-    'pos: for i in 0..n {
-        let mut x = 0u32;
-        for t in 0..k {
-            let b = c[(i + t) % n];
-            if b > 3 {
-                continue 'pos;
-            }
-            x = (x << 2) | b as u32;
+    // the k-mer ending at each base, and the bases since the last N
+    let (mut x, mut run) = (0u32, 0usize);
+    for &b in c.iter().chain(&c[..k - 1]) {
+        if b > 3 {
+            run = 0;
+            continue;
         }
-        out.push(x);
+        x = ((x << 2) | b as u32) & mask;
+        run += 1;
+        if run >= k {
+            out.push(x);
+        }
     }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// A family consensus's k-mers for each table its queries could use
+/// (k = 6, 8, 10; None for the others): a query of length la uses
+/// k = [`index_k`](la) and matches families within the length ratio 1.3,
+/// so a family of length lb only goes where some la in [lb / 1.3, 1.3 lb]
+/// uses that k. (A long consensus holds most 6-mers: in every list it
+/// would only be filtered out.)
+fn table_kmers(cons: &[u8]) -> [Option<Vec<u32>>; 3] {
+    let lb = cons.len() as f64;
+    let reach = |lo: f64, hi: f64| lb * 1.3 >= lo && lb / 1.3 < hi;
+    [(6, 0.0, 64.0), (8, 64.0, 512.0), (10, 512.0, f64::INFINITY)].map(|(k, lo, hi)| reach(lo, hi).then(|| circ_kmers(cons, k)))
 }
 
 /// A candidate family: (shared k-mers, family, forward strand).
@@ -566,7 +585,6 @@ fn first_per_family(out: &mut Vec<Cand>) -> Vec<Cand> {
 struct Scratch {
     counts: Vec<u32>,
     touched: Vec<u32>,
-    sel: Vec<u32>,
     out: Vec<Cand>,
     /// for [`qgrams_exclude`]
     bits: Vec<u64>,
@@ -603,13 +621,64 @@ struct Newest {
 /// length `la` (k-mers of length `k`) against a family consensus of length
 /// `lb`: half those two consensuses 70% alike share, but no more than twice
 /// those two random ones share, at least 1. `p7` and `p4` are 0.7^k and
-/// 4^k.
+/// 4^k. Never falls as `lb` grows.
 #[inline]
 fn floor_shared(p7: f64, p4: f64, la: usize, lb: usize) -> f64 {
     let lo = la.min(lb) as f64;
     let expect = p7 * lo;
     let random = la as f64 * lb as f64 / p4;
-    ((0.5 * expect).floor()).min((2.0 * random + 1.0).ceil()).max(1.0)
+    floor_pos(0.5 * expect).min(ceil_pos(2.0 * random + 1.0)).max(1.0)
+}
+
+/// `x.floor()` for x from 0 to 2^63 without a call (x86-64 has no rounding
+/// instruction before SSE4.1): truncation is the floor there.
+#[inline]
+fn floor_pos(x: f64) -> f64 {
+    debug_assert!((0.0..9.2e18).contains(&x), "{x}");
+    (x as u64) as f64
+}
+
+/// `x.ceil()` for x from 0 to 2^63, as [`floor_pos`]: the truncation, or one
+/// more when x is not a whole number.
+#[inline]
+fn ceil_pos(x: f64) -> f64 {
+    debug_assert!((0.0..9.2e18).contains(&x), "{x}");
+    let t = (x as u64) as f64;
+    if t < x { t + 1.0 } else { t }
+}
+
+/// Calls `f` on each family of a posting list (`fams`, with their length
+/// bins `bins`) whose bin is from `blo` to `blo + span`, in order: 16 bins
+/// compared at once (SSE2, in every x86-64 target), then each family in
+/// them taken by the mask's set bits.
+#[inline(always)]
+fn for_in_bins(fams: &[u32], bins: &[u8], blo: u8, span: u8, mut f: impl FnMut(u32)) {
+    debug_assert_eq!(fams.len(), bins.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_sub_epi8};
+        // SAFETY: SSE2 is in every x86-64 target
+        let (vlo, vspan) = unsafe { (_mm_set1_epi8(blo as i8), _mm_set1_epi8(span as i8)) };
+        while i + 16 <= bins.len() {
+            // SAFETY: SSE2 as above, and the 16 bytes from i are within `bins`
+            // (an unaligned load); bin - blo (wrapping) at most span, as below
+            let mut mask = unsafe {
+                let d = _mm_sub_epi8(_mm_loadu_si128(bins.as_ptr().add(i).cast::<__m128i>()), vlo);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(d, vspan), d)) as u32
+            };
+            while mask != 0 {
+                f(fams[i + mask.trailing_zeros() as usize]);
+                mask &= mask - 1;
+            }
+            i += 16;
+        }
+    }
+    for (&fi, &b) in fams[i..].iter().zip(&bins[i..]) {
+        if b.wrapping_sub(blo) <= span {
+            f(fi);
+        }
+    }
 }
 
 /// Whether lengths `la` and `lb` are within the ratio 1.3 [`cluster`]
@@ -642,7 +711,8 @@ impl KmerIndex {
         Self {
             p6: vec![Postings::default(); 1 << 12],
             p8: vec![Postings::default(); 1 << 16],
-            p10: HashMap::new(),
+            s10: vec![0; 1 << 20],
+            p10: Vec::new(),
             max_post,
             crossed: Vec::new(),
             lens: Vec::new(),
@@ -653,23 +723,26 @@ impl KmerIndex {
         match k {
             6 => Some(&self.p6[x as usize]),
             8 => Some(&self.p8[x as usize]),
-            _ => self.p10.get(&x),
+            _ => self.s10[x as usize].checked_sub(1).map(|i| &self.p10[i as usize]),
         }
     }
 
-    /// Indexes family `fi` in the tables whose queries it could match:
-    /// a query of length la uses k = [`index_k`](la) and matches families
-    /// within the length ratio 1.3, so a family of length lb only goes
-    /// where some la in [lb / 1.3, 1.3 lb] uses that k. (A long consensus
-    /// holds most 6-mers: in every list it would only be filtered out.)
-    /// Returns the k-mers it was indexed under, by table (k = 6, 8, 10).
-    fn add(&mut self, fi: usize, cons: &[u8]) -> [Vec<u32>; 3] {
+    /// Indexes family `fi` in the tables whose queries it could match
+    /// ([`table_kmers`]).
+    fn add(&mut self, fi: usize, cons: &[u8]) {
+        self.add_kmers(fi, cons.len(), table_kmers(cons));
+    }
+
+    /// [`add`](Self::add) with the consensus's length and its k-mers by
+    /// table, worked out before ([`table_kmers`]). Returns, by table
+    /// (k = 6, 8, 10), those of its k-mers whose lists are still followed
+    /// (at most `max_post` families, this one included: each k-mer once, so
+    /// as any later look would find them until another family is added).
+    fn add_kmers(&mut self, fi: usize, len: usize, kmers: [Option<Vec<u32>>; 3]) -> [Vec<u32>; 3] {
         debug_assert_eq!(fi, self.lens.len(), "families are indexed in order");
-        self.lens.push(cons.len() as u32);
-        let lb = cons.len() as f64;
-        let reach = |lo: f64, hi: f64| lb * 1.3 >= lo && lb / 1.3 < hi;
+        self.lens.push(len as u32);
         let max_post = self.max_post;
-        let bin = len_bin(cons.len());
+        let bin = len_bin(len);
         let push = |k: usize, x: u32, v: &mut Postings, crossed: &mut Vec<(usize, u32)>| {
             v.total += 1;
             if v.total as usize <= max_post {
@@ -679,35 +752,30 @@ impl KmerIndex {
                 crossed.push((k, x));
                 (v.fams, v.bins) = Default::default();
             }
+            v.total as usize <= max_post
         };
-        let mut kmers: [Vec<u32>; 3] = Default::default();
-        if reach(0.0, 64.0) {
-            kmers[0] = circ_kmers(cons, 6);
-            for &x in &kmers[0] {
-                push(6, x, &mut self.p6[x as usize], &mut self.crossed);
+        let [mut k6, mut k8, mut k10] = kmers.map(Option::unwrap_or_default);
+        k6.retain(|&x| push(6, x, &mut self.p6[x as usize], &mut self.crossed));
+        k8.retain(|&x| push(8, x, &mut self.p8[x as usize], &mut self.crossed));
+        k10.retain(|&x| {
+            let s = &mut self.s10[x as usize];
+            if *s == 0 {
+                self.p10.push(Postings::default());
+                *s = self.p10.len() as u32;
             }
-        }
-        if reach(64.0, 512.0) {
-            kmers[1] = circ_kmers(cons, 8);
-            for &x in &kmers[1] {
-                push(8, x, &mut self.p8[x as usize], &mut self.crossed);
-            }
-        }
-        if reach(512.0, f64::INFINITY) {
-            kmers[2] = circ_kmers(cons, 10);
-            for &x in &kmers[2] {
-                push(10, x, self.p10.entry(x).or_default(), &mut self.crossed);
-            }
-        }
-        kmers
+            push(10, x, &mut self.p10[*s as usize - 1], &mut self.crossed)
+        });
+        [k6, k8, k10]
     }
 
-    /// Adds family `fi`, the newest, and returns its [`Newest`].
-    fn add_newest(&mut self, fi: usize, cons: &[u8]) -> Newest {
-        let mut kmers = self.add(fi, cons);
-        for (t, k) in [6, 8, 10].into_iter().enumerate() {
-            kmers[t].retain(|&x| self.list(k, x).is_some_and(|v| v.total as usize <= self.max_post));
-        }
+    /// Adds family `fi`, the newest, of consensus length `len` and k-mers
+    /// by table `kmers` ([`table_kmers`]), and returns its [`Newest`].
+    fn add_newest(&mut self, fi: usize, len: usize, kmers: [Option<Vec<u32>>; 3]) -> Newest {
+        let kmers = self.add_kmers(fi, len, kmers);
+        debug_assert!(
+            [6, 8, 10].into_iter().zip(&kmers).all(|(k, v)| v.iter().all(|&x| self.list(k, x).is_some_and(|l| l.total as usize <= self.max_post))),
+            "k-mers kept whose lists are not followed"
+        );
         Newest { fi, kmers }
     }
 
@@ -755,7 +823,12 @@ impl KmerIndex {
         // within it are those of lengths lo to hi
         let (lo, hi) = len_range(la);
         let (blo, span) = (len_bin(lo), len_bin(hi) - len_bin(lo));
-        let Scratch { counts, touched, out, sel, .. } = sc;
+        // the floor at the shortest and longest lengths within the ratio, no
+        // higher and no lower than at any other (whole numbers, so counts
+        // below the first fall short and those from the second reach it)
+        let thr_lo = floor_shared(p7, p4, la, lo) as u32;
+        let thr_hi = floor_shared(p7, p4, la, hi) as u32;
+        let Scratch { counts, touched, out, .. } = sc;
         if counts.len() < self.lens.len() {
             counts.resize(self.lens.len(), 0);
         }
@@ -772,34 +845,28 @@ impl KmerIndex {
                 // the families from `from` on are the list's tail
                 let s = if from == 0 { 0 } else { v.fams.partition_point(|&fi| (fi as usize) < from) };
                 let (fams, bins) = (&v.fams[s..], &v.bins[s..]);
-                // those in the bins, without a branch an entry (whether one
-                // is in them is as good as random)
-                if sel.len() < fams.len() {
-                    sel.resize(fams.len(), 0);
+                // those in the bins ([`for_in_bins`]), counted, each family
+                // listed in `touched` when first met
+                if touched.len() < nt + fams.len() {
+                    touched.resize(nt + fams.len(), 0);
                 }
-                let mut n = 0;
-                for (&fi, &b) in fams.iter().zip(bins) {
-                    sel[n] = fi;
-                    n += (b.wrapping_sub(blo) <= span) as usize;
-                }
-                // counted, each family listed in `touched` when first met
-                if touched.len() < nt + n {
-                    touched.resize(nt + n, 0);
-                }
-                for &fi in &sel[..n] {
+                for_in_bins(fams, bins, blo, span, |fi| {
                     let c = &mut counts[fi as usize];
                     touched[nt] = fi;
                     nt += (*c == 0) as usize;
                     *c += 1;
-                }
+                });
             }
             for &fi in &touched[..nt] {
                 let n = std::mem::take(&mut counts[fi as usize]);
+                if n < thr_lo {
+                    continue;
+                }
                 let lb = self.lens[fi as usize] as usize;
                 if lb < lo || lb > hi {
                     continue;
                 }
-                if n as f64 >= floor_shared(p7, p4, la, lb) {
+                if n >= thr_hi || n as f64 >= floor_shared(p7, p4, la, lb) {
                     out.push((n, fi as usize, fwd));
                 }
             }
@@ -864,14 +931,33 @@ fn best_strand(c: &[u8], rc: &[u8], fc: &[u8], k: u32) -> (u32, bool, usize) {
 /// k-mers). The same either way: the strand aligned second is exact up to
 /// the first one's cost (or k), where it wins only below it (forward) or
 /// at it (reverse), so whichever strand wins is worked out exactly.
+///
+/// Both strands go at once where [`circular_within2`] runs, each up to k:
+/// the same result, as the strand aligned second is then exact wherever it
+/// was before (and further).
 fn best_strand_from(c: &[u8], rc: &[u8], fc: &[u8], k: u32, fwd_first: bool) -> (u32, bool, usize) {
-    let ((cf, of), (cr, or)) = if fwd_first {
+    match circular_within2(c, rc, fc, k) {
+        Some([(cf, of), (cr, or)]) => pick_strand((cf, of), (cr, or)),
+        None => best_strand_seq(c, rc, fc, k, fwd_first),
+    }
+}
+
+/// [`best_strand_from`] one strand after the other, the second up to the
+/// first one's cost.
+fn best_strand_seq(c: &[u8], rc: &[u8], fc: &[u8], k: u32, fwd_first: bool) -> (u32, bool, usize) {
+    let (f, r) = if fwd_first {
         let f = circular_within(c, fc, k);
         (f, circular_within(rc, fc, k.min(f.0)))
     } else {
         let r = circular_within(rc, fc, k);
         (circular_within(c, fc, k.min(r.0)), r)
     };
+    pick_strand(f, r)
+}
+
+/// The better of the forward and reverse strands' (cost, offset), ties to
+/// the forward, as (cost, forward, offset).
+fn pick_strand((cf, of): (u32, usize), (cr, or): (u32, usize)) -> (u32, bool, usize) {
     if cf <= cr {
         (cf, true, of)
     } else {
@@ -942,6 +1028,11 @@ fn fits_floored(c: &[u8], rc: &[u8], cands: &[Cand], fams: &[Family], min_identi
 /// An array's reverse complement, query, candidates and their fits.
 type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fitted>);
 
+/// An array as it would found a family: the family's consensus (the
+/// array's [`canonical_rotation`]), the strand it is on, and its k-mers by
+/// table ([`table_kmers`]).
+type Canon = (Vec<u8>, bool, [Option<Vec<u32>>; 3]);
+
 /// An array that may found a family: the family's consensus, the later
 /// arrays of its block sharing enough of its k-mers (index, k-mers shared
 /// by the forward and reverse strands) and how many it has to share in
@@ -949,14 +1040,20 @@ type Pre = (Vec<u8>, Query, Vec<Cand>, Vec<Fitted>);
 type Founder = (Vec<u8>, Vec<(usize, u32, u32)>, [usize; 3]);
 
 /// The arrays among `later` (index, query) that share enough k-mers with a
-/// family consensus `fc` on either strand to have it among their candidates
-/// were it added to `index` now or later ([`KmerIndex::newest_cands`]'s
-/// test with its k-mers whose lists are not yet at the longest followed:
-/// lists only grow, so those it finds are among these), each with the
-/// k-mers its forward and reverse strands share; and how many k-mers of
-/// `fc` there are to share in each table (k = 6, 8, 10; 0 for one no array
-/// within the length ratio uses).
-fn sharing<'a>(fc: &[u8], index: &KmerIndex, later: impl Iterator<Item = (usize, &'a Query)>) -> (Vec<(usize, u32, u32)>, [usize; 3]) {
+/// family consensus `fc` (its k-mers by table `tk`, [`table_kmers`]) on
+/// either strand to have it among their candidates were it added to
+/// `index` now or later ([`KmerIndex::newest_cands`]'s test with its k-mers
+/// whose lists are not yet at the longest followed: lists only grow, so
+/// those it finds are among these), each with the k-mers its forward and
+/// reverse strands share; and how many k-mers of `fc` there are to share in
+/// each table (k = 6, 8, 10; 0 for one no array within the length ratio
+/// uses).
+fn sharing<'a>(
+    fc: &[u8],
+    tk: &[Option<Vec<u32>>; 3],
+    index: &KmerIndex,
+    later: impl Iterator<Item = (usize, &'a Query)>,
+) -> (Vec<(usize, u32, u32)>, [usize; 3]) {
     let lb = fc.len();
     let mut kmers: [Option<Vec<u32>>; 3] = Default::default();
     let mut out = Vec::new();
@@ -967,7 +1064,7 @@ fn sharing<'a>(fc: &[u8], index: &KmerIndex, later: impl Iterator<Item = (usize,
         }
         let k = index_k(la);
         let mine = kmers[(k - 6) / 2].get_or_insert_with(|| {
-            let mut v = circ_kmers(fc, k);
+            let mut v = tk[(k - 6) / 2].clone().unwrap_or_else(|| circ_kmers(fc, k));
             v.retain(|&x| index.list(k, x).is_none_or(|l| (l.total as usize) < index.max_post));
             v
         });
@@ -1097,20 +1194,26 @@ fn assign_blocks(
         // earlier in the block takes it, and the new family's consensus is
         // its canonical rotation, so the later arrays that may have it among
         // their candidates are fitted to it now, floored by the best each
-        // has on the families before the block
+        // has on the families before the block. (Each such array's canonical
+        // rotation and k-mers, as it would found a family, are worked out
+        // here too, fitted ahead or not, so founding in order only adds them.)
         let t4 = std::time::Instant::now();
-        let mut spec: Vec<Option<Founder>> = (0..blk.len())
+        let (mut canons, mut spec): (Vec<Option<Canon>>, Vec<Option<Founder>>) = (0..blk.len())
             .into_par_iter()
             .map(|i| {
                 let (_, _, _, fits) = pre[i].as_ref().expect("all arrays");
-                if !fit_ahead || fits.iter().any(|f| matches!(f, Fitted::Done(Some(_)))) {
-                    return None;
+                if fits.iter().any(|f| matches!(f, Fitted::Done(Some(_)))) {
+                    return (None, None);
                 }
-                let (canon, _) = canonical_rotation(&arrays[blk[i]].consensus);
-                let (pairs, lens) = sharing(&canon, &index, (i + 1..blk.len()).map(|j| (j, &pre[j].as_ref().expect("all arrays").1)));
-                Some((canon, pairs, lens))
+                let (canon, strand) = canonical_rotation(&arrays[blk[i]].consensus);
+                let tk = table_kmers(&canon);
+                let founder = fit_ahead.then(|| {
+                    let (pairs, lens) = sharing(&canon, &tk, &index, (i + 1..blk.len()).map(|j| (j, &pre[j].as_ref().expect("all arrays").1)));
+                    (canon.clone(), pairs, lens)
+                });
+                (Some((canon, strand, tk)), founder)
             })
-            .collect();
+            .unzip();
         // a block of the copies of one new family would have each copy
         // fitted ahead to every later one (quadratic in the block): past
         // SPEC_FITS fits an array, an array sharing k-mers enough with an
@@ -1243,12 +1346,16 @@ fn assign_blocks(
                 }
                 None => {
                     let t2 = std::time::Instant::now();
-                    let (canon, strand) = canonical_rotation(&c);
+                    let (canon, strand, tk) = canons[bi].take().unwrap_or_else(|| {
+                        let (canon, strand) = canonical_rotation(&c);
+                        let tk = table_kmers(&canon);
+                        (canon, strand, tk)
+                    });
                     let a = &mut arrays[ai];
                     a.consensus_family = canon.clone();
                     a.family = fams.len();
                     a.strand = strand;
-                    let newest = index.add_newest(fams.len(), &canon);
+                    let newest = index.add_newest(fams.len(), canon.len(), tk);
                     fams.push(Family { consensus: canon, members: vec![ai], total_bp: 0, n_seqs: 0 });
                     t_found += t2.elapsed();
                     // the later arrays that have the new family among their
@@ -1752,7 +1859,8 @@ mod tests {
         assert!(n_below > 100 && n_refit > 20, "{n_below} {n_refit}");
     }
 
-    /// Aligning the reverse strand first gives what aligning the forward
+    /// Aligning the reverse strand first, or both strands at once (the two
+    /// lanes of [`circular_within2`]), gives what aligning the forward
     /// strand first gives (cost, strand and offset) whenever the cost is
     /// within k, otherwise a cost above k: pairs of 3 bp to 1.2 kb related
     /// on either strand (0-40% diverged, so both strands sometimes within
@@ -1782,14 +1890,17 @@ mod tests {
             f.rotate_left(rot);
             let lmax = c.len().max(f.len()) as u32;
             for k in [0, 1, 2, 5, lmax / 10, lmax / 4, lmax / 3, lmax / 2, lmax] {
-                let want = best_strand(&c, &rc, &f, k);
-                let got = best_strand_from(&c, &rc, &f, k, false);
+                let want = best_strand_seq(&c, &rc, &f, k, true);
+                for got in [best_strand_from(&c, &rc, &f, k, false), best_strand_seq(&c, &rc, &f, k, false), best_strand(&c, &rc, &f, k)] {
+                    if want.0 <= k {
+                        assert_eq!(got, want, "t {t}, len {len}, k {k}");
+                    } else {
+                        assert!(got.0 > k, "t {t}, len {len}, k {k}: {got:?} vs {want:?}");
+                    }
+                }
                 if want.0 <= k {
-                    assert_eq!(got, want, "t {t}, len {len}, k {k}");
                     n_within += 1;
                     n_rev += !want.1 as usize;
-                } else {
-                    assert!(got.0 > k, "t {t}, len {len}, k {k}: {got:?} vs {want:?}");
                 }
             }
         }
@@ -2015,6 +2126,106 @@ mod tests {
         assert!(n_joined > n_arrays / 3, "{n_joined} of {n_arrays}");
     }
 
+    /// [`circ_kmers`]'s rolling pass gives what reading each k-mer whole
+    /// around the circle (as it was first written) gives: random sequences
+    /// of every length to 40 and some longer, with and without Ns, at every
+    /// k the tables use and some others.
+    #[test]
+    fn circ_kmers_match_whole_reads() {
+        let first = |c: &[u8], k: usize| -> Vec<u32> {
+            let n = c.len();
+            if n < k {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            'pos: for i in 0..n {
+                let mut x = 0u32;
+                for t in 0..k {
+                    let b = c[(i + t) % n];
+                    if b > 3 {
+                        continue 'pos;
+                    }
+                    x = (x << 2) | b as u32;
+                }
+                out.push(x);
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        let mut r = Rng(0x5eed_0c1c);
+        for n in (0..40).chain([63, 64, 65, 200, 511, 513, 2000]) {
+            for trial in 0..30u64 {
+                let mut c = r.seq(n);
+                // Ns: none, a few, or many
+                let n_ns = [0, 1, 3, n / 3][trial as usize % 4];
+                for _ in 0..n_ns {
+                    if n > 0 {
+                        let i = (r.next() % n as u64) as usize;
+                        c[i] = 4;
+                    }
+                }
+                for k in [1, 2, 6, 8, 10, 13, 16] {
+                    assert_eq!(circ_kmers(&c, k), first(&c, k), "n {n}, k {k}, trial {trial}");
+                }
+            }
+        }
+    }
+
+    /// [`for_in_bins`] takes the families a plain loop over the list takes,
+    /// in order: lists of 0 to 100 entries, bins anywhere from 0 to 255 or
+    /// near the range, and ranges at either end.
+    #[test]
+    fn bins_select_as_a_plain_loop() {
+        let mut r = Rng(0x5eed_b175);
+        for trial in 0..20_000u64 {
+            let n = (r.next() % 101) as usize;
+            let (blo, span) = ((r.next() % 256) as u8, (r.next() % 12) as u8);
+            let span = span.min(255 - blo);
+            let fams: Vec<u32> = (0..n).map(|_| r.next() as u32).collect();
+            let bins: Vec<u8> = (0..n)
+                .map(|_| if trial % 2 == 0 { r.next() as u8 } else { blo.wrapping_add((r.next() % 16) as u8).wrapping_sub(2) })
+                .collect();
+            let want: Vec<u32> = fams.iter().zip(&bins).filter(|x| x.1.wrapping_sub(blo) <= span).map(|x| *x.0).collect();
+            let mut got = Vec::new();
+            for_in_bins(&fams, &bins, blo, span, |fi| got.push(fi));
+            assert_eq!(got, want, "trial {trial}: n {n}, bins {blo}+{span}");
+        }
+    }
+
+    /// [`floor_shared`] is the libm floor and ceil form it was first written
+    /// in, and never falls as the family's length grows (so the floor at the
+    /// shortest length within the ratio rules out counts below it, as
+    /// [`KmerIndex::candidates`] uses it): every query length to 3,000 and
+    /// some longer, at every k, against every family length within its
+    /// ratio; and the cast forms against floor and ceil on random values.
+    #[test]
+    fn floor_shared_rises_with_length() {
+        let first = |p7: f64, p4: f64, la: usize, lb: usize| {
+            let lo = la.min(lb) as f64;
+            ((0.5 * (p7 * lo)).floor()).min((2.0 * (la as f64 * lb as f64 / p4) + 1.0).ceil()).max(1.0)
+        };
+        for la in (0..3000usize).chain([4_999, 6_500, 12_345, 99_999]) {
+            for k in [6, 8, 10] {
+                let (p7, p4) = (0.7f64.powi(k), 4f64.powi(k));
+                let (lo, hi) = len_range(la);
+                let mut prev = floor_shared(p7, p4, la, lo);
+                for lb in lo..=hi {
+                    let t = floor_shared(p7, p4, la, lb);
+                    assert_eq!(t, first(p7, p4, la, lb), "la {la}, lb {lb}, k {k}");
+                    assert!(t >= prev && t.fract() == 0.0, "la {la}, lb {lb}, k {k}");
+                    prev = t;
+                }
+            }
+        }
+        let mut r = Rng(0x5eed_f100);
+        for i in 0..200_000u64 {
+            let x = (r.next() >> (11 + i % 40)) as f64 / (1u64 << (i % 23)) as f64;
+            assert_eq!(floor_pos(x), x.floor(), "{x}");
+            assert_eq!(ceil_pos(x), x.ceil(), "{x}");
+        }
+    }
+
     /// Length bins never decrease with the length, grow by at most 1/8,
     /// and a query's bin range holds the bins of every length within its
     /// length ratio (and the lengths just outside are outside it).
@@ -2173,7 +2384,7 @@ mod tests {
             let mut sc = Scratch::default();
             for (fi, c) in cons.iter().enumerate() {
                 let (canon, _) = canonical_rotation(c);
-                let nw = index.add_newest(fi, &canon);
+                let nw = index.add_newest(fi, canon.len(), table_kmers(&canon));
                 flat.add(fi, &canon);
                 fams.push(Family { consensus: canon, members: vec![fi], total_bp: 0, n_seqs: 0 });
                 for (qi, qc) in queries.iter().enumerate() {
