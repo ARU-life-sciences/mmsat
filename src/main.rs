@@ -54,7 +54,9 @@ with --monomers, a family_identity column in PREFIX.monomers.tsv)\n  \
 PREFIX.templates.tsv  families named after known repeats (--templates FASTA)\n  \
 PREFIX.hor_pairs.tsv  runs of monomers matching another run, parallel (same strand) or inverted\n                        \
 (opposite strands), within and between arrays and sequences (--hor-pairs)\n  \
-PREFIX.hor_summary.tsv the runs by array pair, orientation and shift in monomers (--hor-pairs)\n\n\
+PREFIX.hor_summary.tsv the runs by array pair, orientation and shift in monomers (--hor-pairs)\n  \
+PREFIX.superfamilies.tsv families that are one satellite at another length: units of k monomers\n                        \
+(higher-order repeats) or fractions of a larger family's, each with its founder (--superfamilies)\n\n\
 More outputs, each only when asked for (none changes the files above):\n  \
 PREFIX.mask.bed       arrays of at least N bp, merged where they overlap or abut, for masking\n                        \
 before alignment (--mask-min N)\n  \
@@ -72,7 +74,8 @@ const FIND_AFTER: &str = "Examples:\n  \
 mmsat find genome.fa.gz -o out/genome -j 8\n  \
 mmsat find genome.fa -o sat --satellites-only       # the satellite engine alone, as mmsat 0.1\n  \
 zcat genome.fa.gz | mmsat find - -o genome --json  # read stdin; a JSON summary on stdout\n  \
-mmsat find chm13.fa.gz -o chm13 --templates known.fa --hor-pairs --family-divergence\n\n\
+mmsat find chm13.fa.gz -o chm13 --templates known.fa --hor-pairs --family-divergence\n  \
+mmsat find chm13.fa.gz -o chm13 --superfamilies     # HOR-unit families linked to their monomer's\n\n\
 Exit status: 0 on success; 1 on an error (unreadable input, a sequence over 4,294,967,295 bp, an \
 output that cannot be written); 2 on bad arguments. stderr is the run log: a start line, the \
 steps with their times (counts and time per stage once the arrays are found), then wall time, \
@@ -142,6 +145,11 @@ struct FindArgs {
     /// Fewest consecutive monomer pairs in a reported run
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Analyses")]
     hor_pairs_min: u64,
+    /// Also write PREFIX.superfamilies.tsv: families that are one satellite at another length, k
+    /// times a larger family's consensus (a higher-order repeat unit of k monomers) or 1/k of it,
+    /// each linked to its superfamily's founder
+    #[arg(long, help_heading = "Analyses")]
+    superfamilies: bool,
     /// Also write PREFIX.mask.bed: the arrays of at least N bp, merged where they overlap or abut
     /// (seq, start, end), to mask before whole-genome alignment or SV calling
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), help_heading = "More outputs")]
@@ -269,6 +277,7 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             min_run: a.hor_pairs_min as usize,
             ..mmsat::HorPairParams::default()
         }),
+        superfamilies: a.superfamilies.then(mmsat::SuperfamilyParams::default),
     };
     let p = Params {
         min_len: a.min_len,
@@ -307,6 +316,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         Out::create(&a.out, ".hor_pairs.tsv", prov)?.write(|w| mmsat::report::write_hor_pairs(w, &r))?;
         Out::create(&a.out, ".hor_summary.tsv", prov)?.write(|w| mmsat::report::write_hor_summary(w, &r))?;
     }
+    if a.superfamilies {
+        Out::create(&a.out, ".superfamilies.tsv", prov)?.write(|w| mmsat::report::write_superfamilies(w, &r))?;
+    }
     let mut mask_bp = 0u64;
     if let Some(n) = a.mask_min {
         let iv = mmsat::mask::mask_intervals(&r, n as usize);
@@ -324,6 +336,11 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     }
     let named = r.templates.as_ref().map_or(0, |t| t.iter().flatten().count());
     let n_pairs = r.hor_pairs.as_ref().map_or(0, |v| v.len());
+    // superfamilies of two families or more, and the families that joined one
+    let (n_super, n_joined) = r.superfamilies.as_ref().map_or((0, 0), |v| {
+        let founders = v.iter().enumerate().filter(|(i, s)| s.is_some_and(|s| s.founder == *i)).count();
+        (founders, v.iter().flatten().count() - founders)
+    });
     let mut extra = String::new();
     if a.family_divergence || a.hor_pairs {
         extra += &format!(", family alignment {:.1}s", t.divergence_s);
@@ -333,6 +350,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     }
     if a.hor_pairs {
         extra += &format!(", HOR pairs {:.1}s ({n_pairs} runs)", t.hor_pairs_s);
+    }
+    if a.superfamilies {
+        extra += &format!(", superfamilies {:.1}s ({n_super} superfamilies, {n_joined} families joined one)", t.superfamilies_s);
     }
     let arr_bp: usize = r.arrays.iter().map(|a| a.len()).sum();
     // what 0.3's one summary line said, less the time and threads, which the run log's start
@@ -371,6 +391,10 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         if a.hor_pairs {
             more_out += &format!(",\"hor_pairs\":{},\"hor_summary\":{}", path(".hor_pairs.tsv"), path(".hor_summary.tsv"));
             more += &format!(",\"hor_pair_runs\":{n_pairs}");
+        }
+        if a.superfamilies {
+            more_out += &format!(",\"superfamilies\":{}", path(".superfamilies.tsv"));
+            more += &format!(",\"superfamilies\":{n_super},\"families_joined\":{n_joined}");
         }
         if a.trf {
             more_out += &format!(",\"trf\":{}", path(".dat"));

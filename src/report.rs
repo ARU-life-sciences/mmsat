@@ -326,3 +326,50 @@ pub fn write_hor_summary<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
         )
     })
 }
+
+/// Header line of [`write_superfamilies`].
+pub const SUPERFAMILIES_HEADER: &str =
+    "#superfamily\tfamily\trelation\tstrand\tidentity\tarray_identity\tcons_len\tfounder_len\tarrays\ttotal_bp";
+
+/// One row per family in a superfamily of two families or more
+/// ([`crate::Report::superfamilies`]), by superfamily (named after its
+/// founder, the largest family), founder first, then in family order: the
+/// family's unit against the founder's consensus (`1` for the founder, `k`
+/// for k times it, `1/k` for a fraction), the strand of its consensus
+/// against the founder's, the identity of the two consensuses (the
+/// family's to the founder's repeated k times; for a fraction, the
+/// family's repeated k times to the founder's), for a fraction the
+/// identity of its arrays to the founder's consensus (`NA` otherwise), the
+/// two consensus lengths, and the family's arrays and bases. Only the
+/// header when the report has no superfamilies.
+pub fn write_superfamilies<W: Write>(w: &mut W, r: &Report) -> io::Result<()> {
+    writeln!(w, "{SUPERFAMILIES_HEADER}")?;
+    let Some(sf) = &r.superfamilies else { return Ok(()) };
+    // each founder's members, in family order (the founder is the first)
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); sf.len()];
+    for (i, s) in sf.iter().enumerate() {
+        if let Some(s) = s {
+            members[s.founder].push(i);
+        }
+    }
+    for (fi, ms) in members.iter().enumerate() {
+        for &i in ms {
+            let (s, f) = (sf[i].as_ref().expect("in a superfamily"), &r.families[i]);
+            write!(
+                w,
+                "F{}\tF{}\t{}\t{}\t{:.4}\t",
+                fi + 1,
+                i + 1,
+                s.relation.as_string(),
+                if s.strand { '+' } else { '-' },
+                s.identity,
+            )?;
+            match s.array_identity {
+                Some(x) => write!(w, "{x:.4}")?,
+                None => write!(w, "NA")?,
+            }
+            writeln!(w, "\t{}\t{}\t{}\t{}", f.consensus.len(), r.families[fi].consensus.len(), f.members.len(), f.total_bp)?;
+        }
+    }
+    Ok(())
+}

@@ -84,6 +84,7 @@ fn analyses(p: &Planted) -> Analyses {
         }),
         // runs from 3 pairs: the planted arrays are short
         hor_pairs: Some(HorPairParams { min_run: 3, ..HorPairParams::default() }),
+        superfamilies: None,
     }
 }
 
