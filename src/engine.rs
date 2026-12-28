@@ -13,7 +13,7 @@ use crate::superfamilies::Superfamily;
 use crate::templates::TemplateHit;
 use crate::trf::{self, TandemStats};
 use rayon::prelude::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Engine settings. [`Params::default`] suits plant and animal assemblies.
 #[derive(Clone, Debug)]
@@ -143,8 +143,13 @@ pub struct Timings {
     pub scan_s: f64,
     /// Pass 2: rough arrays, consensus, decomposition, overlaps.
     pub arrays_s: f64,
-    /// HOR analysis and GC.
+    /// HOR analysis and GC: from the stage's start until its last array is
+    /// done. The stage runs alongside the diverged detector on the same pool,
+    /// and the thread that runs it may take up diverged work while it waits
+    /// for the other threads' arrays; that time is not counted here.
     pub hor_s: f64,
+    /// HOR analysis and GC: thread-seconds of work, summed over arrays.
+    pub hor_thread_s: f64,
     /// The short-period detector.
     pub short_s: f64,
     /// Short arrays kept (before the merge with satellite arrays).
@@ -292,6 +297,7 @@ impl Timings {
         self.scan_s += o.scan_s;
         self.arrays_s += o.arrays_s;
         self.hor_s += o.hor_s;
+        self.hor_thread_s += o.hor_thread_s;
         self.short_s += o.short_s;
         self.short_arrays += o.short_arrays;
         self.diverged_s += o.diverged_s;
@@ -386,15 +392,23 @@ fn satellite_and_diverged(seqs: &[Sequence], p: &Params) -> (Vec<Array>, Timings
         }
     }
     let masks = &masks;
-    let (hor_s, div) = rayon::join(
+    let ((hor_work, hor_span), div) = rayon::join(
         || {
+            // the stage ends when its last array is done: the thread that runs
+            // it may take up diverged work while it waits for the others, and
+            // finish that first
             let t2 = Instant::now();
-            arrays.par_iter_mut().for_each(|a| {
-                let s = &seqs[a.seq].codes;
-                a.hor = hor::analyse(s, &a.copies, p.hor_k);
-                a.gc = crate::seq::gc(&s[a.start..a.end]);
-            });
-            t2.elapsed().as_secs_f64()
+            arrays
+                .par_iter_mut()
+                .map(|a| {
+                    let t = Instant::now();
+                    let s = &seqs[a.seq].codes;
+                    a.hor = hor::analyse(s, &a.copies, p.hor_k);
+                    a.gc = crate::seq::gc(&s[a.start..a.end]);
+                    let end = Instant::now();
+                    (end - t, end - t2)
+                })
+                .reduce(|| (Duration::ZERO, Duration::ZERO), |x, y| (x.0 + y.0, x.1.max(y.1)))
         },
         || {
             p.diverged.as_ref().map(|dp| {
@@ -406,7 +420,8 @@ fn satellite_and_diverged(seqs: &[Sequence], p: &Params) -> (Vec<Array>, Timings
             })
         },
     );
-    t.hor_s = hor_s;
+    t.hor_s = hor_span.as_secs_f64();
+    t.hor_thread_s = hor_work.as_secs_f64();
     if let Some((div, secs)) = div {
         let t3 = Instant::now();
         t.diverged_arrays = div.len();
@@ -661,11 +676,12 @@ impl Engine {
 
     fn take_in(&mut self, (mut arrays, t, n, bp, (bases, stats)): Done) {
         crate::timing::timing!(
-            "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s, diverged {:.1}s, short {:.1}s",
+            "batch: {n} sequences, {bp} bp, {} arrays; scan {:.1}s, arrays {:.1}s, HOR {:.1}s ({:.1} thread-s), diverged {:.1}s, short {:.1}s",
             arrays.len(),
             t.scan_s,
             t.arrays_s,
             t.hor_s,
+            t.hor_thread_s,
             t.diverged_s,
             t.short_s
         );

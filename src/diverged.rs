@@ -20,7 +20,12 @@
 //!    with itself at the cluster's offset by banded X-drop extension both
 //!    ways from a seed: each copy only has to resemble its neighbour. An
 //!    alignment spanning at least [`MIN_SPAN`] of its offset holds about two
-//!    copies or more; its span masks later clusters.
+//!    copies or more; its span masks later clusters. An extension past
+//!    100,000 rows goes on only while each block of 20,000 rows shows
+//!    copies (its pieces align with each other better than with their bases
+//!    shuffled); of a self-alignment cut short, only the parts whose pieces
+//!    show copies go on. In AT-rich sequence the score climbs without
+//!    copies.
 //! 4. **Consensus.** The first copy is polished into a consensus on
 //!    lenient wraparound alignments (match +2, mismatch and indel −3), as
 //!    in the short-period detector, and the final alignment gives the
@@ -64,6 +69,8 @@ static N_UNITS: AtomicU64 = AtomicU64::new(0);
 static N_UNITS_WON: AtomicU64 = AtomicU64::new(0);
 static T_PAIRS: AtomicU64 = AtomicU64::new(0);
 static CELLS_PAIRS: AtomicU64 = AtomicU64::new(0);
+static N_CUT: AtomicU64 = AtomicU64::new(0);
+static N_CUT_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// Settings of the neighbour-copy detector.
 #[derive(Clone, Debug)]
@@ -137,6 +144,31 @@ const S_XDROP: i32 = 25;
 /// Traceback cells (bytes) for one consensus alignment; longer arrays are
 /// aligned in windows of whole copies.
 const BUDGET: usize = 1 << 24;
+/// Rows an extension runs before it must keep showing copies: past them,
+/// every [`BLOCK`] rows the block is cut into pieces one offset long (its
+/// rows' median), and the pieces, each aligned with the piece before, must
+/// score [`MIN_Z`] standard deviations of background more than each aligned
+/// with its neighbour's bases shuffled ([`block_clears`]), or the extension
+/// is cut short where the block began. In random sequence from about 85% AT
+/// two unrelated stretches agree often enough for the self-alignment's score
+/// to climb without end (at 80% AT, extensions of 211 kb occur), so an
+/// extension ran to the ends of the unmasked stretch, from every chunk, and
+/// the whole of it was refined as one candidate. On *A. thaliana* Kew-1 the
+/// longest extension ran 11,690 rows, on human CHM13 73,332 (a 98 kb array
+/// of 146 bp on chr2), on three *Viscum album* chromosomes 132,962 (a 111 kb
+/// array of 46 bp); arrays whose blocks all show copies are left as they
+/// were, whatever their length.
+#[cfg(not(test))]
+const LONG: usize = 100_000;
+/// In unit tests a tenth, so that their sequences are short enough for
+/// debug builds.
+#[cfg(test)]
+const LONG: usize = 10_000;
+/// Rows of one such block.
+#[cfg(not(test))]
+const BLOCK: usize = 20_000;
+#[cfg(test)]
+const BLOCK: usize = 2_000;
 
 /// Width of the seed bin starting at distance `d`.
 fn width(d: usize) -> usize {
@@ -287,6 +319,8 @@ struct Ext {
     i: usize,
     k: usize,
     row_k: Vec<u32>,
+    /// whether a block past [`LONG`] rows showed no copies and ended it
+    cut: bool,
 }
 
 /// One row of [`extend`]: the band's cells x < `wv` from the row before
@@ -557,6 +591,9 @@ fn extend_with<const SIMD: bool>(s: &[u8], (lo, hi): (usize, usize), i0: usize, 
     prev[o + k0 - pkb] = 0;
     let mut kb = pkb;
     let (mut best, mut bi, mut bk) = (0i32, i0, k0);
+    // the best cell where the current block began (past LONG rows)
+    let mut snap = (best, bi, bk);
+    let mut cut = false;
     let mut row_k = Vec::new();
     let mut i = i0;
     loop {
@@ -606,13 +643,50 @@ fn extend_with<const SIMD: bool>(s: &[u8], (lo, hi): (usize, usize), i0: usize, 
             bi = i;
             bk = rk;
         }
+        let r = row_k.len();
+        if r >= LONG && (r - LONG).is_multiple_of(BLOCK) {
+            if r > LONG && !block_clears(s, lo, i, fwd, &row_k[r - BLOCK..]) {
+                (best, bi, bk) = snap;
+                cut = true;
+                break;
+            }
+            snap = (best, bi, bk);
+        }
         std::mem::swap(&mut prev, &mut cur);
         pkb = kb;
         kb = rk.saturating_sub(half).max(1);
     }
     CELLS_SELF.fetch_add(rows * w as u64, Relaxed);
     row_k.truncate(bi.abs_diff(i0));
-    Ext { score: best, i: bi, k: bk, row_k }
+    Ext { score: best, i: bi, k: bk, row_k, cut }
+}
+
+/// Whether the last rows of an extension, which ends at row `i` and whose
+/// rows' best offsets are `ks` (in row order), hold copies: cut into pieces
+/// of their median offset k, each piece aligned with the k bases before it
+/// ([`pair_score`]) scores, summed, [`MIN_Z`] standard deviations of
+/// background ([`NULL_SD`]) more than each aligned with those bases
+/// shuffled. The shuffle keeps the composition, so AT-rich sequence gains
+/// nothing; copies 30% diverged gain 0.2 to 0.4 a base, tens of standard
+/// deviations over a block. Pieces start where their partners are at `lo`
+/// or later; with no whole piece the rows clear.
+fn block_clears(s: &[u8], lo: usize, i: usize, fwd: bool, ks: &[u32]) -> bool {
+    let mut v = ks.to_vec();
+    v.sort_unstable();
+    let k = v[v.len() / 2] as usize;
+    let a = if fwd { i + 1 - ks.len() } else { i };
+    let b = a + ks.len();
+    let h = pair_band(k);
+    let (mut d, mut n) = (0i64, 0usize);
+    let mut t = a.max(lo + k);
+    while t + k <= b {
+        let (x, y) = (&s[t - k..t], &s[t..t + k]);
+        d += i64::from(pair_score(x, y, h) - pair_score(x, &shuffled(y, t as u64), h));
+        n += k;
+        t += k;
+    }
+    CELLS_PAIRS.fetch_add((2 * n * (2 * h + 1)) as u64, Relaxed);
+    n == 0 || d as f64 >= MIN_Z * NULL_SD * (n as f64).sqrt()
 }
 
 /// A self-alignment: the array it implies and its period.
@@ -624,11 +698,16 @@ struct SelfAln {
     score: i32,
     /// span of the later copy (end − start − period, roughly)
     span: usize,
+    /// an extension was cut short: a block past [`LONG`] rows showed no
+    /// copies
+    cut: bool,
 }
 
 /// Self-alignment through the seed `(i, d)` (the 8-mer ending at i recurs
 /// d earlier), in a band of ±max(3, min(d/10, 24)) offsets that follows the
-/// best one.
+/// best one. The period is the rows' median offset, or `d` when an extension
+/// was cut short ([`LONG`]): in AT-rich sequence the band then wanders far
+/// from the offset of any copies.
 fn self_align(s: &[u8], bounds: (usize, usize), i: usize, d: usize) -> Option<SelfAln> {
     let half = (d / 10).clamp(3, 24);
     let i_b0 = i + 1 - K; // first base of the seed
@@ -639,12 +718,17 @@ fn self_align(s: &[u8], bounds: (usize, usize), i: usize, d: usize) -> Option<Se
     let r = extend(s, bounds, i_b0, d, half, false);
     let score = f.score + r.score + (K as i32) * S_MATCH;
     let (lo, hi) = (r.i, f.i);
-    let mut ks: Vec<u32> = r.row_k.iter().chain(f.row_k.iter()).copied().collect();
-    ks.push(d as u32);
-    ks.sort_unstable();
-    let period = ks[ks.len() / 2] as usize;
+    let cut = f.cut || r.cut;
+    let period = if cut {
+        d
+    } else {
+        let mut ks: Vec<u32> = r.row_k.iter().chain(f.row_k.iter()).copied().collect();
+        ks.push(d as u32);
+        ks.sort_unstable();
+        ks[ks.len() / 2] as usize
+    };
     let start = lo.checked_sub(r.k)?;
-    Some(SelfAln { start, end: hi + 1, period, score, span: hi + 1 - lo })
+    Some(SelfAln { start, end: hi + 1, period, score, span: hi + 1 - lo, cut })
 }
 
 /// The self-alignment at `sa`'s offset or at a k-th of it (k = 2..=6)
@@ -884,12 +968,15 @@ fn wrap_chain(text: &[u8], cons: &[u8], p: &ShortParams, off: usize) -> Option<(
             cs.pop();
         }
         if !copies.is_empty() && cs.first().is_some_and(|c| c.start > copies[copies.len() - 1].end + m) {
-            // a gap: keep the better side
+            // a gap: keep the better side; the array ends at the gap when
+            // that is the side before it (going on from its end would align
+            // this window again, for ever)
             let a_sc: i32 = copies.iter().map(|c| c.score(p)).sum();
             let b_sc: i32 = cs.iter().map(|c| c.score(p)).sum();
-            if b_sc > a_sc {
-                copies = cs;
+            if b_sc <= a_sc {
+                break;
             }
+            copies = cs;
             if !more {
                 break;
             }
@@ -1300,25 +1387,75 @@ fn chunk(s: &[u8], from: usize, to: usize, p: &DivergedParams, sp: &ShortParams,
             continue;
         }
         done.push((sa.start, sa.end));
-        let t2 = std::time::Instant::now();
-        let rx = refine(s, &sa, sp, p.min_period);
-        T_REFINE.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
-        N_REFINE.fetch_add(1, Relaxed);
-        let Some(x) = rx else { continue };
-        // the runs of copies that repeat more than background (worth
-        // looking for only when the whole array has the score and copies)
-        let t3 = std::time::Instant::now();
-        let runs = if short::passes(&x, sp) { periodic(s, &x, sp, debug) } else { Vec::new() };
-        T_PAIRS.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
-        if let Some(seq) = debug {
-            eprintln!("diverged_aln\t{seq}\t{}-{}\t{}\t{}\t{:.3}\t{}", x.start, x.end, x.cons.len(), x.score, identity(&x), runs.len());
-        }
-        for y in runs {
-            if passes(&y, sp, p) {
-                done.push((y.start, y.end));
-                out.push(y);
+        // a self-alignment cut short: only its parts that show copies
+        let parts = if sa.cut {
+            let t3 = std::time::Instant::now();
+            let v = cut_parts(s, &sa);
+            T_PAIRS.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
+            N_CUT.fetch_add(1, Relaxed);
+            N_CUT_PARTS.fetch_add(v.len() as u64, Relaxed);
+            v
+        } else {
+            vec![sa]
+        };
+        for sa in parts {
+            let t2 = std::time::Instant::now();
+            let rx = refine(s, &sa, sp, p.min_period);
+            T_REFINE.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+            N_REFINE.fetch_add(1, Relaxed);
+            let Some(x) = rx else { continue };
+            // the runs of copies that repeat more than background (worth
+            // looking for only when the whole array has the score and copies)
+            let t3 = std::time::Instant::now();
+            let runs = if short::passes(&x, sp) { periodic(s, &x, sp, debug) } else { Vec::new() };
+            T_PAIRS.fetch_add(t3.elapsed().as_nanos() as u64, Relaxed);
+            if let Some(seq) = debug {
+                eprintln!("diverged_aln\t{seq}\t{}-{}\t{}\t{}\t{:.3}\t{}", x.start, x.end, x.cons.len(), x.score, identity(&x), runs.len());
+            }
+            for y in runs {
+                if passes(&y, sp, p) {
+                    done.push((y.start, y.end));
+                    out.push(y);
+                }
             }
         }
+    }
+    out
+}
+
+/// The parts worth a consensus of a self-alignment cut short (a block past
+/// [`LONG`] rows of one of its extensions showed no copies). The span is cut
+/// into pieces of the period; a piece's contrast is its score against the
+/// piece before ([`pair_score`]) less its score against that piece's bases
+/// shuffled. The parts are the maximal segments of the contrasts less
+/// [`CONTRAST`] a base whose contrast is [`MIN_Z`] standard deviations of
+/// background ([`NULL_SD`]) or more, with a period's margin either side.
+/// Refining all of such a self-alignment takes time in proportion to its
+/// length; in AT-rich sequence nearly none of it is an array, and
+/// [`periodic`] would drop it after.
+fn cut_parts(s: &[u8], sa: &SelfAln) -> Vec<SelfAln> {
+    let per = sa.period;
+    let h = pair_band(per);
+    // piece j: [start + (j + 1)·per, start + (j + 2)·per) against the per before
+    let mut dv: Vec<f64> = Vec::new();
+    let mut t = sa.start + per;
+    while t + per <= sa.end {
+        let (x, y) = (&s[t - per..t], &s[t..t + per]);
+        dv.push(f64::from(pair_score(x, y, h) - pair_score(x, &shuffled(y, t as u64), h)));
+        t += per;
+    }
+    CELLS_PAIRS.fetch_add((2 * dv.len() * per * (2 * h + 1)) as u64, Relaxed);
+    let w: Vec<f64> = dv.iter().map(|&d| d - CONTRAST * per as f64).collect();
+    let mut out = Vec::new();
+    for (a, e) in crate::segment::max_segments(&w) {
+        let sd: f64 = dv[a..e].iter().sum();
+        if sd < MIN_Z * NULL_SD * (((e - a) * per) as f64).sqrt() {
+            continue;
+        }
+        // pieces a..e and the piece before the first, a period either side
+        let start = (sa.start + a * per).saturating_sub(per).max(sa.start);
+        let end = (sa.start + (e + 2) * per).min(sa.end);
+        out.push(SelfAln { start, end, span: end - start - per.min(end - start), ..*sa });
     }
     out
 }
@@ -1365,7 +1502,7 @@ pub fn find(s: &[u8], seq: usize, p: &DivergedParams, mask: &[(usize, usize)]) -
 pub fn timing_summary() -> String {
     let f = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e9;
     format!(
-        "diverged stages (thread-seconds): seeds+clusters {:.2}s ({} clusters), self-align {:.2}s ({} runs, {:.0}M cells), refine {:.2}s ({} runs, {} polish rounds, {:.0}M polish cells, {:.0}M final cells; shorter units {:.2}s, {} tried, {} won), copy contrasts {:.2}s ({:.0}M cells)",
+        "diverged stages (thread-seconds): seeds+clusters {:.2}s ({} clusters), self-align {:.2}s ({} runs, {:.0}M cells), refine {:.2}s ({} runs, {} polish rounds, {:.0}M polish cells, {:.0}M final cells; shorter units {:.2}s, {} tried, {} won), copy contrasts {:.2}s ({:.0}M cells); {} self-alignments cut short, {} parts refined",
         f(&T_SEED),
         N_CLUSTERS.load(Relaxed),
         f(&T_SELF),
@@ -1380,7 +1517,9 @@ pub fn timing_summary() -> String {
         N_UNITS.load(Relaxed),
         N_UNITS_WON.load(Relaxed),
         f(&T_PAIRS),
-        CELLS_PAIRS.load(Relaxed) as f64 / 1e6
+        CELLS_PAIRS.load(Relaxed) as f64 / 1e6,
+        N_CUT.load(Relaxed),
+        N_CUT_PARTS.load(Relaxed)
     )
 }
 
@@ -1609,6 +1748,77 @@ mod tests {
             let got = find(&s, 0, &DivergedParams::default(), &[]);
             assert!(got.is_empty(), "AT {at}: {:?}", got.iter().map(|x| (x.start, x.end, x.consensus.len())).collect::<Vec<_>>());
         }
+    }
+
+    /// Random sequence of 85% AT is in the linear phase of the self-alignment
+    /// score: the extensions ran to the ends of the sequence from every chunk
+    /// and the whole was refined as one candidate (20 Mb took over 2 hours).
+    /// An extension is now cut short at the first block past [`LONG`] rows
+    /// that shows no copies, and of such a self-alignment only the parts
+    /// whose pieces show copies are refined: here none, and nothing is
+    /// called.
+    #[test]
+    fn long_at_rich_random_sequence_is_quick_and_quiet() {
+        let mut x = 17u64;
+        let s = random_at(4 * LONG, 850, &mut x);
+        let sa = self_align(&s, (0, s.len()), 2 * LONG, 300).expect("aligned");
+        assert!(sa.cut && sa.period == 300, "{sa:?}");
+        assert!(sa.end - sa.start <= 2 * (LONG + BLOCK), "{sa:?}");
+        assert!(cut_parts(&s, &sa).is_empty());
+        let got = find(&s, 0, &DivergedParams::default(), &[]);
+        assert!(got.is_empty(), "{:?}", got.iter().map(|x| (x.start, x.end, x.consensus.len())).collect::<Vec<_>>());
+    }
+
+    /// A block of copies clears background; AT-rich random sequence, cut at
+    /// any offset, does not.
+    #[test]
+    fn blocks_of_copies_clear_background() {
+        let mut x = 37u64;
+        let ks = vec![300u32; BLOCK];
+        for at in [500, 800, 850, 900, 950] {
+            let s = random_at(BLOCK + 1000, at, &mut x);
+            assert!(!block_clears(&s, 0, s.len() - 1, true, &ks), "AT {at}");
+        }
+        let (s, a, _) = plant_at(300, 12, 200, 40, 850, 41);
+        assert!(block_clears(&s, 0, a + 300 + BLOCK - 1, true, &ks));
+        assert!(block_clears(&s, 0, a + 300, false, &ks));
+    }
+
+    /// A diverged array in long AT-rich random sequence is found: the
+    /// self-alignment through it, cut short in the flanks, is refined where
+    /// its pieces show copies.
+    #[test]
+    fn diverged_array_in_long_at_rich_sequence() {
+        let mut x = 19u64;
+        let (arr, a, b) = plant_at(300, 10, 150, 30, 850, 23);
+        let mut s = random_at(2 * LONG, 850, &mut x);
+        let off = s.len();
+        s.extend_from_slice(&arr);
+        s.extend(random_at(2 * LONG, 850, &mut x));
+        let got = find(&s, 0, &DivergedParams::default(), &[]);
+        assert!(found(&got, off + a, off + b, 300), "{:?} vs {}-{}", got.iter().map(|x| (x.start, x.end, x.consensus.len())).collect::<Vec<_>>(), off + a, off + b);
+    }
+
+    /// In windowed alignment of a long array, a gap with the better side
+    /// before it ends the array there. Going on from that side's end aligned
+    /// the same window again, for ever: a 1 Mb sequence of 85% AT never
+    /// finished.
+    #[test]
+    fn windowed_alignment_ends_at_a_gap() {
+        let mut x = 29u64;
+        let cons = random(1000, &mut x);
+        let mut text = Vec::new();
+        for _ in 0..16 {
+            text.extend_from_slice(&cons);
+        }
+        text.extend(random(10_000, &mut x));
+        let b = text.len();
+        while text.len() < 40_000 {
+            text.extend_from_slice(&cons);
+        }
+        let sp = DivergedParams::default().aln();
+        let (st, en, copies, _) = wrap_chain(&text, &cons, &sp, 0).expect("aligned");
+        assert!(st == 0 && en <= 16_000 && copies.len() >= 14, "{st}-{en}, {} copies (second side from {b})", copies.len());
     }
 
     /// A diverged AT-rich array in AT-rich flanks is found, and ends near
