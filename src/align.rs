@@ -1632,7 +1632,10 @@ mod tests {
     /// start): patterns of 1 bp to 2 kb with their reverse complements or
     /// other patterns of the same length, texts holding a copy of either
     /// 0-40% changed (or none) amid random text with Ns, circular units
-    /// related to one or neither, and k from 0 past the costs.
+    /// related to one or neither, and k from 0 past the costs. x86-64 only:
+    /// elsewhere the two-lane search returns None and callers align one
+    /// pattern at a time.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn two_lanes_match_one() {
         let rc = |p: &[u8]| -> Vec<u8> { p.iter().rev().map(|&c| if c < 4 { 3 - c } else { c }).collect() };
