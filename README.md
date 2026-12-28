@@ -53,7 +53,8 @@ its canonical consensus, so the same satellite reads the same in every genome.
 `compare` makes one group per input, or `--groups` assigns sequences to groups. For each family of
 50 to 5,000 bp in two groups or more, it gives the diversity within each group and the divergence
 between them (d_xy, net divergence, F_ST). Each pair of groups gets a call: `homogenised` (one
-pool), `separate`, `takeover`, `partial` or `few`.
+pool), `separate`, `takeover`, `partial` or `few`. Its support is the share of 200 bootstrap
+replicates over each group's sequences that give the same call.
 
 ### Library
 
@@ -134,7 +135,8 @@ ends that stop at its window edges. Genome runs alternated mmsat and FasTAN on o
 - Array and family IDs (`A1`, `F1`) hold within one run; compare families by consensus, or with
   `compare`.
 - `--rm-out` writes `Simple_repeat` and `Satellite` lines, never `Low_complexity`.
-- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more). It can join
+- `compare` calls are noisy on families of degenerate copies (diversity 0.2 or more). Low support
+  flags many such calls, but not all. Groups of two sequences cap support near 0.5. `compare` can join
   a small family at half or a quarter of a larger one's length by mistake (`--no-multiples` stops it).
 - A `compare` call says whether two groups' monomers mix, not how long ago they split.
 

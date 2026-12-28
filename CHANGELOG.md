@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `mmsat compare`: every call in `PREFIX.compare_pairs.tsv` gets a support value, measured by resampling the independent units, each group's sequences, rather than by a threshold. Three columns are appended: `support`, the share of 200 bootstrap replicates (`--replicates`; 0 writes `NA`) that give the same call; `alt_call`, the call the replicates give most often otherwise; and `alt_support`, its share. Each replicate draws every group's sequences again with replacement and finds each sampled monomer's nearest relatives again among those drawn; the draws are seeded (`--seed`) and the same on any thread count. The other columns and the other five tables are unchanged byte for byte on the seven T2T primates, einkorn, white clover and *A. thaliana* Kew-1; the replicates add 2.1 s to a 25-minute run on the primates (16 threads) and 1.1 s to a 10-minute one on white clover (4 threads). On the simulations, 17 of the 20 wrong calls had support under 0.7 against 220 of the 1,380 right ones, 196 of them takeovers, which get low support even when right. Between two einkorn accessions, the 1,270 `homogenised` calls had a median support of 0.955 and the 191 noisy others 0.61; support under 0.7 marks 122 of the 191 and 275 of the 1,270, so it flags much of the noise but no threshold separates it. The primates' alpha-satellite `separate` calls have support 0.89 to 1. A group of two sequences caps support near 0.5. [docs/output.md](docs/output.md#mmsat-compare) has the method and how to read it. Library: `PairStats::support`, `alt_call` and `alt_support`; `CompareParams::replicates` and `seed`.
+
 ## 0.4.0 (Triadenum)
 
 Every table now starts with a provenance line, an output change, hence 0.4.0; and a new command, `mmsat compare`, compares tandem repeats across genomes, haplotypes or subgenomes. It also takes in 0.3.1 (Athalamia), a crash fix that was never released on its own.

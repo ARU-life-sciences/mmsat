@@ -21,8 +21,9 @@ over two lengths of that consensus or more, read as it at 0.7 and as well as its
 found in two groups or more, aligns every copy to the shared consensus (a copy of k monomers gives k, \
 k copies of 1/k give one) and compares the groups: diversity within each (between sequences), divergence \
 between them (d_xy, net divergence, F_ST), each group's consensus, nearest relatives at home and in \
-the other group, a call (homogenised, separate, takeover, partial or few) and runs of monomers \
-copied between the groups recently (exchange).\n\n\
+the other group, a call (homogenised, separate, takeover, partial or few) with its support (the share \
+of --replicates bootstrap replicates, each drawing every group's sequences again, that call it again) \
+and runs of monomers copied between the groups recently (exchange).\n\n\
 Groups: each input is one group, named after its file (or --names); or, with --groups, a TSV maps \
 sequences to groups (sequence<TAB>group, or input<TAB>sequence<TAB>group) and sequences not in it \
 are left out.\n\n\
@@ -118,6 +119,13 @@ pub struct CompareArgs {
     /// See --private-ratio
     #[arg(long, default_value_t = 3, help_heading = "Comparing")]
     private_add: u32,
+    /// Bootstrap replicates for each call's support: each draws every group's sequences again,
+    /// with replacement (0: none, and the support columns read NA)
+    #[arg(long, default_value_t = 200, help_heading = "Comparing")]
+    replicates: usize,
+    /// Seed of the replicates' draws
+    #[arg(long, default_value_t = 1, help_heading = "Comparing")]
+    seed: u64,
     /// Skip the runs of monomers copied between groups
     #[arg(long, help_heading = "Comparing")]
     no_exchange: bool,
@@ -206,6 +214,8 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         sample: a.sample,
         private_ratio: a.private_ratio,
         private_add: a.private_add,
+        replicates: a.replicates,
+        seed: a.seed,
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,

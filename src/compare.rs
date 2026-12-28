@@ -128,6 +128,33 @@
 //! as `homogenised`: only a third group (the replaced type's source, say a
 //! diploid progenitor) tells the two apart, as `separate` from it.
 //!
+//! **Support** ([`PairStats::support`]). The independent units are the
+//! sequences, not the monomers (copies of one array are near-clones). Each
+//! of [`CompareParams::replicates`] bootstrap replicates (200) draws every
+//! group's sequences again, as many as it has, with replacement, and calls
+//! the pair again; `support` is the share of replicates giving the pair's
+//! call, `alt_call` the call given most often otherwise. Replicates reuse
+//! the nearest relatives found once: for each sampled monomer, its fewest
+//! differences to each sequence of the family, nearest first (counted in
+//! full for a group's eight nearest sequences so far; a further one only
+//! when a replicate drew none of the nearer, about 1 in 3,000). In a
+//! replicate, a sampled monomer whose sequence was drawn counts as many
+//! times as it was drawn, its nearest relative at home is on the nearest
+//! other sequence drawn and in the other group on the nearest sequence
+//! drawn; a sequence drawn twice is one sequence (its copy is not *another*
+//! sequence, which would give every monomer on it a relative at 0
+//! differences). That equals finding the nearest relatives again among the
+//! sequences drawn, keeping each sequence's sampled monomers instead of
+//! sampling again, for a walk down a short list per monomer and replicate
+//! (a sequence is left out of a replicate about 37% of the time) instead
+//! of a pass over the family. Eligible monomers, for `few`, are counted
+//! with the draws too, so a replicate that draws one sequence of a group
+//! only (half of the replicates for a group of two sequences, 1 in 9 for
+//! three, 1 in 64 for four) calls `few`. Draws are seeded
+//! ([`CompareParams::seed`] and the family's index) and the same on any
+//! thread count. Without replicates each group's nearest relative is found
+//! in one pass over the group, as before.
+//!
 //! **Exchange.** Runs of monomers that pair one to one between arrays of two
 //! groups ([`crate::hor_pairs::find_runs_between`]: at most
 //! [`HorPairParams::max_div`] of the positions differ in each pair, at least
@@ -186,6 +213,13 @@ pub struct CompareParams {
     /// `min_unit` and `max_unit` are not ([`CompareParams::min_unit`] and
     /// [`CompareParams::max_unit`] decide which families are analysed).
     pub exchange: Option<HorPairParams>,
+    /// Bootstrap replicates for the support of each pair's call: each
+    /// draws every group's sequences again, with replacement, and calls the
+    /// pair again ([module notes](self); default 200, 0 turns it off).
+    pub replicates: usize,
+    /// Seed of the replicates' draws (default 1); with the family's index
+    /// it fixes each family's draws, whatever the threads.
+    pub seed: u64,
 }
 
 impl Default for CompareParams {
@@ -201,6 +235,8 @@ impl Default for CompareParams {
             private_ratio: 1.25,
             private_add: 3,
             exchange: Some(HorPairParams::default()),
+            replicates: 200,
+            seed: 1,
         }
     }
 }
@@ -496,6 +532,16 @@ pub struct PairStats {
     /// For [`Call::Takeover`]: the group whose type is found in both (the
     /// one with fewer private monomers).
     pub donor: Option<usize>,
+    /// The share of bootstrap replicates ([`CompareParams::replicates`])
+    /// giving `call`; NaN without replicates.
+    pub support: f64,
+    /// The call most replicates gave other than `call` (ties to the first
+    /// in [`Call`]'s order); None when every replicate gave `call`, or
+    /// without replicates.
+    pub alt_call: Option<Call>,
+    /// The share of replicates giving `alt_call` (0 when there is none);
+    /// NaN without replicates.
+    pub alt_support: f64,
     /// Runs of paired monomers between the groups.
     pub runs: usize,
     /// Monomer pairs in them.
@@ -2411,10 +2457,8 @@ struct FamWork {
     cons: Vec<u8>,
     /// monomers of every array, in array order
     set: MonomerSet,
-    /// per array (in `arrays` order): its monomers and those of its
-    /// sequence, as ranges of `set`
+    /// per array (in `arrays` order): its monomers, as a range of `set`
     mono: Vec<(usize, usize)>,
-    seq_mono: Vec<(usize, usize)>,
     /// groups present, with their monomers' range in `set`
     present: Vec<(usize, usize, usize)>,
     divs: Vec<ArrayDivergence>,
@@ -2597,7 +2641,6 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         cons: f.consensus.clone(),
         set,
         mono,
-        seq_mono,
         present,
         divs,
         arrays,
@@ -2824,6 +2867,9 @@ impl FamWork {
                     private: [f64::NAN; 2],
                     call: Call::Few,
                     donor: None,
+                    support: f64::NAN,
+                    alt_call: None,
+                    alt_support: f64::NAN,
                     runs: 0,
                     run_monomers: 0,
                     longest: 0,
@@ -2841,36 +2887,91 @@ impl FamWork {
         a * np - a * (a + 1) / 2 + (b - a - 1)
     }
 
-    /// Nearest neighbours of sampled monomers, and the pairs' mixing and
-    /// private shares.
+    /// Nearest neighbours of sampled monomers, the pairs' mixing and
+    /// private shares, and the support of their calls.
     fn nearest(&mut self, cp: &CompareParams) {
         let np = self.present.len();
         let l = self.unit() as f64;
-        let set = &self.set;
         let samples: Vec<(usize, u32)> =
             self.eligible.iter().enumerate().flat_map(|(k, v)| spaced(v, cp.sample).into_iter().map(move |i| (k, i))).collect();
-        // eligible monomers per sequence range: prefix counts over the set
-        let mut pre = vec![0u32; set.len() + 1];
-        for v in &self.eligible {
-            for &i in v {
-                pre[i as usize + 1] = 1;
+        // the family's sequences, numbered across groups (group h's are
+        // off[h]..off[h + 1]), and each one's eligible monomers as a range of
+        // its group's
+        let mut off = vec![0usize];
+        let mut elig: Vec<(usize, usize)> = Vec::new();
+        for (h, ss) in self.seqs.iter().enumerate() {
+            let e = &self.eligible[h];
+            for &(a, b) in ss {
+                elig.push((e.partition_point(|&i| (i as usize) < a), e.partition_point(|&i| (i as usize) < b)));
             }
+            off.push(elig.len());
         }
-        for i in 0..set.len() {
-            pre[i + 1] += pre[i];
-        }
-        // per sample: (own group, fewest differences to each group, its own
-        // leaving out its sequence; eligible monomers on its sequence);
-        // tracks are array indices
-        let res: Vec<(usize, Vec<u32>, u32)> = samples
+        let ns = elig.len();
+        let reps = cp.replicates;
+        let counts = draw_counts(cp.seed, self.family, reps, &off);
+        // per sample: (its index, own group, fewest differences to each group
+        // (its own leaving out its sequence), eligible monomers on its
+        // sequence); and the replicates' tallies: for replicate r, group x
+        // and another group y, at ((r * np + x) * np + y) * 2, x's sampled
+        // monomers with a nearest relative at home and in y, and of them
+        // those private, each counted as many times as its sequence was drawn
+        let tlen = reps * np * np * 2;
+        let (mut res, tally) = samples
             .par_iter()
-            .map(|&(k, q)| {
-                let q = q as usize;
-                let (s0, s1) = self.seq_mono[set.track(q) as usize];
-                let d: Vec<u32> = (0..np).map(|h| set.nearest(q, &self.eligible[h], if h == k { s0..s1 } else { 0..0 })).collect();
-                (k, d, pre[s1] - pre[s0])
-            })
-            .collect();
+            .enumerate()
+            // fewer, larger pieces: each starts a tally of its own
+            .with_min_len(16)
+            .fold(
+                || (Vec::new(), vec![0u32; tlen], Vec::new(), Vec::new()),
+                |(mut res, mut tally, mut near, mut bounds), (i, &(k, q))| {
+                    let q = q as usize;
+                    let me = off[k] + self.seqs[k].partition_point(|r| r.1 <= q);
+                    if reps == 0 {
+                        // no replicates: each group's nearest in one pass over
+                        // all its sequences, which stops each comparison once
+                        // it is over the fewest so far
+                        let (a, b) = self.seqs[k][me - off[k]];
+                        let d: Vec<u32> = (0..np).map(|h| self.set.nearest(q, &self.eligible[h], if h == k { a..b } else { 0..0 })).collect();
+                        res.push((i, k, d, (elig[me].1 - elig[me].0) as u32));
+                        return (res, tally, near, bounds);
+                    }
+                    self.per_sequence(q, me, &off, &elig, &mut near, &mut bounds);
+                    // the nearest of all sequences of a group comes first, and
+                    // is exact
+                    let d: Vec<u32> = (0..np).map(|h| near[bounds[h]..bounds[h + 1]].first().map_or(u32::MAX, |x| x.0)).collect();
+                    res.push((i, k, d, (elig[me].1 - elig[me].0) as u32));
+                    for r in 0..reps {
+                        let c = &counts[r * ns..(r + 1) * ns];
+                        let w = c[me];
+                        if w == 0 {
+                            continue;
+                        }
+                        let drawn = |t: u32| c[t as usize] > 0;
+                        let Some(own) = self.first_drawn(q, &mut near[bounds[k]..bounds[k + 1]], k, &elig, drawn) else { continue };
+                        for h in (0..np).filter(|&h| h != k) {
+                            if let Some(oth) = self.first_drawn(q, &mut near[bounds[h]..bounds[h + 1]], h, &elig, drawn) {
+                                let t = ((r * np + k) * np + h) * 2;
+                                tally[t] += w;
+                                tally[t + 1] += w * u32::from(is_private(own, oth, cp.private_ratio, cp.private_add));
+                            }
+                        }
+                    }
+                    (res, tally, near, bounds)
+                },
+            )
+            .map(|(res, tally, _, _)| (res, tally))
+            .reduce(
+                || (Vec::new(), vec![0u32; tlen]),
+                |(mut ra, mut ta), (rb, tb)| {
+                    ra.extend(rb);
+                    for (x, y) in ta.iter_mut().zip(&tb) {
+                        *x += y;
+                    }
+                    (ra, ta)
+                },
+            );
+        res.sort_unstable_by_key(|r| r.0);
+        let res: Vec<(usize, Vec<u32>, u32)> = res.into_iter().map(|(_, k, d, e)| (k, d, e)).collect();
         for a in 0..np {
             for b in a + 1..np {
                 let pi = self.pair_index(a, b);
@@ -2901,6 +3002,101 @@ impl FamWork {
                     p.mixing[side] = if n > 0 && exp > 0.0 { obs / exp } else { f64::NAN };
                     p.private[side] = if n > 0 { private as f64 / n as f64 } else { f64::NAN };
                 }
+            }
+        }
+        if reps > 0 {
+            self.support(reps, &counts, &off, &elig, &tally);
+        }
+    }
+
+    /// Monomer `q`'s fewest differences (at positions known in both) to each
+    /// sequence of the family with eligible monomers but its own (`me`; the
+    /// numbering and ranges of [`FamWork::nearest`]): in `near` as
+    /// (differences, sequence, exact), each group's at `bounds[h]..bounds[h + 1]`,
+    /// nearest first (ties to the lower number). Only the [`EXACT`] nearest
+    /// sequences of a group so far are counted in full; a sequence further
+    /// than those is only known to be further (not exact, with the count it
+    /// is at least), and [`FamWork::first_drawn`] counts it in full when a
+    /// replicate needs it. The nearest of each group is always exact.
+    fn per_sequence(&self, q: usize, me: usize, off: &[usize], elig: &[(usize, usize)], near: &mut Vec<(u32, u32, bool)>, bounds: &mut Vec<usize>) {
+        near.clear();
+        bounds.clear();
+        bounds.push(0);
+        for h in 0..self.present.len() {
+            // the EXACT fewest so far, in order
+            let mut least = [u32::MAX; EXACT];
+            for (t, &(lo, hi)) in elig.iter().enumerate().take(off[h + 1]).skip(off[h]) {
+                if t != me && lo < hi {
+                    let bound = least[EXACT - 1].saturating_add(1);
+                    let d = self.set.nearest_under(q, &self.eligible[h][lo..hi], bound);
+                    let exact = d < bound;
+                    if exact {
+                        // d is at most the last of them, so goes in before it
+                        let at = least.partition_point(|&x| x < d);
+                        least.copy_within(at..EXACT - 1, at + 1);
+                        least[at] = d;
+                    }
+                    near.push((d, t as u32, exact));
+                }
+            }
+            let b = bounds[h];
+            near[b..].sort_unstable();
+            debug_assert!(near.get(b).is_none_or(|x| x.2));
+            bounds.push(near.len());
+        }
+    }
+
+    /// The fewest differences of monomer `q` to the sequences `drawn` keeps of
+    /// group `h`, from its part of [`FamWork::per_sequence`]'s list (`seg`):
+    /// the first kept, counted in full first if it was only known to be
+    /// further than the nearest (which moves it no nearer: the list is
+    /// sorted again behind it, and the walk goes on).
+    fn first_drawn(&self, q: usize, seg: &mut [(u32, u32, bool)], h: usize, elig: &[(usize, usize)], drawn: impl Fn(u32) -> bool) -> Option<u32> {
+        loop {
+            let i = seg.iter().position(|x| drawn(x.1))?;
+            let (d, t, exact) = seg[i];
+            if exact {
+                return Some(d);
+            }
+            let (lo, hi) = elig[t as usize];
+            seg[i] = (self.set.nearest(q, &self.eligible[h][lo..hi], 0..0), t, true);
+            seg[i..].sort_unstable();
+        }
+    }
+
+    /// Each pair's call in every replicate, from the tallies of
+    /// [`FamWork::nearest`]: the share giving the pair's call, and the most
+    /// frequent other.
+    fn support(&mut self, reps: usize, counts: &[u32], off: &[usize], elig: &[(usize, usize)], tally: &[u32]) {
+        let np = self.present.len();
+        let ns = elig.len();
+        // eligible monomers of each group in each replicate
+        let mono: Vec<usize> = (0..reps)
+            .flat_map(|r| (0..np).map(move |h| (off[h]..off[h + 1]).map(|t| counts[r * ns + t] as usize * (elig[t].1 - elig[t].0)).sum()))
+            .collect();
+        let share = |r: usize, x: usize, y: usize| {
+            let t = ((r * np + x) * np + y) * 2;
+            if tally[t] > 0 { tally[t + 1] as f64 / tally[t] as f64 } else { f64::NAN }
+        };
+        for a in 0..np {
+            for b in a + 1..np {
+                // replicates giving each call, in `CALLS` order
+                let mut n = [0usize; 5];
+                for r in 0..reps {
+                    n[call_of([mono[r * np + a], mono[r * np + b]], [share(r, a, b), share(r, b, a)]) as usize] += 1;
+                }
+                let pi = self.pair_index(a, b);
+                let p = &mut self.pairs[pi];
+                let c = call(p);
+                let mut alt: Option<Call> = None;
+                for &k in &CALLS {
+                    if k != c && n[k as usize] > 0 && alt.is_none_or(|x| n[k as usize] > n[x as usize]) {
+                        alt = Some(k);
+                    }
+                }
+                p.support = n[c as usize] as f64 / reps as f64;
+                p.alt_call = alt;
+                p.alt_support = alt.map_or(0.0, |x| n[x as usize] as f64 / reps as f64);
             }
         }
     }
@@ -2956,10 +3152,15 @@ const SEPARATE: f64 = 0.5;
 
 /// The reading of a pair, from its private shares ([module notes](self)).
 fn call(p: &PairStats) -> Call {
-    if p.monomers.iter().any(|&m| m < MIN_MONOMERS) || !p.private.iter().all(|x| x.is_finite()) {
+    call_of(p.monomers, p.private)
+}
+
+/// [`call`] from the two groups' eligible monomers and private shares.
+fn call_of(monomers: [usize; 2], private: [f64; 2]) -> Call {
+    if monomers.iter().any(|&m| m < MIN_MONOMERS) || !private.iter().all(|x| x.is_finite()) {
         return Call::Few;
     }
-    let (lo, hi) = (p.private[0].min(p.private[1]), p.private[0].max(p.private[1]));
+    let (lo, hi) = (private[0].min(private[1]), private[0].max(private[1]));
     if lo >= SEPARATE {
         Call::Separate
     } else if hi < HOMOGENISED {
@@ -2969,6 +3170,59 @@ fn call(p: &PairStats) -> Call {
     } else {
         Call::Partial
     }
+}
+
+/// The calls in their order (`as usize` indexes it).
+const CALLS: [Call; 5] = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few];
+
+/// Sequences of a group counted in full for each sampled monomer (the
+/// nearest so far, [`FamWork::per_sequence`]): a replicate needs a further
+/// one only when it drew none of the nearest eight, about 1 in 3,000
+/// replicates (0.37⁸) for a group of many sequences.
+const EXACT: usize = 8;
+
+/// The replicates' generator: SplitMix64 (Steele, Lea & Flood 2014).
+struct Draws(u64);
+
+impl Draws {
+    /// Replicate `r` of family `fam` under `seed`: its own stream, whatever
+    /// the order replicates and families are drawn in.
+    fn new(seed: u64, fam: usize, r: usize) -> Self {
+        let a = Draws(seed).next() ^ fam as u64;
+        Draws(Draws(a).next() ^ r as u64)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in 0..n (n > 0), by multiplying and shifting (Lemire 2019;
+    /// off by under n / 2^64).
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() as u128 * n as u128) >> 64) as usize
+    }
+}
+
+/// The replicates' draws of family `fam`: at `r * n + t`, how many times
+/// replicate r drew sequence t (of n, group h's being `off[h]..off[h + 1]`);
+/// each group draws as many sequences as it has, with replacement.
+fn draw_counts(seed: u64, fam: usize, reps: usize, off: &[usize]) -> Vec<u32> {
+    let n = off.last().copied().unwrap_or(0);
+    let mut c = vec![0u32; reps * n];
+    for (r, row) in c.chunks_exact_mut(n.max(1)).enumerate().take(reps) {
+        let mut g = Draws::new(seed, fam, r);
+        for w in off.windows(2) {
+            let k = w[1] - w[0];
+            for _ in 0..k {
+                row[w[0] + g.below(k)] += 1;
+            }
+        }
+    }
+    c
 }
 
 // ---------------------------------------------------------------------
@@ -3073,7 +3327,7 @@ pub fn write_groups<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
 }
 
 /// Header of [`write_pairs`].
-pub const PAIRS_HEADER: &str = "#family\tcons_len\tgroup1\tgroup2\tmonomers1\tmonomers2\tsites\tdiversity1\tdiversity2\tdxy\tnet_divergence\tfst\tcons_identity\tsampled1\tsampled2\tnn_within1\tnn_within2\tnn_between1\tnn_between2\tmixing1\tmixing2\tprivate1\tprivate2\tcall\tdonor\truns\trun_monomers\tlongest\trun_divergence";
+pub const PAIRS_HEADER: &str = "#family\tcons_len\tgroup1\tgroup2\tmonomers1\tmonomers2\tsites\tdiversity1\tdiversity2\tdxy\tnet_divergence\tfst\tcons_identity\tsampled1\tsampled2\tnn_within1\tnn_within2\tnn_between1\tnn_between2\tmixing1\tmixing2\tprivate1\tprivate2\tcall\tdonor\truns\trun_monomers\tlongest\trun_divergence\tsupport\talt_call\talt_support";
 
 /// One row per analysed family and pair of groups that both have it.
 pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
@@ -3082,7 +3336,7 @@ pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
         let [a, b] = p.groups;
         writeln!(
             w,
-            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "X{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             p.family + 1,
             p.unit_len,
             c.groups[a],
@@ -3112,6 +3366,9 @@ pub fn write_pairs<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
             p.run_monomers,
             p.longest,
             num(p.run_divergence()),
+            num(p.support),
+            p.alt_call.map_or("-", Call::as_str),
+            num(p.alt_support),
         )?;
     }
     Ok(())
@@ -3325,6 +3582,201 @@ mod tests {
     fn private_needs_a_quarter_as_far_again_plus_three() {
         assert!(!is_private(0, 2, 1.25, 3) && is_private(0, 3, 1.25, 3));
         assert!(!is_private(10, 15, 1.25, 3) && is_private(10, 16, 1.25, 3));
+    }
+
+    /// A family's work from `groups` of sequences of monomers (one array
+    /// per sequence), its pairs made by [`FamWork::site_stats`].
+    fn work_of(fam: usize, l: usize, groups: &[Vec<Vec<Vec<u8>>>], cp: &CompareParams) -> FamWork {
+        let mut set = MonomerSet::new(l);
+        let (mut mono, mut present, mut seqs) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, ss) in groups.iter().enumerate() {
+            let g0 = set.len();
+            let mut v = Vec::new();
+            for s in ss {
+                let at = set.len();
+                for m in s {
+                    set.push(m, mono.len() as u32, true);
+                }
+                mono.push((at, set.len()));
+                v.push((at, set.len()));
+            }
+            present.push((k, g0, set.len()));
+            seqs.push(v);
+        }
+        let max_unk = (cp.max_unknown * l as f64 + 1e-9).floor() as u32;
+        let eligible = present.iter().map(|&(_, s, e)| (s..e).filter(|&i| set.unknown(i) <= max_unk).map(|i| i as u32).collect()).collect();
+        let mut w = FamWork {
+            family: fam,
+            cons: vec![b'A'; l],
+            set,
+            mono,
+            present,
+            divs: Vec::new(),
+            arrays: Vec::new(),
+            seqs,
+            sites: Vec::new(),
+            eligible,
+            gstats: Vec::new(),
+            pairs: Vec::new(),
+            exch: Vec::new(),
+        };
+        w.site_stats();
+        w
+    }
+
+    /// Support: the share of replicates, each drawing every group's
+    /// sequences again with replacement, that call a pair as the data do.
+    /// [`FamWork::nearest`] walks each sampled monomer's nearest sequences
+    /// in order to the first one drawn; here the same draws are counted
+    /// directly over the monomers of the sequences drawn, a sequence drawn
+    /// twice being one sequence (its own copy is not "another sequence")
+    /// whose sampled monomers count twice.
+    #[test]
+    fn support_counts_the_calls_of_sequences_drawn_again() {
+        let mut g = Rng(0x5a9f);
+        let l = 60;
+        let t0 = g.bases(l);
+        let t1: Vec<u8> = t0.iter().map(|&b| g.sym(b, 15).min(3)).collect();
+        let types = [t0, t1];
+        // groups of 3, 6, 2 and 11 sequences of two types (about 12% apart;
+        // 6% within a type): the first all of one, the others mixed, the last
+        // more than are counted in full (EXACT); a few monomers too partial
+        // to be eligible
+        let mut groups: Vec<Vec<Vec<Vec<u8>>>> = Vec::new();
+        for pick in [&[0, 0, 0][..], &[1, 1, 0, 1, 0, 0][..], &[0, 1][..], &[0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1][..]] {
+            let mut ss = Vec::new();
+            for &t in pick {
+                let founder: Vec<u8> = types[t].iter().map(|&b| g.sym(b, 6).min(3)).collect();
+                let k = 12 + g.below(20) as usize;
+                ss.push((0..k).map(|i| founder.iter().map(|&b| if i == 1 { UNKNOWN } else { g.sym(b, 3) }).collect()).collect());
+            }
+            groups.push(ss);
+        }
+        let cp = CompareParams { sample: 9, replicates: 300, seed: 5, ..CompareParams::default() };
+        let mut w = work_of(3, l, &groups, &cp);
+        w.nearest(&cp);
+        let np = groups.len();
+        let mut off = vec![0];
+        for ss in &groups {
+            off.push(off.last().unwrap() + ss.len());
+        }
+        let counts = draw_counts(cp.seed, w.family, cp.replicates, &off);
+        let ns = off[np];
+        // each group draws as many sequences as it has
+        for row in counts.chunks(ns) {
+            assert!((0..np).all(|h| row[off[h]..off[h + 1]].iter().sum::<u32>() as usize == off[h + 1] - off[h]));
+        }
+        let seq_of = |h: usize, i: u32| w.seqs[h].partition_point(|r| r.1 <= i as usize);
+        // (eligible monomers, private shares) of groups a and b with
+        // sequence t drawn c(t) times
+        let count = |c: &dyn Fn(usize) -> u32, a: usize, b: usize| -> ([usize; 2], [f64; 2]) {
+            let mono = [a, b].map(|h| w.eligible[h].iter().map(|&i| c(off[h] + seq_of(h, i)) as usize).sum());
+            let share = |x: usize, y: usize| {
+                let (mut n, mut private) = (0u32, 0u32);
+                for q in spaced(&w.eligible[x], cp.sample) {
+                    let s = seq_of(x, q);
+                    let wt = c(off[x] + s);
+                    let near = |h: usize, other: &dyn Fn(usize) -> bool| {
+                        w.eligible[h].iter().filter(|&&j| other(seq_of(h, j)) && c(off[h] + seq_of(h, j)) > 0).map(|&j| w.set.mismatches_known(q as usize, j as usize)).min()
+                    };
+                    if let (true, Some(own), Some(oth)) = (wt > 0, near(x, &|t| t != s), near(y, &|_| true)) {
+                        n += wt;
+                        private += wt * u32::from(is_private(own, oth, cp.private_ratio, cp.private_add));
+                    }
+                }
+                if n > 0 { private as f64 / n as f64 } else { f64::NAN }
+            };
+            (mono, [share(a, b), share(b, a)])
+        };
+        let (mut partly, mut alts) = (0, 0);
+        for a in 0..np {
+            for b in a + 1..np {
+                let p = &w.pairs[w.pair_index(a, b)];
+                // all drawn once: the data's own shares
+                let (_, private) = count(&|_| 1, a, b);
+                assert!(private.iter().zip(&p.private).all(|(x, y)| x == y || (x.is_nan() && y.is_nan())), "{private:?} {p:#?}");
+                let mut n = [0usize; 5];
+                for r in 0..cp.replicates {
+                    let (mono, private) = count(&|t| counts[r * ns + t], a, b);
+                    n[call_of(mono, private) as usize] += 1;
+                }
+                let c = call(p);
+                let alt = CALLS.into_iter().filter(|&k| k != c && n[k as usize] > 0).rev().max_by_key(|&k| n[k as usize]);
+                assert_eq!(p.support, n[c as usize] as f64 / cp.replicates as f64, "{n:?} {p:#?}");
+                assert_eq!((p.alt_call, p.alt_support), (alt, alt.map_or(0.0, |k| n[k as usize] as f64 / cp.replicates as f64)), "{n:?} {p:#?}");
+                partly += usize::from(p.support > 0.0 && p.support < 1.0);
+                alts += usize::from(alt.is_some_and(|k| k != Call::Few));
+            }
+        }
+        // not all one way: calls that replicates split, and other calls than few
+        assert!(partly >= 2 && alts >= 1, "{:#?}", w.pairs);
+        // the same draws on any thread count; another family, other draws
+        assert_eq!(counts, draw_counts(cp.seed, 3, cp.replicates, &off));
+        assert_ne!(counts, draw_counts(cp.seed, 4, cp.replicates, &off));
+        // without replicates, no support
+        let cp0 = CompareParams { replicates: 0, ..cp.clone() };
+        let mut w0 = work_of(3, l, &groups, &cp0);
+        w0.nearest(&cp0);
+        for (p0, p) in w0.pairs.iter().zip(&w.pairs) {
+            assert!(p0.support.is_nan() && p0.alt_call.is_none() && p0.alt_support.is_nan());
+            assert_eq!(format!("{:?}", (p0.private, p0.mixing, p0.nn_within, p0.nn_between)), format!("{:?}", (p.private, p.mixing, p.nn_within, p.nn_between)));
+        }
+    }
+
+    /// [`FamWork::per_sequence`] counts only a group's nearest sequences in
+    /// full; [`FamWork::first_drawn`] still gives the fewest differences to
+    /// the sequences kept, however few and far they are.
+    #[test]
+    fn first_drawn_is_the_nearest_of_the_sequences_kept() {
+        let mut g = Rng(0x5aa0);
+        let l = 80;
+        let t0 = g.bases(l);
+        // groups of 20 and 15 sequences, each of its own founder
+        let groups: Vec<Vec<Vec<Vec<u8>>>> = [20usize, 15]
+            .iter()
+            .map(|&n| {
+                (0..n)
+                    .map(|_| {
+                        let founder: Vec<u8> = t0.iter().map(|&b| g.sym(b, 10).min(3)).collect();
+                        (0..1 + g.below(6) as usize).map(|_| founder.iter().map(|&b| g.sym(b, 4)).collect()).collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let w = work_of(0, l, &groups, &CompareParams::default());
+        // the numbering and ranges of FamWork::nearest
+        let (mut off, mut elig) = (vec![0], Vec::new());
+        for (h, ss) in w.seqs.iter().enumerate() {
+            let e = &w.eligible[h];
+            for &(a, b) in ss {
+                elig.push((e.partition_point(|&i| (i as usize) < a), e.partition_point(|&i| (i as usize) < b)));
+            }
+            off.push(elig.len());
+        }
+        let (mut near, mut bounds) = (Vec::new(), Vec::new());
+        let mut further = 0;
+        for (k, e) in w.eligible.iter().enumerate() {
+            for &q in e {
+                let q = q as usize;
+                let me = off[k] + w.seqs[k].partition_point(|r| r.1 <= q);
+                w.per_sequence(q, me, &off, &elig, &mut near, &mut bounds);
+                further += near.iter().filter(|x| !x.2).count();
+                for _ in 0..20 {
+                    // an eighth of the sequences kept
+                    let keep: Vec<bool> = (0..elig.len()).map(|_| g.below(8) == 0).collect();
+                    for h in 0..groups.len() {
+                        let want = (off[h]..off[h + 1])
+                            .filter(|&t| t != me && keep[t])
+                            .flat_map(|t| &w.eligible[h][elig[t].0..elig[t].1])
+                            .map(|&j| w.set.mismatches_known(q, j as usize))
+                            .min();
+                        assert_eq!(w.first_drawn(q, &mut near[bounds[h]..bounds[h + 1]], h, &elig, |t| keep[t as usize]), want, "q {q}, group {h}");
+                    }
+                }
+            }
+        }
+        // most sequences were only known to be further than the nearest
+        assert!(further > 1000, "{further}");
     }
 
     /// A fit as the module notes define it, from both strands' circular
