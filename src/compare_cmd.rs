@@ -5,7 +5,7 @@ use crate::{Out, json_str, run_logged, threads, with_suffix};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use mmio::log::{LogArgs, step};
-use mmsat::compare::{Call, CompareParams, Comparer};
+use mmsat::compare::{Call, CompareParams, Comparer, InputMeta, SavedRun};
 use mmsat::{HorPairParams, Params};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -27,6 +27,11 @@ and runs of monomers copied between the groups recently (exchange).\n\n\
 Groups: each input is one group, named after its file (or --names); or, with --groups, a TSV maps \
 sequences to groups (sequence<TAB>group, or input<TAB>sequence<TAB>group) and sequences not in it \
 are left out.\n\n\
+Saved runs: an input may be a saved run of find instead of a sequence file (recognised by its \
+content; made by `mmsat find --save-run FILE`, or by --save-runs here), named after the input it \
+was made from; it must have been made with this mmsat and the same find settings. Find runs once \
+per genome, and any set of genomes is compared from the saved runs in minutes, with the same \
+tables as from the sequence files.\n\n\
 Writes, for the output prefix PREFIX:\n  \
 PREFIX.compare_families.tsv  one row per family across inputs: arrays, copies and bp per group\n  \
 PREFIX.compare_members.tsv   one row per input family: the family across inputs it joined\n  \
@@ -42,13 +47,16 @@ https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#mmsat-compar
 pub const COMPARE_AFTER: &str = "Examples:\n  \
 mmsat compare chm13.fa.gz chimp.fa.gz gorilla.fa.gz -o apes -j 16\n  \
 mmsat compare hap1.fa hap2.fa --names mat,pat -o trio\n  \
-mmsat compare wheat.fa --groups subgenomes.tsv -o wheat --json\n\n\
+mmsat compare wheat.fa --groups subgenomes.tsv -o wheat --json\n  \
+mmsat find chimp.fa.gz -o chimp --save-run chimp.mmrun   # once per genome, then any set:\n  \
+mmsat compare human.mmrun chimp.mmrun gorilla.mmrun -o apes\n\n\
 Exit status: 0 on success; 1 on an error; 2 on bad arguments. stderr is the run log, as for \
 `mmsat find` (-q, -v, -vv, --log FILE); with --json, stdout holds only the JSON summary.";
 
 #[derive(Args)]
 pub struct CompareArgs {
-    /// FASTA, FASTQ or GenBank files: plain, gzip or BGZF
+    /// FASTA, FASTQ or GenBank files (plain, gzip or BGZF), or saved runs of find (mmsat find
+    /// --save-run)
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
     /// Output prefix
@@ -77,6 +85,13 @@ pub struct CompareArgs {
     /// Fingerprint whole input files in the provenance line, not just their first and last MiB
     #[arg(long, help_heading = "Provenance")]
     provenance_full: bool,
+    /// Save each sequence file's find run in DIR, as NAME.mmrun, to compare it again later
+    /// without finding
+    #[arg(long, value_name = "DIR", help_heading = "Saved runs")]
+    save_runs: Option<PathBuf>,
+    /// Compare saved runs made by another mmsat version (its find may give other arrays)
+    #[arg(long, help_heading = "Saved runs")]
+    any_version: bool,
     /// The satellite engine alone, as `mmsat find --satellites-only`
     #[arg(long, help_heading = "Finding")]
     satellites_only: bool,
@@ -137,8 +152,9 @@ pub struct CompareArgs {
     exchange_min: u64,
 }
 
-/// A file's name without directories and FASTA/compression extensions.
-fn stem(p: &Path) -> String {
+/// A file's name without directories and FASTA/compression extensions (`mmsat find --save-run`
+/// names the input so too).
+pub(crate) fn stem(p: &Path) -> String {
     let mut s = p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |f| f.to_string_lossy().into_owned());
     for ext in [".gz", ".bgz", ".zst"] {
         if let Some(x) = s.strip_suffix(ext) {
@@ -189,10 +205,17 @@ pub fn run(la: &LogArgs, a: &CompareArgs) {
 fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     let t0 = Instant::now();
     rayon::ThreadPoolBuilder::new().num_threads(nt).build_global()?;
+    // saved runs among the inputs, known by their content and checked before any find runs
+    let saved: Vec<Option<SavedRun>> = a
+        .inputs
+        .iter()
+        // only regular files: a pipe's first bytes would be lost to the sequence reader
+        .map(|p| if !p.is_file() { Ok(None) } else { SavedRun::probe(p).with_context(|| format!("reading {}", p.display())) })
+        .collect::<Result<_>>()?;
     let names: Vec<String> = match &a.names {
         Some(n) if n.len() != a.inputs.len() => bail!("--names gives {} names for {} inputs", n.len(), a.inputs.len()),
         Some(n) => n.clone(),
-        None => a.inputs.iter().map(|p| stem(p)).collect(),
+        None => a.inputs.iter().zip(&saved).map(|(p, s)| s.as_ref().map_or_else(|| stem(p), |s| s.name.clone())).collect(),
     };
     for (i, n) in names.iter().enumerate() {
         if names[..i].contains(n) {
@@ -224,15 +247,59 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         ..CompareParams::default()
     };
     let mut c = Comparer::new(p, cp);
+    for s in saved.iter().flatten() {
+        c.check_saved(s, a.any_version)?;
+    }
+    if let Some(d) = &a.save_runs {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
     let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
-    for (path, name) in a.inputs.iter().zip(&names) {
+    // per input: the path the JSON gives (a saved run's sequence file), and its keys on saved runs
+    let mut json_inputs: Vec<(String, String)> = Vec::with_capacity(a.inputs.len());
+    for ((path, name), s) in a.inputs.iter().zip(&names).zip(&saved) {
         let t = Instant::now();
         let group = |seq: &str| match &groups {
             Some(m) => m.get(&(name.clone(), seq.to_string())).or_else(|| m.get(&(String::new(), seq.to_string()))).cloned(),
             None => Some(name.clone()),
         };
-        c.add_file(name, path, &opts, group).with_context(|| format!("reading {}", path.display()))?;
-        step!("{name}: found in {:.1}s", t.elapsed().as_secs_f64());
+        if s.is_some() {
+            let (h, f) = SavedRun::load(path).with_context(|| format!("reading {}", path.display()))?;
+            c.check_saved(&h, a.any_version)?;
+            c.add_found(name, f, group);
+            step!(
+                "{name}: loaded the saved run {} in {:.1}s (found in {:.1}s by mmsat {})",
+                path.display(),
+                t.elapsed().as_secs_f64(),
+                h.find_seconds,
+                h.mmsat
+            );
+            let keys = format!(
+                ",\"saved_run\":{},\"saved_by\":{},\"find_seconds\":{:.1}",
+                json_str(&path.to_string_lossy()),
+                json_str(&h.mmsat),
+                h.find_seconds
+            );
+            json_inputs.push((h.input_path, keys));
+            continue;
+        }
+        let f = c.find_file(path, &opts).with_context(|| format!("reading {}", path.display()))?;
+        let mut msg = format!("{name}: found in {:.1}s", t.elapsed().as_secs_f64());
+        let mut keys = String::new();
+        if let Some(d) = &a.save_runs {
+            let to = d.join(format!("{name}.mmrun"));
+            let meta = InputMeta {
+                name: name.clone(),
+                path: std::path::absolute(path).unwrap_or_else(|_| path.clone()).to_string_lossy().into_owned(),
+                size: std::fs::metadata(path).map_or(0, |m| m.len()),
+                command: "compare".into(),
+            };
+            let n = c.save_found(&f, &to, &meta).with_context(|| format!("writing {}", to.display()))?;
+            msg += &format!("; run saved to {} ({:.1} MB)", to.display(), n as f64 / 1e6);
+            keys = format!(",\"saved_to\":{}", json_str(&to.to_string_lossy()));
+        }
+        c.add_found(name, f, group);
+        step!("{msg}");
+        json_inputs.push((path.to_string_lossy().into_owned(), keys));
     }
     if c.groups().len() < 2 {
         bail!("{} group(s) with sequences: nothing to compare", c.groups().len());
@@ -274,11 +341,11 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if a.json {
         let path = |suffix: &str| json_str(&with_suffix(&a.out, suffix).to_string_lossy());
         let list = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>().join(",");
-        let inputs = list(&mut r.inputs.iter().zip(&a.inputs).map(|(x, p)| {
+        let inputs = list(&mut r.inputs.iter().zip(&json_inputs).map(|(x, (p, keys))| {
             format!(
-                "{{\"name\":{},\"path\":{},\"sequences\":{},\"bp\":{},\"grouped_bp\":{},\"arrays\":{},\"families\":{},\"seconds\":{:.1}}}",
+                "{{\"name\":{},\"path\":{},\"sequences\":{},\"bp\":{},\"grouped_bp\":{},\"arrays\":{},\"families\":{},\"seconds\":{:.1}{keys}}}",
                 json_str(&x.name),
-                json_str(&p.to_string_lossy()),
+                json_str(p),
                 x.seq_names.len(),
                 x.bp,
                 x.grouped_bp,

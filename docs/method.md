@@ -38,3 +38,15 @@ mmsat compare clover.fa.gz --groups subgenomes.tsv -o clover -j 16
 ```
 
 `mmsat compare` runs `find` on each input in turn and compares the satellites of **groups**: one per input (named after the file, or `--names`), or sequences assigned to groups with `--groups`, such as the subgenomes of one assembly. Families are matched across inputs as `--templates` matches them (circular identity of 0.7 or more over every rotation and both strands, lengths within 15%), so `apes.compare_families.tsv` shows which satellites each group has and how much of each. For each family of 50 to 5,000 bp in two groups or more, every copy is put on the family's coordinates, and `apes.compare_pairs.tsv` gives for each pair of groups the diversity within each and the divergence between them (d_xy, net divergence, F_ST), each monomer's nearest relative at home and in the other group, and a call: `homogenised` (one pool), `separate`, `takeover` (one group's type throughout both, with a remnant of the other's), `partial` or `few`, with its support: the share of 200 bootstrap replicates, each drawing every group's sequences again with replacement, that give the same call. A satellite array is a clonal expansion, so diversity and nearest relatives are measured between monomers on different sequences, and sequences, not monomers, are what the replicates draw. `apes.compare_exchange.tsv` lists runs of monomers copied between groups. On simulated groups 1,380 of 1,400 calls were right; [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#mmsat-compare) has the method and every column.
+
+To compare many genomes, or one genome with several others in turn, run `find` once per genome and save what `compare` keeps of it, then compare any set of the saved runs, which takes minutes rather than a `find` per genome; saved runs and sequence files mix, and give the tables the sequence files give, byte for byte. On LSF, as an array of one job per genome (`genomes.txt`, one FASTA path a line):
+
+```sh
+mkdir -p runs find
+bsub -J 'save[1-7]' -n 16 -R 'span[hosts=1]' -M 16000 -o find/%I.log \
+  'f=$(sed -n "${LSB_JOBINDEX}p" genomes.txt); n=$(basename "$f" .fa.gz); mmsat find "$f" -o find/$n -j 16 --save-run runs/$n.mmrun'
+mmsat compare runs/*.mmrun -o all -j 16
+mmsat compare runs/human.mmrun runs/chimp.mmrun bonobo.fa.gz -o pan -j 16
+```
+
+On the seven T2T primates (16 threads) each `find` took about three minutes and wrote a run of 66 to 142 MB, and the seven runs compared in 3 min 22 s, against 23 min 50 s from the sequence files. A run must come from the same mmsat version and `find` settings as the comparison, which says so otherwise ([docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#saved-runs---save-run---save-runs)).

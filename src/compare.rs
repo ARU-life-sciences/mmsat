@@ -175,6 +175,9 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Instant;
 
+pub mod saved_run;
+pub use saved_run::{Found, InputMeta, SavedRun};
+
 /// Settings for [`Comparer`] beyond the engine's ([`Params`]).
 #[derive(Clone, Debug)]
 pub struct CompareParams {
@@ -744,58 +747,11 @@ impl Comparer {
         self.groups.len() - 1
     }
 
-    /// Keeps what the comparison needs of an input's run.
-    fn take(&mut self, name: &str, r: Report, mut bases: Vec<Packed>, group: impl Fn(&str) -> Option<String>, secs: f64) {
-        let seq_groups: Vec<Option<usize>> = r.seqs.iter().map(|s| group(&s.name).map(|g| self.group_id(g))).collect();
-        let grouped_bp = r.seqs.iter().zip(&seq_groups).filter(|x| x.1.is_some()).map(|x| x.0.len).sum();
-        let mut fams: Vec<InFamily> =
-            r.families.iter().map(|f| InFamily { consensus: f.consensus.clone(), groups: Vec::new(), bp: 0 }).collect();
-        let mut n_arrays = 0;
-        for a in &r.arrays {
-            let Some(g) = seq_groups[a.seq] else { continue };
-            n_arrays += 1;
-            let f = &mut fams[a.family];
-            let c = match f.groups.iter_mut().find(|x| x.0 == g) {
-                Some(x) => &mut x.1,
-                None => {
-                    f.groups.push((g, GroupCount::default()));
-                    &mut f.groups.last_mut().expect("just pushed").1
-                }
-            };
-            c.add(&GroupCount { arrays: 1, copies: a.n_copies(), bp: a.len() });
-            f.bp += a.len();
-        }
-        for f in fams.iter_mut() {
-            f.groups.sort_unstable_by_key(|x| x.0);
-        }
-        // the input families within reach of the analysed range
-        let m = 1.0 + self.cp.max_len_diff;
-        let (lo, hi) = ((self.cp.min_unit as f64 / m).floor() as usize, (self.cp.max_unit as f64 * m).ceil() as usize);
-        let mut kept = Vec::new();
-        let mut by_fam = vec![Vec::new(); fams.len()];
-        for (i, a) in r.arrays.into_iter().enumerate() {
-            let Some(g) = seq_groups[a.seq] else { continue };
-            if !(lo..=hi).contains(&fams[a.family].consensus.len()) || a.copies.is_empty() {
-                continue;
-            }
-            let Some(b) = bases.get_mut(i).map(std::mem::take) else { continue };
-            if b.len() != a.len() {
-                continue;
-            }
-            by_fam[a.family].push(kept.len() as u32);
-            kept.push(Kept { a, group: g, bases: b });
-        }
-        let info = InputInfo {
-            name: name.to_string(),
-            seq_names: r.seqs.iter().map(|s| s.name.clone()).collect(),
-            seq_groups,
-            bp: r.seqs.iter().map(|s| s.len).sum(),
-            grouped_bp,
-            arrays: n_arrays,
-            families: r.families.len(),
-            seconds: secs,
-        };
-        self.inputs.push(Input { info, fams, kept, by_fam });
+    /// Keeps what the comparison needs of an input's run ([`Found`], what a
+    /// saved run holds; [`Comparer::add_found`] puts it in groups).
+    fn take(&mut self, name: &str, r: Report, bases: Vec<Packed>, group: impl Fn(&str) -> Option<String>, secs: f64) {
+        let f = Found::new(r, bases, saved_run::Ranges::of(self), secs);
+        self.add_found(name, f, group);
     }
 
     /// Matches the families across inputs and analyses the shared ones.

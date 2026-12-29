@@ -164,6 +164,10 @@ struct FindArgs {
     /// with --templates, else its family, F12), with % divergence, deletions and insertions
     #[arg(long, help_heading = "More outputs")]
     rm_out: bool,
+    /// Also save what `mmsat compare` keeps of this run to FILE (a saved run: compare takes it as
+    /// an input in place of the sequence file, without finding again)
+    #[arg(long, value_name = "FILE", help_heading = "More outputs")]
+    save_run: Option<PathBuf>,
     /// Leave out the provenance line (#mm {json}) at the top of every table (also
     /// MM_NO_PROVENANCE=1), as for byte-for-byte comparisons with mmsat 0.3; PREFIX.dat and
     /// PREFIX.rm.out never have one
@@ -290,12 +294,38 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         tandem_stats: a.trf || a.rm_out,
         ..base
     };
+    // a saved run keeps what compare's default settings need (compare_cmd's defaults); its folder
+    // is checked now, not after the run
+    if let Some(d) = a.save_run.as_deref().and_then(Path::parent).filter(|d| !d.as_os_str().is_empty() && !d.is_dir()) {
+        anyhow::bail!("--save-run: no folder {}", d.display());
+    }
+    let saver = a.save_run.as_ref().map(|_| mmsat::compare::Comparer::new(p.clone(), mmsat::compare::CompareParams::default()));
     let mut e = Engine::new(p);
+    if let Some(c) = &saver {
+        c.keep_for_saving(&mut e);
+    }
     let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
     step!("finding tandem arrays in {}, {} Mb at a time", a.fasta.display(), a.batch_mb.max(1));
     let (nseq, total) = mmsat::input::read_into(&a.fasta, &mut e, &opts)?;
     step!("read {nseq} sequences, {total} bp; grouping arrays into families");
-    let r = e.finish();
+    let r = match (&saver, &a.save_run) {
+        (Some(c), Some(path)) => {
+            let meta = mmsat::compare::InputMeta {
+                name: compare_cmd::stem(&a.fasta),
+                path: if a.fasta.as_os_str() == "-" {
+                    "-".to_string()
+                } else {
+                    std::path::absolute(&a.fasta).unwrap_or_else(|_| a.fasta.clone()).to_string_lossy().into_owned()
+                },
+                size: std::fs::metadata(&a.fasta).map_or(0, |m| m.len()),
+                command: "find".into(),
+            };
+            let (r, n) = c.finish_saving(e, path, &meta, t0).with_context(|| format!("writing {}", path.display()))?;
+            step!("saved the run for mmsat compare to {} ({:.1} MB)", path.display(), n as f64 / 1e6);
+            r
+        }
+        _ => e.finish(),
+    };
     let t = &r.timings;
     step!("writing tables to {}.*", a.out.display());
     Out::create(&a.out, ".tandem.bed", prov)?.write(|w| mmsat::report::write_bed(w, &r))?;
@@ -401,6 +431,9 @@ fn find(a: &FindArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         }
         if a.rm_out {
             more_out += &format!(",\"rm_out\":{}", path(".rm.out"));
+        }
+        if let Some(sr) = &a.save_run {
+            more_out += &format!(",\"saved_run\":{}", json_str(&sr.to_string_lossy()));
         }
         if a.mask_min.is_some() {
             more_out += &format!(",\"mask\":{}", path(".mask.bed"));

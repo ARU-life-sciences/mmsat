@@ -752,14 +752,17 @@ impl Engine {
         if self.p.analyses.any() {
             crate::timing::timing!("analyses_start\t{:.1}s", since_start());
             let x = analyses::run(&r.arrays, &r.families, &bases, &self.p.analyses, self.p.keep_copies);
-            if !self.p.tandem_stats {
+            // the bases and copies compare keeps stay for a saved run (`mmsat find --save-run`)
+            if !self.p.tandem_stats && self.keep.is_none() {
                 bases = Vec::new();
             }
             (r.divergence, r.templates, r.hor_pairs, r.superfamilies) = (x.divergence, x.templates, x.hor_pairs, x.superfamilies);
             (r.timings.divergence_s, r.timings.templates_s, r.timings.hor_pairs_s, r.timings.superfamilies_s) =
                 (x.divergence_s, x.templates_s, x.hor_pairs_s, x.superfamilies_s);
             if !self.p.keep_copies {
-                r.arrays.par_iter_mut().for_each(|a| a.drop_copies());
+                let keep = self.keep;
+                let kept = move |a: &Array| keep.is_some_and(|(lo, hi)| (lo..=hi).contains(&a.consensus.len()));
+                r.arrays.par_iter_mut().filter(|a| !kept(a)).for_each(|a| a.drop_copies());
             }
         }
         if self.p.tandem_stats {
