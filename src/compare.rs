@@ -175,6 +175,9 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Instant;
 
+mod perm;
+pub use perm::{PairTests, SiteClasses, TESTS_HEADER, write_tests};
+
 /// Settings for [`Comparer`] beyond the engine's ([`Params`]).
 #[derive(Clone, Debug)]
 pub struct CompareParams {
@@ -221,6 +224,14 @@ pub struct CompareParams {
     /// Seed of the replicates' draws (default 1); with the family's index
     /// it fixes each family's draws, whatever the threads.
     pub seed: u64,
+    /// Relabellings of each pair's sequences between its two groups for the
+    /// permutation tests ([`PairTests`]; default 999, 0 turns them off):
+    /// every one when there are no more, else this many drawn at random.
+    pub permutations: usize,
+    /// Lowest frequency (each sequence weighed alike) at which a symbol is
+    /// present in a group, for the site classes ([`SiteClasses`]; default
+    /// 0.1, at most 0.2).
+    pub site_freq: f64,
 }
 
 impl Default for CompareParams {
@@ -238,6 +249,8 @@ impl Default for CompareParams {
             exchange: Some(HorPairParams::default()),
             replicates: 200,
             seed: 1,
+            permutations: 999,
+            site_freq: 0.1,
         }
     }
 }
@@ -588,6 +601,8 @@ pub struct CompareTimings {
     pub nearest_s: f64,
     /// Runs between groups.
     pub exchange_s: f64,
+    /// Permutation tests and site classes.
+    pub tests_s: f64,
 }
 
 /// Everything [`Comparer::finish`] found.
@@ -611,6 +626,9 @@ pub struct Comparison {
     /// Array pairs with runs between groups, by family, then first array,
     /// then second.
     pub exchange: Vec<Exchange>,
+    /// Permutation tests and site classes of each analysed family and pair
+    /// of groups, in the order of `pairs`.
+    pub tests: Vec<PairTests>,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -865,6 +883,12 @@ impl Comparer {
                 mem()
             );
         }
+        let t6 = Instant::now();
+        let tests: Vec<Vec<PairTests>> = works.par_iter().with_max_len(1).map(|w| perm::family_tests(w, &cp)).collect();
+        t.tests_s = t6.elapsed().as_secs_f64();
+        if timing {
+            eprintln!("compare: tests {:.2}s{}", t.tests_s, mem());
+        }
 
         let mut out = Comparison {
             inputs: inputs.into_iter().map(|x| x.info).collect(),
@@ -874,6 +898,7 @@ impl Comparer {
             pairs: Vec::new(),
             arrays: Vec::new(),
             exchange: Vec::new(),
+            tests: tests.into_iter().flatten().collect(),
             timings: t,
         };
         for mut w in works {
@@ -3061,7 +3086,7 @@ mod tests {
 
     /// A family's work from `groups` of sequences of monomers (one array
     /// per sequence), its pairs made by [`FamWork::site_stats`].
-    fn work_of(fam: usize, l: usize, groups: &[Vec<Vec<Vec<u8>>>], cp: &CompareParams) -> FamWork {
+    pub(super) fn work_of(fam: usize, l: usize, groups: &[Vec<Vec<Vec<u8>>>], cp: &CompareParams) -> FamWork {
         let mut set = MonomerSet::new(l);
         let (mut mono, mut present, mut seqs) = (Vec::new(), Vec::new(), Vec::new());
         for (k, ss) in groups.iter().enumerate() {

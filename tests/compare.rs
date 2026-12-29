@@ -608,3 +608,167 @@ fn hor_arrays_join_their_monomer_family_at_their_multiple() {
     };
     assert_eq!(on(1), on(4));
 }
+
+/// The permutation tests and site classes of the pair of groups `a` and `b`
+/// in the largest analysed family.
+fn tests_of<'a>(c: &'a Comparison, a: &str, b: &str) -> &'a mmsat::compare::PairTests {
+    let p = pair(c, a, b);
+    c.tests.iter().find(|t| t.family == p.family && t.groups == p.groups).expect("a tests row for every pair")
+}
+
+fn tests_table(c: &Comparison) -> String {
+    let mut v = Vec::new();
+    mmsat::compare::write_tests(&mut v, c).unwrap();
+    String::from_utf8(v).unwrap()
+}
+
+/// Groups apart: every one of the 70 ways to deal 4 + 4 chromosomes out
+/// gives a lower F_ST and mean private share than the data but the data's
+/// own split and its swap, so p is the smallest there is, 2/70; fixed
+/// differences mark the two variants. One pool: neither test is
+/// significant, and no position is fixed.
+#[test]
+fn permutation_tests_tell_groups_apart_from_one_pool() {
+    let mut r = Rng(0x40_0002);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", (0..4).map(|_| chromosome(&mut r, &b)).collect());
+    let c = compare(&[("A", ga), ("B", gb)]);
+    let t = tests_of(&c, "A", "B");
+    assert_eq!((t.sequences, t.relabellings, t.permutations, t.exhaustive), ([4, 4], 70.0, 69, true), "{t:#?}");
+    assert!((t.min_p() - 2.0 / 70.0).abs() < 1e-12);
+    assert!((t.p_fst - 2.0 / 70.0).abs() < 1e-12 && (t.p_private_mean - 2.0 / 70.0).abs() < 1e-12, "{t:#?}");
+    assert!(t.p_private.iter().all(|&p| p <= 2.0 / 70.0 + 1e-12), "{t:#?}");
+    assert_eq!(t.fst, pair(&c, "A", "B").fst);
+    // the variants are 12% apart and chromosomes 3% from theirs: about a
+    // tenth of the positions fixed, a few with a variant of one chromosome
+    let k = &t.classes;
+    assert!(k.fixed > 10 && k.fixed < 30 && k.positions >= 170, "{k:?}");
+    assert_eq!(k.positions, k.monomorphic + k.shared + k.private_poly[0] + k.private_poly[1] + k.partly_fixed[0] + k.partly_fixed[1] + k.private_poly_both + k.fixed);
+    assert_eq!(t.diagnostic.len(), k.fixed);
+    // one pool: two chromosomes of each variant in each group
+    let mut r = Rng(0x40_0001);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", vec![chromosome(&mut r, &a), chromosome(&mut r, &b), chromosome(&mut r, &a), chromosome(&mut r, &b)]);
+    let gb = named("B", vec![chromosome(&mut r, &b), chromosome(&mut r, &a), chromosome(&mut r, &b), chromosome(&mut r, &a)]);
+    let c = compare(&[("A", ga), ("B", gb)]);
+    let t = tests_of(&c, "A", "B");
+    assert!(t.p_fst > 0.2 && t.p_private_mean > 0.2, "{t:#?}");
+    assert_eq!(t.classes.fixed, 0, "{t:#?}");
+    assert!(t.classes.shared > 10, "{t:#?}");
+}
+
+/// The tests table is the same on any thread count, and `permutations: 0`
+/// leaves its p columns `NA` and every other table as it was.
+#[test]
+fn permutation_tests_do_not_depend_on_threads_and_change_nothing_else() {
+    let mut r = Rng(0x40_0003);
+    let (a, b) = variants(&mut r);
+    // 5 + 6 chromosomes: 462 ways to deal them, more than 100 drawn
+    let ga = named("A", (0..5).map(|i| chromosome(&mut r, if i < 3 { &a } else { &b })).collect());
+    let gb = named("B", (0..6).map(|i| chromosome(&mut r, if i < 2 { &a } else { &b })).collect());
+    let run = |threads: usize, perms: usize| {
+        let cp = CompareParams { permutations: perms, exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut c = Comparer::new(Params::default(), cp);
+            c.add_sequences("A", &ga, |_| Some("A".to_string()));
+            c.add_sequences("B", &gb, |_| Some("B".to_string()));
+            c.finish()
+        })
+    };
+    let (one, four, off) = (run(1, 100), run(4, 100), run(4, 0));
+    assert_eq!(tests_table(&one), tests_table(&four));
+    assert_eq!(tables(&one), tables(&off));
+    let t = tests_of(&one, "A", "B");
+    assert_eq!((t.relabellings, t.permutations, t.exhaustive), (462.0, 100, false), "{t:#?}");
+    assert!(t.p_fst >= 1.0 / 101.0 && t.p_fst <= 1.0, "{t:#?}");
+    let t0 = tests_of(&off, "A", "B");
+    assert!(t0.p_fst.is_nan() && t0.p_private_mean.is_nan() && t0.permutations == 0);
+    assert_eq!(t0.classes, t.classes);
+    let rows: Vec<String> = tests_table(&off).lines().map(String::from).collect();
+    assert_eq!(rows[0], mmsat::compare::TESTS_HEADER);
+    assert!(rows[1..].iter().all(|l| l.split('\t').nth(9) == Some("NA")), "{rows:?}");
+}
+
+/// Type I error and power of the permutation tests over many seeds: groups
+/// drawn from one pool (each chromosome of either type at random, `pool`, or
+/// all of one, `pool1`), apart (`separate`), or a takeover leaving two fifths
+/// of the receiving group's chromosomes of its own type, at 4 or 8
+/// chromosomes per group and 1.5% or 3% between chromosomes within a type.
+/// Prints per scenario the replicates with p under 0.05 and 0.01 for F_ST,
+/// the mean private share and the receiving group's share; `LINES=1` also
+/// prints a `p` line per replicate
+/// (`REPLICATES=200 cargo test --release --test compare -- --ignored permutation_tests_over --nocapture`).
+#[test]
+#[ignore]
+fn permutation_tests_over_replicates() {
+    let seeds: u64 = std::env::var("REPLICATES").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
+    let lines = std::env::var_os("LINES").is_some();
+    println!("scenario\tn\tdrift\treplicates\tmin_p\tfst_05\tfst_01\tfst_tested\tprivate_05\tprivate_01\tprivate_tested\tprivate2_05\tcalls");
+    for scenario in ["pool", "pool1", "separate", "takeover"] {
+        for n in [4usize, 8] {
+            for drift in [15u64, 30] {
+                let (mut f05, mut f01, mut ft, mut p05, mut p01, mut pt, mut q05) = (0, 0, 0, 0, 0, 0, 0);
+                let mut calls: std::collections::BTreeMap<&str, usize> = Default::default();
+                let mut min_p = f64::NAN;
+                for seed in 0..seeds {
+                    let mut r = Rng(0x61_0000 + seed * 7919 + n as u64 * 31 + drift);
+                    let (a, b) = variants(&mut r);
+                    let chrs = |r: &mut Rng, k: usize, pick: &dyn Fn(&mut Rng, usize) -> bool| -> Vec<Vec<u8>> {
+                        (0..k).map(|i| if pick(r, i) { chromosome_with(r, &a, drift) } else { chromosome_with(r, &b, drift) }).collect()
+                    };
+                    let random = |r: &mut Rng, _: usize| r.next().is_multiple_of(2);
+                    let groups: Vec<(&str, Vec<Vec<u8>>)> = match scenario {
+                        "pool" => vec![("A", chrs(&mut r, n, &random)), ("B", chrs(&mut r, n, &random))],
+                        "pool1" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| true))],
+                        "separate" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| false))],
+                        _ => {
+                            let nb = n + n / 4;
+                            let own = (nb * 2).div_ceil(5);
+                            vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, nb, &move |_, i| i >= own))]
+                        }
+                    };
+                    let mut c = Comparer::new(Params::default(), CompareParams { exchange: None, ..CompareParams::default() });
+                    for (g, s) in &groups {
+                        let name = g.to_string();
+                        c.add_sequences(g, &named(g, s.clone()), |_| Some(name.clone()));
+                    }
+                    let c = c.finish();
+                    let p = pair(&c, "A", "B");
+                    let t = tests_of(&c, "A", "B");
+                    *calls.entry(p.call.as_str()).or_default() += 1;
+                    min_p = t.min_p();
+                    if t.p_fst.is_finite() {
+                        ft += 1;
+                        f05 += usize::from(t.p_fst < 0.05);
+                        f01 += usize::from(t.p_fst < 0.01);
+                    }
+                    if t.p_private_mean.is_finite() {
+                        pt += 1;
+                        p05 += usize::from(t.p_private_mean < 0.05);
+                        p01 += usize::from(t.p_private_mean < 0.01);
+                        q05 += usize::from(t.p_private[1] < 0.05);
+                    }
+                    if lines {
+                        println!(
+                            "p\t{scenario}\t{n}\t{drift}\t{seed}\t{}\t{:.4}\t{:.6}\t{:.4}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+                            p.call.as_str(),
+                            t.fst,
+                            t.p_fst,
+                            t.private_mean,
+                            t.p_private_mean,
+                            t.p_private[0],
+                            t.p_private[1],
+                            t.classes.fixed,
+                            t.classes.shared,
+                            t.classes.positions
+                        );
+                    }
+                }
+                let calls: Vec<String> = calls.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!("{scenario}\t{n}\t{drift}\t{seeds}\t{min_p:.4}\t{f05}\t{f01}\t{ft}\t{p05}\t{p01}\t{pt}\t{q05}\t{}", calls.join(","));
+            }
+        }
+    }
+}
