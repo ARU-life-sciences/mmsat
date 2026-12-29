@@ -675,3 +675,80 @@ fn compare_rejects_bad_arguments() {
     let (code, _, _) = compare_run(&[a, b, "-o", o, "--match-identity", "0"]);
     assert_eq!(code, Some(2));
 }
+
+/// The six compare tables of PREFIX, without provenance lines.
+fn compare_tables(prefix: &Path) -> Vec<String> {
+    ["families", "members", "groups", "pairs", "arrays", "exchange"].iter().map(|t| read_table(prefix, &format!(".compare_{t}.tsv"))).collect()
+}
+
+/// Saved runs (from `find --save-run` or `compare --save-runs`) give the tables the sequence
+/// files give, alone or mixed with them; `--save-run` changes none of find's tables; runs of
+/// other settings, damaged or truncated runs and runs of another format are refused.
+#[test]
+fn compare_from_saved_runs_gives_the_same_tables() {
+    let d = dir().join("saved");
+    std::fs::create_dir_all(&d).unwrap();
+    let (pa, pb) = compare_genomes(&d);
+    let (a, b) = (pa.to_str().unwrap(), pb.to_str().unwrap());
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let ok = |args: &[&str]| {
+        let (code, json, err) = compare_run(args);
+        assert_eq!(code, Some(0), "{args:?}: {err}");
+        (json, err)
+    };
+    let (json, _) = ok(&[a, b, "-o", &p("fresh"), "--json", "--save-runs", &p("runs")]);
+    let fresh = compare_tables(&d.join("fresh"));
+    assert!(json.contains(&format!("\"saved_to\":\"{}\"", p("runs/cmpA.mmrun"))), "{json}");
+    // find's tables are the same with --save-run
+    let plain = find(a, &d.join("fa"), &[], None);
+    let (code, fjson, err) = run(a, &d.join("fa2"), &["--save-run", &p("A.mmrun")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(fjson.contains(&format!("\"saved_run\":\"{}\"", p("A.mmrun"))) && err.contains("saved the run for mmsat compare"), "{fjson}");
+    for (t, suf) in plain.iter().zip([".arrays.tsv", ".tandem.bed", ".families.tsv"]) {
+        assert_eq!(&read_table(&d.join("fa2"), suf), t, "{suf}");
+    }
+    // and with the tables that keep copies and bases
+    let more = ["--monomers", "--rm-out", "--trf"];
+    find(a, &d.join("fm"), &more, None);
+    find(a, &d.join("fm2"), &[&more[..], &["--save-run", &p("M.mmrun")]].concat(), None);
+    for suf in [".arrays.tsv", ".tandem.bed", ".families.tsv", ".monomers.tsv", ".rm.out", ".dat"] {
+        assert_eq!(read_table(&d.join("fm2"), suf), read_table(&d.join("fm"), suf), "{suf}");
+    }
+    assert_eq!(run(b, &d.join("fb"), &["--save-run", &p("B.mmrun")]).0, Some(0));
+    // from find's runs, compare's runs, and mixed
+    for (i, inputs) in [[p("A.mmrun"), p("B.mmrun")], [p("runs/cmpA.mmrun"), p("runs/cmpB.mmrun")], [p("A.mmrun"), b.to_string()], [p("M.mmrun"), p("B.mmrun")]]
+        .iter()
+        .enumerate()
+    {
+        let o = p(&format!("from{i}"));
+        let (json, err) = ok(&[&inputs[0], &inputs[1], "-o", &o, "--json"]);
+        assert_eq!(compare_tables(Path::new(&o)), fresh, "{inputs:?}");
+        assert!(json.contains("\"name\":\"cmpA\",\"path\":") && json.contains(&format!("\"path\":\"{a}\"")), "{json}");
+        assert!(json.contains(&format!("\"saved_run\":\"{}\"", inputs[0])) && err.contains("cmpA: loaded the saved run"), "{json}");
+    }
+    // refused: other settings, another version's format, a damaged magic number, a truncated run
+    let bytes = std::fs::read(p("A.mmrun")).unwrap();
+    let write = |name: &str, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut v = bytes.clone();
+        f(&mut v);
+        std::fs::write(p(name), v).unwrap();
+        p(name)
+    };
+    let cut = write("cut.mmrun", &|v| v.truncate(v.len() / 2));
+    let magic = write("magic.mmrun", &|v| v[6] = b'\n');
+    let format = write("format.mmrun", &|v| v[8] = 9);
+    let (ra, rb) = (p("A.mmrun"), p("B.mmrun"));
+    for (args, msg) in [
+        (vec![ra.as_str(), rb.as_str(), "--min-len", "500"], "--min-len 1000 (this run: --min-len 500)"),
+        (vec![ra.as_str(), b, "--satellites-only"], "(this run: --satellites-only)"),
+        (vec![cut.as_str(), b], "truncated saved run"),
+        (vec![magic.as_str(), b], "magic number is wrong"),
+        (vec![format.as_str(), b], "saved run of format version 9"),
+    ] {
+        let o = p("bad");
+        let (code, out, err) = compare_run(&[args.as_slice(), &["-o", &o]].concat());
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(out.is_empty() && err.contains(msg), "{args:?}: {err}");
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}

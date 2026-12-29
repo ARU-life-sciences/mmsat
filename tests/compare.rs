@@ -297,6 +297,54 @@ fn results_do_not_depend_on_threads() {
     assert!(one.iter().all(|t| !t.is_empty()));
 }
 
+/// Runs saved (`Found` written and read back) give the tables the sequences
+/// give, alone, mixed with an input found here, and split by groups; a
+/// saved run keeps its input's name.
+#[test]
+fn saved_runs_give_the_tables_of_the_sequences() {
+    use mmsat::compare::{InputMeta, SavedRun};
+    let mut r = Rng(0x40_0005);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", vec![chromosome(&mut r, &a), chromosome(&mut r, &b), chromosome(&mut r, &b)]);
+    let cp = CompareParams { exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() };
+    let fresh = tables(&compare(&[("A", ga.clone()), ("B", gb.clone())]));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("compare_saved");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(format!("{n}.mmrun"));
+    let c0 = Comparer::new(Params::default(), cp.clone());
+    let all: Vec<Sequence> = ga.iter().chain(&gb).cloned().collect();
+    for (name, seqs) in [("A", &ga), ("B", &gb), ("AB", &all)] {
+        let f = c0.find_sequences(seqs);
+        let meta = InputMeta { name: name.into(), path: format!("/x/{name}.fa"), size: 0, command: "test".into() };
+        c0.save_found(&f, path(name), &meta).unwrap();
+    }
+    let load = |c: &mut Comparer, name: &str, group: &dyn Fn(&str) -> Option<String>| {
+        let (h, f) = SavedRun::load(path(name)).unwrap();
+        c.check_saved(&h, false).unwrap();
+        assert_eq!((h.name.as_str(), h.input_path.as_str()), (name, format!("/x/{name}.fa").as_str()));
+        c.add_found(name, f, group);
+    };
+    let mut c = Comparer::new(Params::default(), cp.clone());
+    load(&mut c, "A", &|_| Some("A".into()));
+    load(&mut c, "B", &|_| Some("B".into()));
+    assert_eq!(tables(&c.finish()), fresh);
+    let mut c = Comparer::new(Params::default(), cp.clone());
+    load(&mut c, "A", &|_| Some("A".into()));
+    c.add_sequences("B", &gb, |_| Some("B".to_string()));
+    assert_eq!(tables(&c.finish()), fresh);
+    // one input in two groups, with a sequence left out
+    let split = |c: &mut Comparer| {
+        let g = |n: &str| (n != "Bchr2").then(|| n[..1].to_string());
+        load(c, "AB", &g);
+    };
+    let mut c = Comparer::new(Params::default(), cp.clone());
+    split(&mut c);
+    let mut d = Comparer::new(Params::default(), cp);
+    d.add_sequences("AB", &all, |n| (n != "Bchr2").then(|| n[..1].to_string()));
+    assert_eq!(tables(&c.finish()), tables(&d.finish()));
+}
+
 /// Support (the share of bootstrap replicates over sequences giving the
 /// call) is high for a clear call, and is the only thing the replicates
 /// change: without them, the tables but those three columns are the same.

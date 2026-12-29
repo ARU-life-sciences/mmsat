@@ -62,6 +62,18 @@ impl Packed {
         }
     }
 
+    /// The packed words (32 bases each, the first in the low bits) and the
+    /// runs of [`NB`], for [`crate::compare::saved_run`] to write.
+    pub(crate) fn parts(&self) -> (&[u64], &[(u32, u32)]) {
+        (&self.bits, &self.ns)
+    }
+
+    /// Bases from [`Packed::parts`] and their number (the caller checks that
+    /// the words and runs fit `len`).
+    pub(crate) fn from_parts(bits: Vec<u64>, len: usize, ns: Vec<(u32, u32)>) -> Self {
+        Self { bits, len, ns }
+    }
+
     /// Heap bytes held.
     pub fn heap_bytes(&self) -> usize {
         self.bits.capacity() * 8 + self.ns.capacity() * 8
