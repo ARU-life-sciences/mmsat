@@ -246,6 +246,33 @@ impl MonomerSet {
         nearest_with::<false>(self, q, targets, 0..0, bound)
     }
 
+    /// The fewest differences at positions known in both, summed over the
+    /// `q.len()` pairs in order, between the monomers `q` and a stretch of
+    /// as many consecutive monomers of `run` starting at any of `starts`,
+    /// among the stretches with at most `max_unknown` unknown positions
+    /// (`unknown_before[s]` counts those of `run[..s]`: one entry more than
+    /// `run`): `Some` of it when under `bound`, else `Some(bound)`; `None`
+    /// when no stretch qualifies. Compare's HOR units use it.
+    ///
+    /// Each stretch stops once at the fewest so far (AVX2 where the CPU has
+    /// it). With `shift` = `(p, shift_before)`, where `shift_before[t]` sums
+    /// [`MonomerSet::mismatches_known`] between `run[i]` and `run[i + p]` over
+    /// `i < t` (one entry more than `run`; terms past the end 0), the stretch
+    /// p monomers on is skipped when it cannot be nearer: its differences to
+    /// `q` are at least those of this stretch, less the differences between
+    /// the two stretches and the unknown positions of the later one. Where
+    /// the stretches p apart are alike (an array of HORs of p monomers), a
+    /// stretch is summed in full so that the stretches after it can be
+    /// skipped. The result is the same with and without `shift`.
+    pub fn nearest_run(&self, q: &[u32], run: &[u32], unknown_before: &[u32], shift: Option<(usize, &[u32])>, max_unknown: u32, starts: std::ops::Range<usize>, bound: u32) -> Option<u32> {
+        #[cfg(target_arch = "x86_64")]
+        if simd_ok() {
+            // SAFETY: the CPU has AVX2 and POPCNT
+            return unsafe { nearest_run_avx2(self, q, run, unknown_before, shift, max_unknown, starts, bound) };
+        }
+        nearest_run_with::<false>(self, q, run, unknown_before, shift, max_unknown, starts, bound)
+    }
+
     /// i and i + 1 are neighbours.
     fn next_to(&self, i: usize) -> bool {
         i + 1 < self.track.len() && self.track[i] == self.track[i + 1]
@@ -360,6 +387,83 @@ fn nearest_with<const SIMD: bool>(set: &MonomerSet, q: usize, targets: &[u32], s
 #[target_feature(enable = "avx2,popcnt")]
 unsafe fn nearest_avx2(set: &MonomerSet, q: usize, targets: &[u32], skip: std::ops::Range<usize>, best: u32) -> u32 {
     nearest_with::<true>(set, q, targets, skip, best)
+}
+
+/// Longest shift [`MonomerSet::nearest_run`] carries lower bounds over.
+const MAX_SHIFT: usize = 64;
+
+/// [`MonomerSet::nearest_run`] on kernel `SIMD`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn nearest_run_with<const SIMD: bool>(set: &MonomerSet, q: &[u32], run: &[u32], before: &[u32], shift: Option<(usize, &[u32])>, max_unknown: u32, starts: std::ops::Range<usize>, mut best: u32) -> Option<u32> {
+    let h = q.len();
+    if h == 0 || run.len() < h {
+        return None;
+    }
+    assert_eq!(before.len(), run.len() + 1, "one count more than monomers");
+    let (p, sb) = match shift {
+        Some((p, sb)) if (1..=MAX_SHIFT).contains(&p) => {
+            assert_eq!(sb.len(), run.len() + 1, "one sum more than monomers");
+            (p, sb)
+        }
+        _ => (0, &[][..]),
+    };
+    // stretches p apart that differ at no more than 1/16 of their positions
+    // are summed in full
+    let alike = (h * set.unit) as u32 / 16;
+    let (lo, hi) = (starts.start, starts.end.min(run.len() - h + 1));
+    // lb[(s - lo) % p]: a lower bound on stretch s's differences, from s - p
+    let mut lb = [0u32; MAX_SHIFT];
+    let mut any = false;
+    for s in lo..hi {
+        let slot = if p > 0 { (s - lo) % p } else { 0 };
+        let carried = if p > 0 && s >= lo + p { lb[slot] } else { 0 };
+        // the next stretch's bound from a lower bound x on this one's
+        let next = |x: u32| {
+            let ahead = if s + p + h <= run.len() { before[s + p + h] - before[s + p] } else { 0 };
+            x.saturating_sub(sb[s + h] - sb[s]).saturating_sub(ahead)
+        };
+        if before[s + h] - before[s] > max_unknown {
+            if p > 0 {
+                lb[slot] = next(carried);
+            }
+            continue;
+        }
+        any = true;
+        if best == 0 {
+            break;
+        }
+        if carried >= best {
+            lb[slot] = next(carried);
+            continue;
+        }
+        // stops once at `stop`: only a smaller sum matters, unless the sum
+        // in full lets the stretches after this one be skipped
+        let stop = if p > 0 && sb[s + h] - sb[s] <= alike { u32::MAX } else { best };
+        let mut acc = 0u32;
+        for (j, &qi) in q.iter().enumerate() {
+            acc = acc.saturating_add(ham_known::<SIMD>(set.planes(qi as usize), set.planes(run[s + j] as usize), set.w, stop - acc - 1));
+            if acc >= stop {
+                break;
+            }
+        }
+        best = best.min(acc);
+        if p > 0 {
+            lb[slot] = next(acc);
+        }
+    }
+    any.then_some(best)
+}
+
+/// [`nearest_run_with`] compiled for AVX2 and POPCNT.
+///
+/// # Safety
+/// The CPU must have AVX2 and POPCNT.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nearest_run_avx2(set: &MonomerSet, q: &[u32], run: &[u32], before: &[u32], shift: Option<(usize, &[u32])>, max_unknown: u32, starts: std::ops::Range<usize>, best: u32) -> Option<u32> {
+    nearest_run_with::<true>(set, q, run, before, shift, max_unknown, starts, best)
 }
 
 /// [`ham`] four words at a time.
@@ -1092,6 +1196,65 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(set.nearest(0, &[], 0..0), u32::MAX);
+        }
+    }
+
+    /// A run of monomers against the stretches of another: the least sum
+    /// of known differences over the stretches with few enough unknown
+    /// positions, under a bound, on whichever kernel the CPU has and on the
+    /// scalar one alike, and the same with stretches skipped by a shift.
+    #[test]
+    fn nearest_run_is_the_least_sum_over_stretches() {
+        let mut g = Rng(0x0ea9);
+        for l in [20usize, 171, 300] {
+            let (syms, tracks, strands) = planted(&mut g, l, 150);
+            let set = set_of(&syms, &tracks, &strands);
+            // every other monomer, backwards; and all in order, whose blocks
+            // of 1 to 4 monomers repeat 1.5% apart, so that shifts skip
+            let runs: [Vec<u32>; 2] = [(0..set.len() as u32).rev().step_by(2).collect(), (0..set.len() as u32).collect()];
+            for run in &runs {
+                let mut before = vec![0u32];
+                for &i in run {
+                    before.push(before[before.len() - 1] + set.unknown(i as usize));
+                }
+                let sums: Vec<(usize, Vec<u32>)> = (1..=4)
+                    .map(|p| {
+                        let mut v = vec![0u32];
+                        for i in 0..run.len() {
+                            let d = if i + p < run.len() { set.mismatches_known(run[i] as usize, run[i + p] as usize) } else { 0 };
+                            v.push(v[i] + d);
+                        }
+                        (p, v)
+                    })
+                    .collect();
+                for h in [1usize, 3, 7] {
+                    for start in (0..set.len() - h).step_by(23) {
+                        let q: Vec<u32> = (start as u32..(start + h) as u32).collect();
+                        for max_unk in [0, (l / 10 * h) as u32, u32::MAX] {
+                            // all starts, some, none; a range past the last start is cut there
+                            for range in [0..run.len(), 5..run.len() / 2, run.len() / 2..run.len() + 9, 4..4] {
+                                let want = (range.start..range.end.min(run.len() - h + 1))
+                                    .filter(|&s| before[s + h] - before[s] <= max_unk)
+                                    .map(|s| (0..h).map(|j| set.mismatches_known(q[j] as usize, run[s + j] as usize)).sum::<u32>())
+                                    .min();
+                                let w = want.unwrap_or(5);
+                                for bound in [0, 1, w.saturating_sub(1), w, w + 1, u32::MAX] {
+                                    let got = set.nearest_run(&q, run, &before, None, max_unk, range.clone(), bound);
+                                    assert_eq!(got, want.map(|x| x.min(bound)), "l {l}, h {h}, start {start}, max {max_unk}, {range:?}, bound {bound}");
+                                    assert_eq!(nearest_run_with::<false>(&set, &q, run, &before, None, max_unk, range.clone(), bound), got);
+                                    for (p, v) in &sums {
+                                        let shift = Some((*p, &v[..]));
+                                        assert_eq!(set.nearest_run(&q, run, &before, shift, max_unk, range.clone(), bound), got, "shift {p}");
+                                        assert_eq!(nearest_run_with::<false>(&set, &q, run, &before, shift, max_unk, range.clone(), bound), got, "shift {p}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(set.nearest_run(&[], run, &before, None, u32::MAX, 0..run.len(), u32::MAX), None);
+            }
+            assert_eq!(set.nearest_run(&[0, 1], &[2], &[0, 0], None, u32::MAX, 0..1, u32::MAX), None);
         }
     }
 

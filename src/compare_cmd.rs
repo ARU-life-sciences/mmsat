@@ -5,7 +5,7 @@ use crate::{Out, json_str, run_logged, threads, with_suffix};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use mmio::log::{LogArgs, step};
-use mmsat::compare::{Call, CompareParams, Comparer};
+use mmsat::compare::{Call, CompareParams, Comparer, HorParams};
 use mmsat::{HorPairParams, Params};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -33,7 +33,8 @@ PREFIX.compare_members.tsv   one row per input family: the family across inputs 
 PREFIX.compare_groups.tsv    one row per analysed family and group: diversity, consensus\n  \
 PREFIX.compare_pairs.tsv     one row per analysed family and pair of groups: divergence, call\n  \
 PREFIX.compare_arrays.tsv    one row per array of an analysed family, on the shared consensus\n  \
-PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n\n\
+PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n  \
+PREFIX.compare_hors.tsv      (--hors) one row per analysed family with HOR units and pair of groups\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
 line, input fingerprints), then its header line; --no-provenance (or MM_NO_PROVENANCE=1) leaves \
 it out. Every column is described at \
@@ -135,6 +136,14 @@ pub struct CompareArgs {
     /// Fewest consecutive monomer pairs in a run
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Comparing")]
     exchange_min: u64,
+    /// Compare higher-order repeat (HOR) units too, as monomers are (PREFIX.compare_hors.tsv): each
+    /// HOR array's units of its period against every stretch of as many monomers elsewhere
+    #[arg(long, help_heading = "Comparing")]
+    hors: bool,
+    /// With --hors: a unit shares its type with another group when its nearest stretch there
+    /// differs at no more than this fraction of its positions
+    #[arg(long, default_value_t = 0.03, value_parser = crate::below_one, help_heading = "Comparing")]
+    hor_div: f64,
 }
 
 /// A file's name without directories and FASTA/compression extensions.
@@ -216,6 +225,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         private_add: a.private_add,
         replicates: a.replicates,
         seed: a.seed,
+        hors: a.hors.then(|| HorParams { shared_div: a.hor_div }),
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,
@@ -250,11 +260,24 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     for (suffix, write) in files {
         Out::create(&a.out, suffix, prov)?.write(|w| write(w, &r))?;
     }
+    if a.hors {
+        Out::create(&a.out, ".compare_hors.tsv", prov)?.write(|w| mmsat::compare::write_hors(w, &r))?;
+    }
     let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
     let analysed = r.families.iter().filter(|f| f.analysed).count();
     let calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
         .map(|k| (k.as_str(), r.pairs.iter().filter(|p| p.call == k).count()));
     let t = &r.timings;
+    let hor_calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
+        .map(|k| (k.as_str(), r.hors.iter().filter(|p| p.call == k).count()));
+    if a.hors {
+        step!(
+            "HOR units: {} pairs ({}); {:.1}s",
+            r.hors.len(),
+            hor_calls.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "),
+            t.hors_s
+        );
+    }
     let secs = t0.elapsed().as_secs_f64();
     step!(
         "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s; {secs:.1}s on {nt} threads",
@@ -289,10 +312,21 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         }));
         let groups = list(&mut r.groups.iter().map(|g| json_str(g)));
         let calls = list(&mut calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
+        // keys for --hors only, so that the line is otherwise as before
+        let (hor_out, hor_rows, hor_secs) = if a.hors {
+            let hc = list(&mut hor_calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
+            (
+                format!(",\"hors\":{}", path(".compare_hors.tsv")),
+                format!("\"hors\":{},\"hor_calls\":{{{hc}}},", r.hors.len()),
+                format!(",\"hors\":{:.1}", t.hors_s),
+            )
+        } else {
+            (String::new(), String::new(), String::new())
+        };
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\
-\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{}{hor_out}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},{hor_rows}\
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1}{hor_secs}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),
             path(".compare_members.tsv"),
