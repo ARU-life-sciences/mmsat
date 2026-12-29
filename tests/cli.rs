@@ -630,10 +630,16 @@ fn compare_writes_its_tables_and_calls_two_variants_separate() {
     let col = |name: &str| head.iter().position(|h| *h == name).unwrap();
     assert_eq!(rows.len(), 1, "{pairs}");
     assert_eq!((rows[0][col("group1")], rows[0][col("group2")], rows[0][col("call")]), ("cmpA", "cmpB", "separate"), "{pairs}");
-    for suf in [".compare_members.tsv", ".compare_groups.tsv", ".compare_arrays.tsv", ".compare_exchange.tsv"] {
+    for suf in [".compare_members.tsv", ".compare_groups.tsv", ".compare_arrays.tsv", ".compare_exchange.tsv", ".compare_assign.tsv", ".compare_sequences.tsv"] {
         assert!(read(suf).starts_with('#'), "{suf}");
     }
     assert_eq!(read(".compare_arrays.tsv").lines().count(), 7);
+    // two groups: four rows, X to X and to Y for each; six sequences, two rows each
+    assert!(read(".compare_assign.tsv").starts_with("#family\tgroup\tnearest_group\t"));
+    assert_eq!((read(".compare_assign.tsv").lines().count(), read(".compare_sequences.tsv").lines().count()), (5, 13));
+    let mut nwk = out.as_os_str().to_owned();
+    nwk.push(".compare_trees.nwk");
+    assert!(!std::path::Path::new(&nwk).exists(), "trees only with --trees");
     assert!(json.contains("\"command\":\"compare\"") && json.contains("\"separate\":1"), "{json}");
     assert_eq!(json_num(&json, "analysed"), 1);
     assert!(err.contains(" compare · started ") && err.contains(" analysed; ") && err.contains("\nmmsat done in "), "{err}");
@@ -646,13 +652,19 @@ fn compare_writes_its_tables_and_calls_two_variants_separate() {
     let groups = d.join("cmp_groups.tsv");
     std::fs::write(&groups, "# sequence\tgroup\na1\tcmpA\na2\tcmpA\na3\tcmpA\ncmpAB\tb1\tcmpB\nb2\tcmpB\nb3\tcmpB\n").unwrap();
     let out2 = d.join("cmp2");
-    let (code, _, err) = compare_run(&[both.to_str().unwrap(), "--groups", groups.to_str().unwrap(), "-o", out2.to_str().unwrap()]);
+    let (code, json2, err) = compare_run(&[both.to_str().unwrap(), "--groups", groups.to_str().unwrap(), "-o", out2.to_str().unwrap(), "--trees", "--json"]);
     assert_eq!(code, Some(0), "{err}");
     let mut p = out2.as_os_str().to_owned();
     p.push(".compare_pairs.tsv");
     let pairs2 = body(std::fs::read_to_string(p).unwrap());
     let cut = |s: &str| s.lines().map(|l| l.split('\t').take(13).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>();
     assert_eq!(cut(&pairs2), cut(&pairs));
+    // --trees: one Newick line for the family, its six sequences, no provenance line
+    let mut p = out2.as_os_str().to_owned();
+    p.push(".compare_trees.nwk");
+    let nwk = std::fs::read_to_string(p).unwrap();
+    assert!(nwk.starts_with('(') && nwk.ends_with(")X1;\n") && nwk.lines().count() == 1 && nwk.matches("'cmpAB:").count() == 6, "{nwk}");
+    assert!(json2.contains("compare_trees.nwk\"") && json_num(&json2, "trees") == 1, "{json2}");
 }
 
 #[test]

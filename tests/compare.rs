@@ -820,3 +820,181 @@ fn permutation_tests_over_replicates() {
         }
     }
 }
+
+/// The `compare_assign` row of groups `x` and `y` in the largest analysed
+/// family: where x's sampled monomers have their nearest relative.
+fn assign<'a>(c: &'a Comparison, x: &str, y: &str) -> &'a mmsat::compare::Assign {
+    let gi = |n: &str| c.groups.iter().position(|g| g == n).unwrap();
+    let fam = c.families.iter().position(|f| f.analysed).expect("an analysed family");
+    c.assign.iter().find(|a| a.family == fam && a.groups == [gi(x), gi(y)]).unwrap_or_else(|| panic!("no assign row {x} {y}"))
+}
+
+/// One pool: each group's monomers find their nearest relatives at home and
+/// away about as often as the monomers' numbers say (over seeds: a
+/// chromosome's monomers mostly go to the one chromosome nearest it, so one
+/// run swings); groups apart: at home.
+#[test]
+fn assign_one_pool_reads_as_expected_and_groups_apart_at_home() {
+    let (mut obs, mut exp, mut runs) = (0f64, 0f64, 0);
+    for seed in 0..3u64 {
+        let mut r = Rng(0x40_0021 + seed);
+        let (a, _) = variants(&mut r);
+        let ga = named("A", (0..6).map(|_| chromosome(&mut r, &a)).collect());
+        let gb = named("B", (0..6).map(|_| chromosome(&mut r, &a)).collect());
+        let c = compare(&[("A", ga), ("B", gb)]);
+        for x in ["A", "B"] {
+            let (home, away) = (assign(&c, x, x), assign(&c, x, if x == "A" { "B" } else { "A" }));
+            assert!(home.sampled > 100 && home.assigned == home.sampled, "{home:?}");
+            assert!((home.share + away.share - 1.0).abs() < 1e-9 && (home.expected + away.expected - 1.0).abs() < 1e-9, "{home:?} {away:?}");
+            // 5 other chromosomes at home, 6 away
+            assert!((home.expected - 5.0 / 11.0).abs() < 0.03, "{home:?}");
+            obs += home.share;
+            exp += home.expected;
+            runs += 1;
+        }
+    }
+    let (obs, exp) = (obs / runs as f64, exp / runs as f64);
+    assert!((obs - exp).abs() < 0.12, "home share {obs:.3} against {exp:.3}");
+
+    let mut r = Rng(0x40_0002);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", (0..4).map(|_| chromosome(&mut r, &b)).collect());
+    let c = compare(&[("A", ga), ("B", gb)]);
+    for x in ["A", "B"] {
+        let home = assign(&c, x, x);
+        assert!(home.share > 0.97 && home.ratio() > 2.0, "{home:?}");
+    }
+}
+
+/// With an outgroup, where a group's monomers find their relatives tells
+/// which group changed: after a complete takeover B reads as one pool with
+/// A and finds nothing of its own type in O (its progenitor); after a
+/// partial one B's monomers go to A (the donor) and to O (the remnant),
+/// while A's and O's stay apart.
+#[test]
+fn assign_with_an_outgroup_names_the_donor() {
+    let mut r = Rng(0x40_0004);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let go = named("O", (0..4).map(|_| chromosome(&mut r, &b)).collect());
+    let c = compare(&[("A", ga), ("B", gb), ("O", go)]);
+    let (ba, bo, oo) = (assign(&c, "B", "A"), assign(&c, "B", "O"), assign(&c, "O", "O"));
+    assert!(ba.share > 0.3 && bo.share < 0.02 && bo.expected > 0.25, "{ba:?} {bo:?}");
+    assert!(oo.share > 0.97, "{oo:?}");
+    // every row of a group sums to one, three rows per group
+    let fam = ba.family;
+    for x in 0..3 {
+        let rows: Vec<_> = c.assign.iter().filter(|s| s.family == fam && s.groups[0] == x).collect();
+        assert_eq!(rows.len(), 3);
+        assert!((rows.iter().map(|s| s.share).sum::<f64>() - 1.0).abs() < 1e-9, "{rows:?}");
+    }
+
+    let mut r = Rng(0x40_0003);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", (0..4).map(|_| chromosome(&mut r, &a)).collect());
+    let gb = named("B", vec![chromosome(&mut r, &a), chromosome(&mut r, &a), chromosome(&mut r, &a), chromosome(&mut r, &b), chromosome(&mut r, &b)]);
+    let go = named("O", (0..4).map(|_| chromosome(&mut r, &b)).collect());
+    let c = compare(&[("A", ga), ("B", gb), ("O", go)]);
+    let (ba, bo, ao, oa) = (assign(&c, "B", "A"), assign(&c, "B", "O"), assign(&c, "A", "O"), assign(&c, "O", "A"));
+    assert!(ba.share > 0.3 && bo.share > 0.08, "{ba:?} {bo:?}");
+    assert!(ao.share < 0.02 && oa.share < 0.02, "{ao:?} {oa:?}");
+}
+
+/// Six chromosomes per group, each of its own type (about 12% apart),
+/// chromosomes 1 and 2 of one type (as human chromosomes 13 and 21 share
+/// their alpha-satellite HOR); B's chromosome i the orthologue of A's (both
+/// drift 3% from the type).
+fn orthologues(seed: u64) -> (Vec<Sequence>, Vec<Sequence>) {
+    let mut r = Rng(seed);
+    let m = r.seq(UNIT);
+    let mut types: Vec<Vec<u8>> = (0..6).map(|_| r.subst(&m, 60)).collect();
+    types[1] = r.subst(&types[0], 10);
+    let ga = named("A", types.iter().map(|t| chromosome(&mut r, t)).collect());
+    let gb = named("B", types.iter().map(|t| chromosome(&mut r, t)).collect());
+    (ga, gb)
+}
+
+/// By sequence: a chromosome's nearest at home is the one sharing its type,
+/// and its nearest in the other group its orthologue; the same rows with or
+/// without replicates; and a tree that pairs orthologues.
+#[test]
+fn sequences_find_the_shared_chromosome_and_the_orthologue() {
+    let (ga, gb) = orthologues(0x40_0031);
+    let run = |reps: usize, trees: bool| {
+        let cp = CompareParams { replicates: reps, trees, ..CompareParams::default() };
+        let mut c = Comparer::new(Params::default(), cp);
+        c.add_sequences("A", &ga, |_| Some("A".to_string()));
+        c.add_sequences("B", &gb, |_| Some("B".to_string()));
+        c.finish()
+    };
+    let c = run(200, true);
+    let name = |input: usize, seq: usize| c.inputs[input].seq_names[seq].clone();
+    let fam = c.families.iter().position(|f| f.analysed).unwrap();
+    let row = |g: &str, seq: &str, to: &str| {
+        let gi = |n: &str| c.groups.iter().position(|x| x == n).unwrap();
+        c.sequences
+            .iter()
+            .find(|s| s.family == fam && s.group == gi(g) && name(s.input, s.seq) == seq && s.nearest_group == gi(to))
+            .unwrap_or_else(|| panic!("no row {g} {seq} {to}"))
+    };
+    for (g, o) in [("A", "B"), ("B", "A")] {
+        for i in 1..=6 {
+            let me = format!("{g}chr{i}");
+            let (home, away) = (row(g, &me, g), row(g, &me, o));
+            assert!(home.sampled >= 20 && home.found == home.sampled && away.found == away.sampled, "{home:?}");
+            // the orthologue (for chromosomes 1 and 2, the pair, all four about
+            // as near)
+            let ortho = |k: usize| away.top.get(k).map(|x| name(x.input, x.seq));
+            if i <= 2 {
+                let pair = [Some(format!("{o}chr1")), Some(format!("{o}chr2"))];
+                assert!(pair.contains(&ortho(0)) && pair.contains(&ortho(1)) && away.top[0].share + away.top[1].share > 0.95, "{me}: {away:?}");
+            } else {
+                assert!(ortho(0) == Some(format!("{o}chr{i}")) && away.top[0].share > 0.9, "{me}: {away:?}");
+            }
+            if i <= 2 {
+                // the chromosome sharing its type, at home
+                let pair = format!("{g}chr{}", 3 - i);
+                assert!(name(home.top[0].input, home.top[0].seq) == pair && home.top[0].share > 0.9, "{me}: {home:?}");
+                assert!(home.nn < 0.15, "{home:?}");
+            } else {
+                // nothing near at home: its nearest are in the other group
+                assert!(away.share > 0.9 && home.nn > away.nn + 0.04, "{me}: {home:?} {away:?}");
+            }
+            assert!(home.top.len() <= 3 && home.sequences >= home.top.len(), "{home:?}");
+        }
+    }
+    // the same rows without replicates (another way to the same sequences)
+    let text = |c: &Comparison| {
+        let (mut a, mut s) = (Vec::new(), Vec::new());
+        mmsat::compare::write_assign(&mut a, c).unwrap();
+        mmsat::compare::write_sequences(&mut s, c).unwrap();
+        (String::from_utf8(a).unwrap(), String::from_utf8(s).unwrap())
+    };
+    let c0 = run(0, false);
+    assert_eq!(text(&c), text(&c0));
+    assert!(c0.trees.is_empty() && c.trees.len() == 1);
+    // the tree: each orthologous pair of chromosomes 3 to 6 is a cherry
+    let t = &c.trees[0];
+    let n = t.leaves.len();
+    assert_eq!(n, 12);
+    let leaf = |v: usize| (v < n).then(|| name(t.leaves[v].0, t.leaves[v].1));
+    let mut cherries: Vec<(String, String)> = t.joins.iter().filter_map(|j| Some((leaf(j.0)?, leaf(j.1)?))).collect();
+    for x in 0..3 {
+        for y in x + 1..3 {
+            if let (Some(p), Some(q)) = (leaf(t.root[x].0), leaf(t.root[y].0)) {
+                cherries.push((p, q));
+            }
+        }
+    }
+    for i in 3..=6 {
+        let (p, q) = (format!("Achr{i}"), format!("Bchr{i}"));
+        assert!(cherries.iter().any(|c| (c.0 == p && c.1 == q) || (c.0 == q && c.1 == p)), "{i}: {cherries:?}");
+    }
+    let mut nwk = Vec::new();
+    mmsat::compare::write_trees(&mut nwk, &c).unwrap();
+    let nwk = String::from_utf8(nwk).unwrap();
+    assert!(nwk.starts_with('(') && nwk.ends_with(&format!(")X{};\n", fam + 1)) && nwk.contains("'A:Achr3'"), "{nwk}");
+    assert_eq!(nwk.matches('\'').count(), 24);
+}
