@@ -92,7 +92,7 @@ leaves it out.
 | `PREFIX.superfamilies.tsv` | family that is a multiple or fraction of a larger one (HOR unit, half monomer) | `--superfamilies` |
 | `PREFIX.mask.bed` | stretch of arrays of at least N bp, merged | `--mask-min N` |
 | `PREFIX.dat`, `PREFIX.rm.out` | array, in TRF's and RepeatMasker's layouts (no provenance line) | `--trf`, `--rm-out` |
-| `PREFIX.compare_*.tsv` | six tables, from families across inputs to pairs of groups with their calls | `compare` |
+| `PREFIX.compare_*.tsv` | nine tables (ten with `--hors`), from families across inputs to pairs of groups with their calls, tests and nearest relatives | `compare` |
 
 stderr is the run log (`-q`, `-v`, `-vv`, `--log FILE`).
 Exit status 0 means success, 1 an error, 2 bad arguments.
