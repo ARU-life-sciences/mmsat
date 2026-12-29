@@ -5,7 +5,7 @@ use crate::{Out, json_str, run_logged, threads, with_suffix};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use mmio::log::{LogArgs, step};
-use mmsat::compare::{Call, CompareParams, Comparer, InputMeta, SavedRun};
+use mmsat::compare::{Call, CompareParams, Comparer, HorParams, InputMeta, SavedRun};
 use mmsat::{HorPairParams, Params};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -45,7 +45,8 @@ PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs 
 PREFIX.compare_tests.tsv     one row per analysed family and pair of groups: p-values, site classes\n  \
 PREFIX.compare_assign.tsv    one row per analysed family and pair of groups X, Y (Y may be X): X's monomers nearest Y\n  \
 PREFIX.compare_sequences.tsv one row per analysed family, sequence and group: where its monomers' nearest relatives are\n  \
-PREFIX.compare_trees.nwk     with --trees, one line per analysed family: a tree of its sequences (Newick)\n\n\
+PREFIX.compare_trees.nwk     with --trees, one line per analysed family: a tree of its sequences (Newick)\n  \
+PREFIX.compare_hors.tsv      (--hors) one row per analysed family with HOR units and pair of groups\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
 line, input fingerprints), then its header line; --no-provenance (or MM_NO_PROVENANCE=1) leaves \
 it out. Every column is described at \
@@ -170,6 +171,14 @@ pub struct CompareArgs {
     /// neighbour-joining tree of its sequences from d_xy between them (Newick, one line each)
     #[arg(long, help_heading = "Comparing")]
     trees: bool,
+    /// Compare higher-order repeat (HOR) units too, as monomers are (PREFIX.compare_hors.tsv): each
+    /// HOR array's units of its period against every stretch of as many monomers elsewhere
+    #[arg(long, help_heading = "Comparing")]
+    hors: bool,
+    /// With --hors: a unit shares its type with another group when its nearest stretch there
+    /// differs at no more than this fraction of its positions
+    #[arg(long, default_value_t = 0.03, value_parser = crate::below_one, help_heading = "Comparing")]
+    hor_div: f64,
 }
 
 /// A file's name without directories and FASTA/compression extensions (`mmsat find --save-run`
@@ -271,6 +280,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         permutations: a.permutations as usize,
         site_freq: a.site_freq,
         trees: a.trees,
+        hors: a.hors.then(|| HorParams { shared_div: a.hor_div }),
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,
@@ -356,11 +366,24 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         // Newick, which has no comment line: no provenance
         Out::create_foreign(&a.out, ".compare_trees.nwk")?.write(|w| mmsat::compare::write_trees(w, &r))?;
     }
+    if a.hors {
+        Out::create(&a.out, ".compare_hors.tsv", prov)?.write(|w| mmsat::compare::write_hors(w, &r))?;
+    }
     let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
     let analysed = r.families.iter().filter(|f| f.analysed).count();
     let calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
         .map(|k| (k.as_str(), r.pairs.iter().filter(|p| p.call == k).count()));
     let t = &r.timings;
+    let hor_calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
+        .map(|k| (k.as_str(), r.hors.iter().filter(|p| p.call == k).count()));
+    if a.hors {
+        step!(
+            "HOR units: {} pairs ({}); {:.1}s",
+            r.hors.len(),
+            hor_calls.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", "),
+            t.hors_s
+        );
+    }
     let secs = t0.elapsed().as_secs_f64();
     step!(
         "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s, tests {:.1}s, assign {:.1}s; {secs:.1}s on {nt} threads",
@@ -398,10 +421,21 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         let groups = list(&mut r.groups.iter().map(|g| json_str(g)));
         let trees = if a.trees { format!(",\"trees\":{}", path(".compare_trees.nwk")) } else { String::new() };
         let calls = list(&mut calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
+        // keys for --hors only, so that the line is otherwise as before
+        let (hor_out, hor_rows, hor_secs) = if a.hors {
+            let hc = list(&mut hor_calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
+            (
+                format!(",\"hors\":{}", path(".compare_hors.tsv")),
+                format!("\"hors\":{},\"hor_calls\":{{{hc}}},", r.hors.len()),
+                format!(",\"hors\":{:.1}", t.hors_s),
+            )
+        } else {
+            (String::new(), String::new(), String::new())
+        };
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},\
-\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}\
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}{hor_secs}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),
             path(".compare_members.tsv"),

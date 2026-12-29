@@ -635,6 +635,7 @@ mod tests {
                     consensus_identity: 1.0,
                     detector: Detector::Satellite,
                     multiple: Multiple::Times(1),
+                    hor_period: 0,
                 });
             }
             present.push((k, g0, set.len()));

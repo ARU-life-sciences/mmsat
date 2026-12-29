@@ -182,6 +182,9 @@ pub use perm::{PairTests, SiteClasses, TESTS_HEADER, write_tests};
 #[path = "compare_assign.rs"]
 mod assign;
 pub use assign::{ASSIGN_HEADER, Assign, Neighbour, SEQUENCES_HEADER, SeqNeighbours, Tree, write_assign, write_sequences, write_trees};
+#[path = "compare_hors.rs"]
+mod hors;
+pub use hors::{HORS_HEADER, HorParams, HorStats, write_hors};
 
 /// Settings for [`Comparer`] beyond the engine's ([`Params`]).
 #[derive(Clone, Debug)]
@@ -240,6 +243,10 @@ pub struct CompareParams {
     /// A neighbour-joining tree of each analysed family's sequences, from
     /// d_xy between them ([`assign`]; default false).
     pub trees: bool,
+    /// HOR units compared between groups as monomers are
+    /// ([`HorParams`], [`Comparison::hors`]); `None` (the default) skips
+    /// them.
+    pub hors: Option<HorParams>,
 }
 
 impl Default for CompareParams {
@@ -260,6 +267,7 @@ impl Default for CompareParams {
             permutations: 999,
             site_freq: 0.1,
             trees: false,
+            hors: None,
         }
     }
 }
@@ -403,6 +411,9 @@ pub struct CrossArray {
     /// Its family's unit against the shared consensus
     /// ([`Member::multiple`]).
     pub multiple: Multiple,
+    /// Its higher-order repeat period in monomers of the shared consensus,
+    /// from `find`'s HOR call and its multiple; 0 without one ([`HorStats`]).
+    pub hor_period: usize,
 }
 
 /// An analysed family in one group.
@@ -615,6 +626,8 @@ pub struct CompareTimings {
     /// Where each monomer's nearest relative lives, by group and by
     /// sequence, and the trees.
     pub assign_s: f64,
+    /// HOR units ([`CompareParams::hors`]).
+    pub hors_s: f64,
 }
 
 /// Everything [`Comparer::finish`] found.
@@ -652,6 +665,10 @@ pub struct Comparison {
     /// With [`CompareParams::trees`]: each analysed family's tree of its
     /// sequences (three or more), by family.
     pub trees: Vec<Tree>,
+    /// With [`CompareParams::hors`]: each analysed family with HOR units and
+    /// pair of groups that both have it, by family, then first group, then
+    /// second.
+    pub hors: Vec<HorStats>,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -869,6 +886,15 @@ impl Comparer {
         if timing {
             eprintln!("compare: tests {:.2}s{}", t.tests_s, mem());
         }
+        let t6 = Instant::now();
+        let hors: Vec<HorStats> = match &cp.hors {
+            Some(hp) => works.par_iter().with_max_len(1).map(|w| hors::compare(w, &cp, hp)).collect::<Vec<_>>().into_iter().flatten().collect(),
+            None => Vec::new(),
+        };
+        t.hors_s = t6.elapsed().as_secs_f64();
+        if timing && cp.hors.is_some() {
+            eprintln!("compare: HOR units {:.2}s, {} pairs{}", t.hors_s, hors.len(), mem());
+        }
 
         let mut out = Comparison {
             inputs: inputs.into_iter().map(|x| x.info).collect(),
@@ -882,6 +908,7 @@ impl Comparer {
             assign: Vec::new(),
             sequences: Vec::new(),
             trees: Vec::new(),
+            hors,
             timings: t,
         };
         for mut w in works {
@@ -2118,6 +2145,7 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
                 consensus_identity: d.consensus_identity,
                 detector: a.detector,
                 multiple: x.6,
+                hor_period: hors::period(a, x.6),
             }
         })
         .collect();

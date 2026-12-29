@@ -5,7 +5,7 @@
 //! takeover told apart by a third group; one input split into groups; the
 //! support of calls.
 
-use mmsat::compare::{Call, CompareParams, Comparer, Comparison, Multiple};
+use mmsat::compare::{Call, CompareParams, Comparer, Comparison, HorParams, Multiple};
 use mmsat::{Params, Sequence};
 
 struct Rng(u64);
@@ -997,4 +997,74 @@ fn sequences_find_the_shared_chromosome_and_the_orthologue() {
     let nwk = String::from_utf8(nwk).unwrap();
     assert!(nwk.starts_with('(') && nwk.ends_with(&format!(")X{};\n", fam + 1)) && nwk.contains("'A:Achr3'"), "{nwk}");
     assert_eq!(nwk.matches('\'').count(), 24);
+}
+
+/// HOR units (`--hors`): two groups whose HORs are built from the same
+/// monomer types in different orders are not apart at the monomer level and
+/// apart at the HOR level; two groups drawing their HORs from one pool are
+/// one pool at both. The HOR table adds rows and changes nothing else, on
+/// any thread count.
+#[test]
+fn hor_units_tell_the_order_of_shared_monomer_types() {
+    let mut r = Rng(0x40_0031);
+    let m = r.seq(UNIT);
+    // six monomer types 5% from m (about 10% apart), so that `find` calls
+    // the arrays at the monomer and reads the HOR from their order
+    let types: Vec<Vec<u8>> = (0..6).map(|_| r.subst(&m, 50)).collect();
+    let order = |o: &[usize]| -> Vec<Vec<u8>> { o.iter().map(|&i| types[i].clone()).collect() };
+    let (oa, ob) = (order(&[0, 1, 2, 3, 4, 5]), order(&[0, 2, 4, 1, 5, 3]));
+    // each chromosome's HOR 2% from its order's, its copies 1% from that
+    let chrom = |r: &mut Rng, o: &[Vec<u8>]| {
+        let own: Vec<Vec<u8>> = o.iter().map(|t| r.subst(t, 20)).collect();
+        hor_chromosome(r, &own, 30)
+    };
+    let hp = CompareParams { hors: Some(HorParams::default()), exchange: None, ..CompareParams::default() };
+    let run = |cp: &CompareParams, ga: &[Sequence], gb: &[Sequence]| {
+        let mut c = Comparer::new(Params::default(), cp.clone());
+        c.add_sequences("A", ga, |_| Some("A".to_string()));
+        c.add_sequences("B", gb, |_| Some("B".to_string()));
+        c.finish()
+    };
+    let hor_table = |c: &Comparison| {
+        let mut v = Vec::new();
+        mmsat::compare::write_hors(&mut v, c).unwrap();
+        String::from_utf8(v).unwrap()
+    };
+    // apart: the same types, each group's own order
+    let ga = named("A", (0..4).map(|_| chrom(&mut r, &oa)).collect());
+    let gb = named("B", (0..4).map(|_| chrom(&mut r, &ob)).collect());
+    let c = run(&hp, &ga, &gb);
+    assert!(c.families[0].analysed && (165..=177).contains(&c.families[0].consensus.len()), "{}", c.families[0].consensus.len());
+    let hors: Vec<&mmsat::compare::HorStats> = c.hors.iter().filter(|h| h.family == 0).collect();
+    assert_eq!(hors.len(), 1, "{}", hor_table(&c));
+    let h = hors[0];
+    assert_eq!(h.period, [6, 6], "{}", hor_table(&c));
+    assert!(h.units.iter().all(|&u| u >= 100), "{}", hor_table(&c));
+    assert_eq!(h.call, Call::Separate, "{}", hor_table(&c));
+    assert!(h.shared.iter().all(|&s| s < 0.1), "{}", hor_table(&c));
+    // monomers cut where the shared consensus starts span two neighbouring
+    // types, so they carry some of the order too, but are not apart
+    let p = pair(&c, "A", "B");
+    assert_ne!(p.call, Call::Separate, "monomers: private {:?}", p.private);
+    assert!(p.private.iter().zip(&h.private).all(|(m, u)| m + 0.3 < *u), "monomers {:?}, units {:?}", p.private, h.private);
+    // the HOR table changes nothing else, whatever the threads
+    let off = run(&CompareParams { hors: None, ..hp.clone() }, &ga, &gb);
+    assert!(off.hors.is_empty());
+    assert_eq!(tables(&off), tables(&c));
+    let on = |n: usize| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| hor_table(&run(&hp, &ga, &gb)));
+    assert_eq!(on(1), hor_table(&c));
+    assert_eq!(on(3), hor_table(&c));
+    // one pool: both orders on the chromosomes of both groups
+    let pool = [&oa, &ob];
+    let ga = named("A", (0..4).map(|i| chrom(&mut r, pool[i % 2])).collect());
+    let gb = named("B", (0..4).map(|i| chrom(&mut r, pool[i % 2])).collect());
+    let c = run(&hp, &ga, &gb);
+    let h = c.hors.iter().find(|h| h.family == 0).expect("HOR units");
+    assert_eq!(h.call, Call::Homogenised, "{}", hor_table(&c));
+    // chromosomes 4% apart and copies 1% from them: their units' nearest
+    // relatives are about 5% away, at home and in the other group alike
+    assert!((0..2).all(|i| h.nn_between[i] < 1.1 * h.nn_within[i] && h.nn_between[i] < 0.06), "{}", hor_table(&c));
+    let wide = run(&CompareParams { hors: Some(HorParams { shared_div: 0.08 }), ..hp.clone() }, &ga, &gb);
+    let h = wide.hors.iter().find(|h| h.family == 0).expect("HOR units");
+    assert!(h.shared.iter().all(|&s| s > 0.9), "{}", hor_table(&wide));
 }
