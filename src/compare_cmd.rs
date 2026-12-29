@@ -23,7 +23,10 @@ k copies of 1/k give one) and compares the groups: diversity within each (betwee
 between them (d_xy, net divergence, F_ST), each group's consensus, nearest relatives at home and in \
 the other group, a call (homogenised, separate, takeover, partial or few) with its support (the share \
 of --replicates bootstrap replicates, each drawing every group's sequences again, that call it again) \
-and runs of monomers copied between the groups recently (exchange).\n\n\
+and runs of monomers copied between the groups recently (exchange); and per pair, permutation tests \
+(--permutations relabellings of the sequences between the two groups: is F_ST, or are the private \
+shares, more than chance gives?) and site classes (monomorphic, shared, private, partly fixed or \
+fixed at each position).\n\n\
 Groups: each input is one group, named after its file (or --names); or, with --groups, a TSV maps \
 sequences to groups (sequence<TAB>group, or input<TAB>sequence<TAB>group) and sequences not in it \
 are left out.\n\n\
@@ -38,7 +41,8 @@ PREFIX.compare_members.tsv   one row per input family: the family across inputs 
 PREFIX.compare_groups.tsv    one row per analysed family and group: diversity, consensus\n  \
 PREFIX.compare_pairs.tsv     one row per analysed family and pair of groups: divergence, call\n  \
 PREFIX.compare_arrays.tsv    one row per array of an analysed family, on the shared consensus\n  \
-PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n\n\
+PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n  \
+PREFIX.compare_tests.tsv     one row per analysed family and pair of groups: p-values, site classes\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
 line, input fingerprints), then its header line; --no-provenance (or MM_NO_PROVENANCE=1) leaves \
 it out. Every column is described at \
@@ -141,6 +145,15 @@ pub struct CompareArgs {
     /// Seed of the replicates' draws
     #[arg(long, default_value_t = 1, help_heading = "Comparing")]
     seed: u64,
+    /// Relabellings of each pair's sequences between its two groups for the permutation tests:
+    /// every one when there are no more, else this many drawn at random (0: none, and the p
+    /// columns read NA)
+    #[arg(long, default_value_t = 999, value_parser = clap::value_parser!(u64).range(0..=999_999), help_heading = "Comparing")]
+    permutations: u64,
+    /// Lowest frequency (each sequence weighed alike) at which a symbol is present in a group,
+    /// for the site classes (above 0, at most 0.2)
+    #[arg(long, default_value_t = 0.1, value_parser = site_freq, help_heading = "Comparing")]
+    site_freq: f64,
     /// Skip the runs of monomers copied between groups
     #[arg(long, help_heading = "Comparing")]
     no_exchange: bool,
@@ -167,6 +180,15 @@ pub(crate) fn stem(p: &Path) -> String {
         }
     }
     s
+}
+
+/// `--site-freq`: above 0 and at most 0.2 (so that a position's commonest
+/// symbol, at a fifth or more, is always present).
+fn site_freq(s: &str) -> std::result::Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(x) if x > 0.0 && x <= 0.2 => Ok(x),
+        _ => Err(format!("{s}: expected a number above 0 and at most 0.2")),
+    }
 }
 
 /// Groups by (input or "", sequence).
@@ -239,6 +261,8 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         private_add: a.private_add,
         replicates: a.replicates,
         seed: a.seed,
+        permutations: a.permutations as usize,
+        site_freq: a.site_freq,
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,
@@ -306,13 +330,14 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     }
     let r = c.finish();
     type Writer = fn(&mut std::io::BufWriter<std::fs::File>, &mmsat::compare::Comparison) -> std::io::Result<()>;
-    let files: [(&str, Writer); 6] = [
+    let files: [(&str, Writer); 7] = [
         (".compare_families.tsv", mmsat::compare::write_families),
         (".compare_members.tsv", mmsat::compare::write_members),
         (".compare_groups.tsv", mmsat::compare::write_groups),
         (".compare_pairs.tsv", mmsat::compare::write_pairs),
         (".compare_arrays.tsv", mmsat::compare::write_arrays),
         (".compare_exchange.tsv", mmsat::compare::write_exchange),
+        (".compare_tests.tsv", mmsat::compare::write_tests),
     ];
     for (suffix, write) in files {
         Out::create(&a.out, suffix, prov)?.write(|w| write(w, &r))?;
@@ -324,7 +349,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     let t = &r.timings;
     let secs = t0.elapsed().as_secs_f64();
     step!(
-        "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s; {secs:.1}s on {nt} threads",
+        "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s, tests {:.1}s; {secs:.1}s on {nt} threads",
         r.inputs.len(),
         r.groups.len(),
         r.families.len(),
@@ -337,6 +362,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         t.stats_s,
         t.nearest_s,
         t.exchange_s,
+        t.tests_s,
     );
     if a.json {
         let path = |suffix: &str| json_str(&with_suffix(&a.out, suffix).to_string_lossy());
@@ -357,9 +383,9 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         let groups = list(&mut r.groups.iter().map(|g| json_str(g)));
         let calls = list(&mut calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{}}},\
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{}}},\
 \"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\
-\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),
             path(".compare_members.tsv"),
@@ -367,6 +393,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             path(".compare_pairs.tsv"),
             path(".compare_arrays.tsv"),
             path(".compare_exchange.tsv"),
+            path(".compare_tests.tsv"),
             r.families.len(),
             r.pairs.len(),
             r.exchange.len(),
@@ -376,6 +403,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             t.stats_s,
             t.nearest_s,
             t.exchange_s,
+            t.tests_s,
         );
     }
     Ok(())
