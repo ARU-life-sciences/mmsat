@@ -33,7 +33,10 @@ PREFIX.compare_members.tsv   one row per input family: the family across inputs 
 PREFIX.compare_groups.tsv    one row per analysed family and group: diversity, consensus\n  \
 PREFIX.compare_pairs.tsv     one row per analysed family and pair of groups: divergence, call\n  \
 PREFIX.compare_arrays.tsv    one row per array of an analysed family, on the shared consensus\n  \
-PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n\n\
+PREFIX.compare_exchange.tsv  one row per pair of arrays of two groups with runs between them\n  \
+PREFIX.compare_assign.tsv    one row per analysed family and pair of groups X, Y (Y may be X): X's monomers nearest Y\n  \
+PREFIX.compare_sequences.tsv one row per analysed family, sequence and group: where its monomers' nearest relatives are\n  \
+PREFIX.compare_trees.nwk     with --trees, one line per analysed family: a tree of its sequences (Newick)\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
 line, input fingerprints), then its header line; --no-provenance (or MM_NO_PROVENANCE=1) leaves \
 it out. Every column is described at \
@@ -135,6 +138,10 @@ pub struct CompareArgs {
     /// Fewest consecutive monomer pairs in a run
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Comparing")]
     exchange_min: u64,
+    /// Also write PREFIX.compare_trees.nwk: per analysed family of three sequences or more, a
+    /// neighbour-joining tree of its sequences from d_xy between them (Newick, one line each)
+    #[arg(long, help_heading = "Comparing")]
+    trees: bool,
 }
 
 /// A file's name without directories and FASTA/compression extensions.
@@ -216,6 +223,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         private_add: a.private_add,
         replicates: a.replicates,
         seed: a.seed,
+        trees: a.trees,
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,
@@ -239,16 +247,22 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     }
     let r = c.finish();
     type Writer = fn(&mut std::io::BufWriter<std::fs::File>, &mmsat::compare::Comparison) -> std::io::Result<()>;
-    let files: [(&str, Writer); 6] = [
+    let files: [(&str, Writer); 8] = [
         (".compare_families.tsv", mmsat::compare::write_families),
         (".compare_members.tsv", mmsat::compare::write_members),
         (".compare_groups.tsv", mmsat::compare::write_groups),
         (".compare_pairs.tsv", mmsat::compare::write_pairs),
         (".compare_arrays.tsv", mmsat::compare::write_arrays),
         (".compare_exchange.tsv", mmsat::compare::write_exchange),
+        (".compare_assign.tsv", mmsat::compare::write_assign),
+        (".compare_sequences.tsv", mmsat::compare::write_sequences),
     ];
     for (suffix, write) in files {
         Out::create(&a.out, suffix, prov)?.write(|w| write(w, &r))?;
+    }
+    if a.trees {
+        // Newick, which has no comment line: no provenance
+        Out::create_foreign(&a.out, ".compare_trees.nwk")?.write(|w| mmsat::compare::write_trees(w, &r))?;
     }
     let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
     let analysed = r.families.iter().filter(|f| f.analysed).count();
@@ -257,7 +271,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     let t = &r.timings;
     let secs = t0.elapsed().as_secs_f64();
     step!(
-        "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s; {secs:.1}s on {nt} threads",
+        "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s, assign {:.1}s; {secs:.1}s on {nt} threads",
         r.inputs.len(),
         r.groups.len(),
         r.families.len(),
@@ -270,6 +284,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         t.stats_s,
         t.nearest_s,
         t.exchange_s,
+        t.assign_s,
     );
     if a.json {
         let path = |suffix: &str| json_str(&with_suffix(&a.out, suffix).to_string_lossy());
@@ -288,11 +303,12 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             )
         }));
         let groups = list(&mut r.groups.iter().map(|g| json_str(g)));
+        let trees = if a.trees { format!(",\"trees\":{}", path(".compare_trees.nwk")) } else { String::new() };
         let calls = list(&mut calls.iter().map(|(k, n)| format!("\"{k}\":{n}")));
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\
-\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"assign\":{},\"sequences\":{}{trees}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},\
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"assign\":{:.1}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),
             path(".compare_members.tsv"),
@@ -300,15 +316,21 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             path(".compare_pairs.tsv"),
             path(".compare_arrays.tsv"),
             path(".compare_exchange.tsv"),
+            path(".compare_assign.tsv"),
+            path(".compare_sequences.tsv"),
             r.families.len(),
             r.pairs.len(),
             r.exchange.len(),
+            r.assign.len(),
+            r.sequences.len(),
+            r.trees.len(),
             t.find_s,
             t.match_s,
             t.project_s,
             t.stats_s,
             t.nearest_s,
             t.exchange_s,
+            t.assign_s,
         );
     }
     Ok(())

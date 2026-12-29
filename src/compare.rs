@@ -175,6 +175,10 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Instant;
 
+#[path = "compare_assign.rs"]
+mod assign;
+pub use assign::{ASSIGN_HEADER, Assign, Neighbour, SEQUENCES_HEADER, SeqNeighbours, Tree, write_assign, write_sequences, write_trees};
+
 /// Settings for [`Comparer`] beyond the engine's ([`Params`]).
 #[derive(Clone, Debug)]
 pub struct CompareParams {
@@ -221,6 +225,9 @@ pub struct CompareParams {
     /// Seed of the replicates' draws (default 1); with the family's index
     /// it fixes each family's draws, whatever the threads.
     pub seed: u64,
+    /// A neighbour-joining tree of each analysed family's sequences, from
+    /// d_xy between them ([`assign`]; default false).
+    pub trees: bool,
 }
 
 impl Default for CompareParams {
@@ -238,6 +245,7 @@ impl Default for CompareParams {
             exchange: Some(HorPairParams::default()),
             replicates: 200,
             seed: 1,
+            trees: false,
         }
     }
 }
@@ -588,6 +596,9 @@ pub struct CompareTimings {
     pub nearest_s: f64,
     /// Runs between groups.
     pub exchange_s: f64,
+    /// Where each monomer's nearest relative lives, by group and by
+    /// sequence, and the trees.
+    pub assign_s: f64,
 }
 
 /// Everything [`Comparer::finish`] found.
@@ -611,6 +622,17 @@ pub struct Comparison {
     /// Array pairs with runs between groups, by family, then first array,
     /// then second.
     pub exchange: Vec<Exchange>,
+    /// Each analysed family and pair (X, Y) of its groups, Y possibly X:
+    /// where X's sampled monomers have their nearest relative, by family,
+    /// then X, then Y.
+    pub assign: Vec<Assign>,
+    /// Each analysed family, sequence with sampled monomers and group with
+    /// relatives of them, by family, then the sequence (in the order of
+    /// `arrays`), then the group.
+    pub sequences: Vec<SeqNeighbours>,
+    /// With [`CompareParams::trees`]: each analysed family's tree of its
+    /// sequences (three or more), by family.
+    pub trees: Vec<Tree>,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -856,6 +878,9 @@ impl Comparer {
             works.par_iter_mut().with_max_len(1).for_each(|w| w.exchange(hp));
         }
         t.exchange_s = t5.elapsed().as_secs_f64();
+        let t6 = Instant::now();
+        works.par_iter_mut().with_max_len(1).for_each(|w| w.assign(cp.trees));
+        t.assign_s = t6.elapsed().as_secs_f64();
         if timing {
             eprintln!(
                 "compare: stats {:.2}s, nearest {:.2}s, exchange {:.2}s{}",
@@ -864,6 +889,7 @@ impl Comparer {
                 t.exchange_s,
                 mem()
             );
+            eprintln!("compare: assign {:.2}s{}", t.assign_s, mem());
         }
 
         let mut out = Comparison {
@@ -874,6 +900,9 @@ impl Comparer {
             pairs: Vec::new(),
             arrays: Vec::new(),
             exchange: Vec::new(),
+            assign: Vec::new(),
+            sequences: Vec::new(),
+            trees: Vec::new(),
             timings: t,
         };
         for mut w in works {
@@ -892,6 +921,7 @@ impl Comparer {
             out.arrays.append(&mut w.arrays);
             out.group_stats.append(&mut w.gstats);
             out.pairs.append(&mut w.pairs);
+            assign::collect(&mut out, &mut w.assign);
         }
         out
     }
@@ -1948,6 +1978,8 @@ struct FamWork {
     gstats: Vec<GroupStats>,
     pairs: Vec<PairStats>,
     exch: Vec<Exchange>,
+    /// nearest relatives by sequence, then the rows of [`assign`]
+    assign: assign::Work,
 }
 
 /// An array's copies on the shared consensus `cons`, its family's unit
@@ -2126,6 +2158,7 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         gstats: Vec::new(),
         pairs: Vec::new(),
         exch: Vec::new(),
+        assign: assign::Work::default(),
     }
 }
 
@@ -2404,18 +2437,17 @@ impl FamWork {
                     let me = off[k] + self.seqs[k].partition_point(|r| r.1 <= q);
                     if reps == 0 {
                         // no replicates: each group's nearest in one pass over
-                        // all its sequences, which stops each comparison once
-                        // it is over the fewest so far
-                        let (a, b) = self.seqs[k][me - off[k]];
-                        let d: Vec<u32> = (0..np).map(|h| self.set.nearest(q, &self.eligible[h], if h == k { a..b } else { 0..0 })).collect();
-                        res.push((i, k, d, (elig[me].1 - elig[me].0) as u32));
+                        // its sequences, which stops each comparison once it is
+                        // over the fewest so far, and the sequences at it
+                        let (d, at) = self.nearest_seqs(q, me, &off, &elig);
+                        res.push((i, k, d, (elig[me].1 - elig[me].0) as u32, at));
                         return (res, tally, near, bounds);
                     }
                     self.per_sequence(q, me, &off, &elig, &mut near, &mut bounds);
                     // the nearest of all sequences of a group comes first, and
                     // is exact
                     let d: Vec<u32> = (0..np).map(|h| near[bounds[h]..bounds[h + 1]].first().map_or(u32::MAX, |x| x.0)).collect();
-                    res.push((i, k, d, (elig[me].1 - elig[me].0) as u32));
+                    res.push((i, k, d, (elig[me].1 - elig[me].0) as u32, assign::Near::from_list(me, &near, &bounds)));
                     for r in 0..reps {
                         let c = &counts[r * ns..(r + 1) * ns];
                         let w = c[me];
@@ -2447,7 +2479,7 @@ impl FamWork {
                 },
             );
         res.sort_unstable_by_key(|r| r.0);
-        let res: Vec<(usize, Vec<u32>, u32)> = res.into_iter().map(|(_, k, d, e)| (k, d, e)).collect();
+        let (res, at): (Vec<(usize, Vec<u32>, u32)>, Vec<assign::Near>) = res.into_iter().map(|(_, k, d, e, at)| ((k, d, e), at)).unzip();
         for a in 0..np {
             for b in a + 1..np {
                 let pi = self.pair_index(a, b);
@@ -2483,6 +2515,7 @@ impl FamWork {
         if reps > 0 {
             self.support(reps, &counts, &off, &elig, &tally);
         }
+        self.assign = assign::Work::new(res, at, off, elig);
     }
 
     /// Monomer `q`'s fewest differences (at positions known in both) to each
@@ -3094,6 +3127,7 @@ mod tests {
             gstats: Vec::new(),
             pairs: Vec::new(),
             exch: Vec::new(),
+            assign: assign::Work::default(),
         };
         w.site_stats();
         w
