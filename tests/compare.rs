@@ -3,9 +3,11 @@
 //! kept apart (separate), or of one group's type in both with a remnant of
 //! the other's (takeover); a family in one group only; a complete
 //! takeover told apart by a third group; one input split into groups; the
-//! support of calls.
+//! support of calls; traces of a family where a group has no arrays of it
+//! (planted copies found and counted, random sequence at the null's rate).
 
 use mmsat::compare::{Call, CompareParams, Comparer, Comparison, Multiple};
+use mmsat::compare_traces::{TraceParams, TraceRow, Tracer, Traces};
 use mmsat::{Params, Sequence};
 
 struct Rng(u64);
@@ -607,4 +609,253 @@ fn hor_arrays_join_their_monomer_family_at_their_multiple() {
         pool.install(|| tables(&run(&cp, &[("A", &ga), ("B", &gb)])))
     };
     assert_eq!(on(1), on(4));
+}
+
+// ---------------------------------------------------------------------
+// Traces of the families a group has no arrays of (--traces)
+
+/// Reverse complement of ASCII bases.
+fn rc(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect()
+}
+
+/// `s` with each (position in `s`, bases) inserted.
+fn plant(s: &[u8], ins: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut ins: Vec<&(usize, Vec<u8>)> = ins.iter().collect();
+    ins.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let mut out = s.to_vec();
+    for (at, b) in ins {
+        out.splice(*at..*at, b.iter().copied());
+    }
+    out
+}
+
+fn rotation(s: &[u8], k: usize) -> Vec<u8> {
+    s[k..].iter().chain(&s[..k]).copied().collect()
+}
+
+/// Compares the groups (name, sequences), one input each, keeping the
+/// arrays' places, then looks for traces reading `again` (each input's
+/// sequences, named as in the first read).
+fn traced(groups: &[(&str, Vec<Sequence>)], again: &[Vec<Sequence>], tp: TraceParams) -> (Comparison, Traces) {
+    let mut c = Comparer::new(Params::default(), CompareParams::default());
+    c.keep_array_spans();
+    for (name, seqs) in groups {
+        let g = name.to_string();
+        c.add_sequences(name, seqs, |_| Some(g.clone()));
+    }
+    let spans = c.take_array_spans();
+    let r = c.finish();
+    let mut t = Tracer::new(&r, spans, tp);
+    for (i, seqs) in again.iter().enumerate() {
+        t.add_sequences(i, seqs).unwrap();
+    }
+    (r, t.finish())
+}
+
+fn trace_row<'a>(c: &Comparison, t: &'a Traces, fam: usize, group: &str) -> &'a TraceRow {
+    let g = c.groups.iter().position(|x| x == group).unwrap();
+    t.rows.iter().find(|r| r.family == fam && r.group == g).unwrap_or_else(|| panic!("no row X{} {group}", fam + 1))
+}
+
+/// Positive control: single copies (any rotation, either strand) and short
+/// arrays of a 171 bp and a 32 bp satellite planted in a group with no
+/// arrays of them are all found, with their copies counted, and nothing
+/// from the shuffled consensuses; copies inside a related family's arrays
+/// (a 211 bp unit, too long to match) are found there, once per array, and
+/// say so.
+#[test]
+fn traces_count_planted_copies_and_short_arrays() {
+    let mut r = Rng(0x40_0101);
+    let m = r.seq(UNIT);
+    let s = r.seq(32);
+    // A: arrays of both satellites
+    let mut a1 = r.seq(4000);
+    for _ in 0..60 {
+        let c = r.mutate(&m, 10);
+        a1.extend(c);
+    }
+    a1.extend(r.seq(4000));
+    let mut a2 = r.seq(4000);
+    for _ in 0..80 {
+        let c = r.subst(&s, 10);
+        a2.extend(c);
+    }
+    a2.extend(r.seq(4000));
+    // C: an array of a related unit, the 171 bp one and 40 bases more
+    let m2: Vec<u8> = m.iter().copied().chain(r.seq(40)).collect();
+    let mut c1 = r.seq(4000);
+    for _ in 0..20 {
+        let c = r.subst(&m2, 10);
+        c1.extend(c);
+    }
+    c1.extend(r.seq(4000));
+    // B: random, with single copies, 3% apart from the consensus, at
+    // several rotations and on both strands (one within 5% of an end)
+    let (b1, b2) = (r.seq(150_000), r.seq(150_000));
+    let mut one = |x: &[u8], k: usize, minus: bool, pm: u64| {
+        let c = r.subst(&rotation(x, k), pm);
+        if minus { rc(&c) } else { c }
+    };
+    let singles1 = vec![(2_000, one(&m, 0, false, 30)), (60_000, one(&m, 50, true, 30)), (100_000, one(&s, 7, false, 0)), (120_000, one(&s, 19, true, 0))];
+    let singles2 = vec![(30_000, one(&m, 120, false, 30)), (50_000, one(&s, 0, false, 0)), (80_000, one(&s, 25, false, 0)), (110_000, one(&s, 30, true, 0))];
+    // and, in the second read only, a run of three copies of the 171 bp
+    // satellite and one of two of the 32 bp one (find would call them)
+    let run_m: Vec<u8> = (0..3).flat_map(|_| one(&m, 0, false, 30)).collect();
+    let run_s: Vec<u8> = (0..2).flat_map(|_| one(&s, 3, false, 0)).collect();
+    let ga = named("A", vec![a1, a2]);
+    // a second array of the related unit, on another sequence of C
+    let mut c2 = r.seq(4000);
+    for _ in 0..15 {
+        let c = r.subst(&m2, 10);
+        c2.extend(c);
+    }
+    c2.extend(r.seq(4000));
+    let gc = named("C", vec![c1, c2]);
+    let gb = named("B", vec![plant(&b1, &singles1), plant(&b2, &singles2)]);
+    let gb2 = named("B", vec![plant(&b1, &[singles1.clone(), vec![(140_000, run_s)]].concat()), plant(&b2, &[singles2.clone(), vec![(130_000, run_m)]].concat())]);
+    let tp = TraceParams { min_bp: 1_000, ..TraceParams::default() };
+    let (c, t) = traced(&[("A", ga.clone()), ("B", gb), ("C", gc.clone())], &[ga, gb2, gc], tp);
+    let fam = |lo: usize, hi: usize| {
+        c.families.iter().position(|f| (lo..=hi).contains(&f.consensus.len()) && f.groups[0].arrays > 0).unwrap_or_else(|| panic!("no {lo}-{hi} bp family in A"))
+    };
+    let (fm, fs) = (fam(165, 178), fam(30, 34));
+    // the single copies are too few for find: no arrays of either in B or C
+    for f in [fm, fs] {
+        assert_eq!((c.families[f].groups[1].arrays, c.families[f].groups[2].arrays), (0, 0), "{:?}", c.families[f].groups);
+    }
+    let x = trace_row(&c, &t, fm, "B");
+    assert_eq!((x.traces, x.copies, x.longest, x.sequences, x.terminal, x.in_arrays), (4, 6, 3, 2, 1, 0), "{x:#?}");
+    assert_eq!((x.null_traces, x.above_null), (0, 4), "{x:#?}");
+    assert!(x.best_identity > 0.95 && x.median_identity > 0.9, "{x:#?}");
+    assert!(x.bp > 6 * UNIT - 20 && x.bp < 6 * UNIT + 20, "{x:#?}");
+    let x = trace_row(&c, &t, fs, "B");
+    assert_eq!((x.traces, x.copies, x.longest, x.sequences, x.in_arrays), (6, 7, 2, 2, 0), "{x:#?}");
+    assert_eq!(x.null_traces, 0, "{x:#?}");
+    // in C, inside the two arrays of the 211 bp family: a trace in each (an
+    // array is passed over once it has one)
+    let f2 = fam_in(&c, 205, 215, 2);
+    let x = trace_row(&c, &t, fm, "C");
+    assert_eq!((x.traces, x.in_arrays, x.sequences, x.longest, x.copies), (2, 2, 2, 1, 2), "{x:#?}");
+    assert_eq!(x.array_family, Some(f2), "{x:#?}");
+    assert_eq!(trace_row(&c, &t, fs, "C").traces, 0);
+}
+
+/// The family of `lo..=hi` bp with arrays in group `g`.
+fn fam_in(c: &Comparison, lo: usize, hi: usize, g: usize) -> usize {
+    c.families.iter().position(|f| (lo..=hi).contains(&f.consensus.len()) && f.groups[g].arrays > 0).unwrap_or_else(|| panic!("no {lo}-{hi} bp family in group {g}"))
+}
+
+/// A long family (1,500 bp) outside arrays: whole copies on either strand
+/// are found, while 150 fragments of 400 bp of it (as an interspersed
+/// repeat sharing part of a long consensus would leave) are neither traces
+/// nor aligned one by one: the seeds of a fragment lie too close together
+/// to pass the gate.
+#[test]
+fn long_families_are_traced_whole_but_not_aligned_at_each_fragment() {
+    let mut r = Rng(0x40_0303);
+    let m = r.seq(1_500);
+    let array = |r: &mut Rng| {
+        let mut s = r.seq(5_000);
+        for _ in 0..10 {
+            let c = r.subst(&m, 10);
+            s.extend(c);
+        }
+        s.extend(r.seq(5_000));
+        s
+    };
+    let ga = named("A", vec![array(&mut r), array(&mut r)]);
+    let b = r.seq(600_000);
+    let mut ins: Vec<(usize, Vec<u8>)> = (0..150)
+        .map(|i| {
+            let at = (i * 7) % (m.len() - 400);
+            (10_000 + i * 3_000, r.subst(&m[at..at + 400], 20))
+        })
+        .collect();
+    ins.push((480_000, r.subst(&m, 30)));
+    ins.push((520_000, rc(&r.subst(&rotation(&m, 700), 30))));
+    ins.push((560_000, r.subst(&rotation(&m, 1_100), 30)));
+    let gb = named("B", vec![plant(&b, &ins)]);
+    let tp = TraceParams { min_bp: 1_000, ..TraceParams::default() };
+    let (c, t) = traced(&[("A", ga.clone()), ("B", gb.clone())], &[ga, gb], tp);
+    let f = fam_in(&c, 1_400, 1_600, 0);
+    let x = trace_row(&c, &t, f, "B");
+    assert_eq!((x.traces, x.copies, x.null_traces), (3, 3, 0), "{x:#?}");
+    assert!(x.best_identity > 0.95, "{x:#?}");
+    assert!(t.extensions < 30, "{} extensions for {} rows", t.extensions, t.rows.len());
+}
+
+/// Negative control: in 20 Mb of random sequence, the consensuses of
+/// satellites of 20 to 171 bp give about as many traces as their shuffles
+/// do: a few single copies at the default identity. At 0.55, random
+/// sequence aligned with gaps to a repeated consensus scores about even,
+/// so traces run on over several lengths (traces are only meaningful well
+/// above that), still as often for the shuffles.
+#[test]
+fn traces_in_random_sequence_come_at_the_null_rate() {
+    let mut r = Rng(0x40_0102);
+    let mut a = r.seq(3000);
+    for l in [20usize, 21, 22, 23, 24, 25, 26, 28, 30, 32, 36, 40, 50, 64, 100, 171] {
+        let u = r.seq(l);
+        for _ in 0..(2_000 / l) {
+            let c = r.subst(&u, 10);
+            a.extend(c);
+        }
+        a.extend(r.seq(3000));
+    }
+    let ga = named("A", vec![a]);
+    let gb = named("B", (0..8).map(|_| r.seq(2_500_000)).collect());
+    let mut c = Comparer::new(Params::default(), CompareParams::default());
+    c.keep_array_spans();
+    c.add_sequences("A", &ga, |_| Some("A".to_string()));
+    c.add_sequences("B", &gb, |_| Some("B".to_string()));
+    let spans = c.take_array_spans();
+    let c = c.finish();
+    // at the default identity, and at a low one where chance gives many
+    for (t, fewest) in [(0.7, 0), (0.55, 10)] {
+        let mut tr = Tracer::new(&c, spans.clone(), TraceParams { min_bp: 500, min_identity: t, ..TraceParams::default() });
+        tr.add_sequences(0, &ga).unwrap();
+        tr.add_sequences(1, &gb).unwrap();
+        let x = tr.finish();
+        let rows: Vec<&TraceRow> = x.rows.iter().filter(|x| c.groups[x.group] == "B").collect();
+        let lens: Vec<usize> = rows.iter().map(|x| c.families[x.family].consensus.len()).collect();
+        assert!(rows.len() >= 12 && lens.iter().filter(|&&l| l < 64).count() >= 8, "{lens:?}");
+        let real: usize = rows.iter().map(|x| x.traces).sum();
+        let null: usize = rows.iter().map(|x| x.null_traces).sum();
+        let longest = rows.iter().map(|x| x.longest.max(x.null_longest)).max().unwrap();
+        eprintln!("random sequence, identity {t}: {real} traces, {null} null traces over {} rows", rows.len());
+        assert!(real + null >= fewest, "{real} {null}");
+        assert!((real as f64 - null as f64).abs() <= 3.0 * ((real + null) as f64).sqrt() + 3.0, "{real} {null}");
+        assert!(t < 0.6 || longest <= 1, "{longest}");
+    }
+}
+
+/// Keeping the arrays' places for the traces changes no table.
+#[test]
+fn keeping_array_spans_changes_no_table() {
+    let mut r = Rng(0x40_0103);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", vec![chromosome(&mut r, &a), chromosome(&mut r, &b)]);
+    let gb = named("B", vec![chromosome(&mut r, &b), chromosome(&mut r, &a)]);
+    let run = |keep: bool| {
+        let mut c = Comparer::new(Params::default(), CompareParams::default());
+        if keep {
+            c.keep_array_spans();
+        }
+        c.add_sequences("A", &ga, |_| Some("A".to_string()));
+        c.add_sequences("B", &gb, |_| Some("B".to_string()));
+        let spans = c.take_array_spans();
+        assert_eq!(spans.len(), if keep { 2 } else { 0 });
+        assert!(!keep || spans.iter().all(|s| !s.is_empty()));
+        tables(&c.finish())
+    };
+    assert_eq!(run(false), run(true));
 }

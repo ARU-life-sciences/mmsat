@@ -672,6 +672,9 @@ pub struct Comparer {
     groups: Vec<String>,
     group_index: HashMap<String, usize>,
     inputs: Vec<Input>,
+    /// each input's arrays on sequences in a group, when asked for
+    /// ([`crate::compare_traces`])
+    spans: Option<Vec<Vec<crate::compare_traces::ArraySpan>>>,
 }
 
 impl Comparer {
@@ -680,7 +683,20 @@ impl Comparer {
     /// comparing with `cp`.
     pub fn new(p: Params, cp: CompareParams) -> Self {
         let p = Params { analyses: Analyses::default(), keep_copies: false, tandem_stats: false, ..p };
-        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new() }
+        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new(), spans: None }
+    }
+
+    /// Keeps where every array of the inputs added from now on lies, for
+    /// [`Comparer::take_array_spans`] ([`crate::compare_traces`]); the
+    /// comparison is the same.
+    pub fn keep_array_spans(&mut self) {
+        self.spans.get_or_insert_with(Vec::new);
+    }
+
+    /// The arrays kept since [`Comparer::keep_array_spans`], one list per
+    /// input (on sequences in a group), and stops keeping them.
+    pub fn take_array_spans(&mut self) -> Vec<Vec<crate::compare_traces::ArraySpan>> {
+        self.spans.take().unwrap_or_default()
     }
 
     /// The groups seen so far.
@@ -748,6 +764,10 @@ impl Comparer {
     fn take(&mut self, name: &str, r: Report, mut bases: Vec<Packed>, group: impl Fn(&str) -> Option<String>, secs: f64) {
         let seq_groups: Vec<Option<usize>> = r.seqs.iter().map(|s| group(&s.name).map(|g| self.group_id(g))).collect();
         let grouped_bp = r.seqs.iter().zip(&seq_groups).filter(|x| x.1.is_some()).map(|x| x.0.len).sum();
+        if let Some(sp) = self.spans.as_mut() {
+            let at = |a: &Array| crate::compare_traces::ArraySpan { seq: a.seq as u32, start: a.start as u32, end: a.end as u32, family: a.family as u32 };
+            sp.push(r.arrays.iter().filter(|a| seq_groups[a.seq].is_some()).map(at).collect());
+        }
         let mut fams: Vec<InFamily> =
             r.families.iter().map(|f| InFamily { consensus: f.consensus.clone(), groups: Vec::new(), bp: 0 }).collect();
         let mut n_arrays = 0;
