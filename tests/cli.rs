@@ -738,7 +738,8 @@ fn compare_from_saved_runs_gives_the_same_tables() {
         assert!(json.contains("\"name\":\"cmpA\",\"path\":") && json.contains(&format!("\"path\":\"{a}\"")), "{json}");
         assert!(json.contains(&format!("\"saved_run\":\"{}\"", inputs[0])) && err.contains("cmpA: loaded the saved run"), "{json}");
     }
-    // refused: other settings, another version's format, a damaged magic number, a truncated run
+    // refused: other settings, another version's format, a damaged magic number, a truncated run,
+    // a saved run with --traces
     let bytes = std::fs::read(p("A.mmrun")).unwrap();
     let write = |name: &str, f: &dyn Fn(&mut Vec<u8>)| {
         let mut v = bytes.clone();
@@ -756,6 +757,8 @@ fn compare_from_saved_runs_gives_the_same_tables() {
         (vec![cut.as_str(), b], "truncated saved run"),
         (vec![magic.as_str(), b], "magic number is wrong"),
         (vec![format.as_str(), b], "saved run of format version 9"),
+        // --traces reads the sequences again, which a saved run does not hold
+        (vec![ra.as_str(), b, "--traces"], "--traces reads every input's sequences again"),
     ] {
         let o = p("bad");
         let (code, out, err) = compare_run(&[args.as_slice(), &["-o", &o]].concat());

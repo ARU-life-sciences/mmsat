@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use mmio::log::{LogArgs, step};
 use mmsat::compare::{Call, CompareParams, Comparer, HorParams, InputMeta, SavedRun};
+use mmsat::compare_traces::{ArraySpan, TraceParams, Tracer, Traces, write_traces};
 use mmsat::{HorPairParams, Params};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -46,7 +47,9 @@ PREFIX.compare_tests.tsv     one row per analysed family and pair of groups: p-v
 PREFIX.compare_assign.tsv    one row per analysed family and pair of groups X, Y (Y may be X): X's monomers nearest Y\n  \
 PREFIX.compare_sequences.tsv one row per analysed family, sequence and group: where its monomers' nearest relatives are\n  \
 PREFIX.compare_trees.nwk     with --trees, one line per analysed family: a tree of its sequences (Newick)\n  \
-PREFIX.compare_hors.tsv      (--hors) one row per analysed family with HOR units and pair of groups\n\n\
+PREFIX.compare_hors.tsv      (--hors) one row per analysed family with HOR units and pair of groups\n  \
+PREFIX.compare_traces.tsv    with --traces: one row per family and group with no arrays of it: its \
+traces there (single copies, short arrays) and those of a shuffle of its consensus\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
 line, input fingerprints), then its header line; --no-provenance (or MM_NO_PROVENANCE=1) leaves \
 it out. Every column is described at \
@@ -179,6 +182,20 @@ pub struct CompareArgs {
     /// differs at no more than this fraction of its positions
     #[arg(long, default_value_t = 0.03, value_parser = crate::below_one, help_heading = "Comparing")]
     hor_div: f64,
+    /// Look for traces (single copies, short arrays) of each family in the groups with no arrays of
+    /// it, and of a shuffle of its consensus (the null); reads every input again, and writes
+    /// PREFIX.compare_traces.tsv
+    #[arg(long, help_heading = "Traces")]
+    traces: bool,
+    /// Lowest identity of a trace to its family's consensus, repeated
+    #[arg(long, default_value_t = 0.7, value_parser = crate::unit_interval, help_heading = "Traces")]
+    trace_identity: f64,
+    /// Families with fewer bases in arrays (over all groups) are not looked for
+    #[arg(long, default_value_t = 10_000, help_heading = "Traces")]
+    trace_min_bp: usize,
+    /// Families with shorter consensuses are not looked for (bp)
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(13..), help_heading = "Traces")]
+    trace_min_unit: u64,
 }
 
 /// A file's name without directories and FASTA/compression extensions (`mmsat find --save-run`
@@ -295,6 +312,12 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if let Some(d) = &a.save_runs {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
+    if a.traces {
+        if saved.iter().any(|s| s.is_some()) {
+            bail!("--traces reads every input's sequences again, so it needs sequence files, not saved runs");
+        }
+        c.keep_array_spans();
+    }
     let opts = mmsat::ReadOptions { batch_bp: a.batch_mb.max(1) * 1_000_000, threads: nt.clamp(1, 8) };
     // per input: the path the JSON gives (a saved run's sequence file), and its keys on saved runs
     let mut json_inputs: Vec<(String, String)> = Vec::with_capacity(a.inputs.len());
@@ -346,6 +369,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if c.groups().len() < 2 {
         bail!("{} group(s) with sequences: nothing to compare", c.groups().len());
     }
+    let spans = c.take_array_spans();
     let r = c.finish();
     type Writer = fn(&mut std::io::BufWriter<std::fs::File>, &mmsat::compare::Comparison) -> std::io::Result<()>;
     let files: [(&str, Writer); 9] = [
@@ -369,6 +393,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if a.hors {
         Out::create(&a.out, ".compare_hors.tsv", prov)?.write(|w| mmsat::compare::write_hors(w, &r))?;
     }
+    let traces = if a.traces { Some(trace_step(a, &r, spans, &opts, prov)?) } else { None };
     let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
     let analysed = r.families.iter().filter(|f| f.analysed).count();
     let calls = [Call::Homogenised, Call::Separate, Call::Takeover, Call::Partial, Call::Few]
@@ -432,10 +457,26 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         } else {
             (String::new(), String::new(), String::new())
         };
+        // with --traces: the table, a summary and the stage's time
+        let (tr_out, tr_sum, tr_stage) = match &traces {
+            Some((x, s)) => (
+                format!(",\"traces\":{}", path(".compare_traces.tsv")),
+                format!(
+                    "\"traces\":{{\"families\":{},\"rows\":{},\"with_traces\":{},\"more_than_null\":{},\"bp\":{}}},",
+                    x.families,
+                    x.rows.len(),
+                    x.rows.iter().filter(|r| r.traces > 0).count(),
+                    x.rows.iter().filter(|r| r.traces > r.null_traces).count(),
+                    x.bp
+                ),
+                format!(",\"traces\":{s:.1}"),
+            ),
+            None => Default::default(),
+        };
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}\
-\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}{hor_secs}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}{tr_out}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}{tr_sum}\
+\"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}{hor_secs}{tr_stage}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),
             path(".compare_members.tsv"),
@@ -463,4 +504,54 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `--traces`: reads every input again (its sequences in the order of the
+/// first read) for traces of the families its groups have no arrays of, and
+/// writes PREFIX.compare_traces.tsv. Returns the traces and the seconds.
+fn trace_step(
+    a: &CompareArgs,
+    r: &mmsat::compare::Comparison,
+    spans: Vec<Vec<ArraySpan>>,
+    opts: &mmsat::ReadOptions,
+    prov: &mmio::Provenance,
+) -> Result<(Traces, f64)> {
+    let t0 = Instant::now();
+    let tp = TraceParams {
+        min_unit: a.trace_min_unit as usize,
+        max_unit: a.max_unit,
+        min_bp: a.trace_min_bp,
+        min_identity: a.trace_identity,
+        min_span: 1.0 - a.match_len_diff,
+        seed: a.seed,
+        ..TraceParams::default()
+    };
+    let mut tr = Tracer::new(r, spans, tp);
+    step!("traces: {} families to look for, indexed in {:.1}s", tr.families(), t0.elapsed().as_secs_f64());
+    let mut read = 0;
+    for (i, path) in a.inputs.iter().enumerate() {
+        if tr.needs(i) {
+            let t = Instant::now();
+            tr.add_file(i, path, opts).with_context(|| format!("reading {} again for --traces", path.display()))?;
+            step!("{}: traces looked for in {:.1}s", r.inputs[i].name, t.elapsed().as_secs_f64());
+            read += 1;
+        }
+    }
+    let x = tr.finish();
+    Out::create(&a.out, ".compare_traces.tsv", prov)?.write(|w| write_traces(w, r, &x))?;
+    let secs = t0.elapsed().as_secs_f64();
+    step!(
+        "traces: {} families looked for in {} family-group pairs; {} with traces, {} with more than their null; {} inputs read again, {} bp searched in {:.1}s ({} extensions, {:.3e} cells, longest piece {:.1}s); {secs:.1}s",
+        x.families,
+        x.rows.len(),
+        x.rows.iter().filter(|r| r.traces > 0).count(),
+        x.rows.iter().filter(|r| r.traces > r.null_traces).count(),
+        read,
+        x.bp,
+        x.search_s,
+        x.extensions,
+        x.cells as f64,
+        x.longest_piece_s
+    );
+    Ok((x, secs))
 }

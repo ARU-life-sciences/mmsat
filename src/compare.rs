@@ -730,6 +730,9 @@ pub struct Comparer {
     groups: Vec<String>,
     group_index: HashMap<String, usize>,
     inputs: Vec<Input>,
+    /// each input's arrays on sequences in a group, when asked for
+    /// ([`crate::compare_traces`])
+    spans: Option<Vec<Vec<crate::compare_traces::ArraySpan>>>,
 }
 
 impl Comparer {
@@ -738,7 +741,20 @@ impl Comparer {
     /// comparing with `cp`.
     pub fn new(p: Params, cp: CompareParams) -> Self {
         let p = Params { analyses: Analyses::default(), keep_copies: false, tandem_stats: false, ..p };
-        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new() }
+        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new(), spans: None }
+    }
+
+    /// Keeps where every array of the inputs added from now on lies, for
+    /// [`Comparer::take_array_spans`] ([`crate::compare_traces`]); the
+    /// comparison is the same.
+    pub fn keep_array_spans(&mut self) {
+        self.spans.get_or_insert_with(Vec::new);
+    }
+
+    /// The arrays kept since [`Comparer::keep_array_spans`], one list per
+    /// input (on sequences in a group), and stops keeping them.
+    pub fn take_array_spans(&mut self) -> Vec<Vec<crate::compare_traces::ArraySpan>> {
+        self.spans.take().unwrap_or_default()
     }
 
     /// The groups seen so far.
@@ -803,8 +819,16 @@ impl Comparer {
     }
 
     /// Keeps what the comparison needs of an input's run ([`Found`], what a
-    /// saved run holds; [`Comparer::add_found`] puts it in groups).
+    /// saved run holds; [`Comparer::add_found`] puts it in groups), and with
+    /// [`Comparer::keep_array_spans`] the span of every array on a grouped
+    /// sequence (a saved run keeps only some arrays, so `--traces` needs the
+    /// sequence files).
     fn take(&mut self, name: &str, r: Report, bases: Vec<Packed>, group: impl Fn(&str) -> Option<String>, secs: f64) {
+        if let Some(sp) = self.spans.as_mut() {
+            let grouped: Vec<bool> = r.seqs.iter().map(|s| group(&s.name).is_some()).collect();
+            let at = |a: &Array| crate::compare_traces::ArraySpan { seq: a.seq as u32, start: a.start as u32, end: a.end as u32, family: a.family as u32 };
+            sp.push(r.arrays.iter().filter(|a| grouped[a.seq]).map(at).collect());
+        }
         let f = Found::new(r, bases, saved_run::Ranges::of(self), secs);
         self.add_found(name, f, group);
     }
