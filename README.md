@@ -103,24 +103,23 @@ Exit status 0 means success, 1 an error, 2 bad arguments.
 
 ## Performance
 
-| Task (data) | mmsat 0.2 | FasTAN 0.8 | TRF 4.09 | TRASH_2 (735bb6e) |
+| Task (data) | mmsat 0.5.0 | FasTAN 0.8 | TRF 4.09 | TRASH_2 (735bb6e) |
 |---|---|---|---|---|
-| Long planted arrays found, period right (of 336) | 293, 291 | 230, 203 | 167, 164 | 109, 107 |
+| Long planted arrays found, period right (of 336) | 293, 290 | 230, 203 | 167, 164 | 109, 107 |
 | Short planted arrays found, period right (of 680) | 522, 518 | 464, 404 | 522, 511 | 71, 69 |
 | False positives (bp per Mb of flank) | 44 | 8.5 | 64 | 23,532 |
-| Planted set (12.7 Mb), time | 6 s on 2 threads | | | 5 min on 4 cores |
-| *Arabidopsis thaliana* Kew-1 (133 Mb), 2 threads | 23 s, 228 MB | 41 s, 40 MB | not finished in 12 h | |
-| Human CHM13 (3.1 Gb), 2 threads | 568 s, 1.17 GB | 881 s, 0.53 GB | not finished in 12 h | |
-| Human CHM13 (3.1 Gb), 16 threads | 104 s, 2.33 GB | 179 s, 2.61 GB | | |
+| Planted set (12.7 Mb), time | 7 s on 2 threads | | | 5 min on 4 cores |
+| *Arabidopsis thaliana* Kew-1 (133 Mb), 2 threads | 23 s, 259 MB | 44 s, 40 MB | not finished in 12 h | |
+| Human CHM13 (3.1 Gb), 2 threads | 604 s, 1.13 GB | 1,079 s, 0.53 GB | not finished in 12 h | |
+| Human CHM13 (3.1 Gb), 16 threads | 99 s, 2.18 GB | 184 s, 2.61 GB | | |
 
 Planted arrays (`bench/planted.py`) have periods of 20 to 2,000 bp, up to 30% diverged (long),
 or 1 to 50 bp (short). TRASH_2's false positives are array ends cut at its window edges. Genome
 runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l` limit.
 
-- **Threads.** Kew-1 output is identical on 1, 4 and 8 threads (46, 14, 8 s).
-- **TRF and RepeatMasker layouts.** The `--trf` score agrees with TRF's for 4,925 of the 5,034
-  Kew-1 arrays both call at one place; the `--rm-out` class matches RepeatMasker's for 86% of
-  CHM13 arrays it calls either class.
+- **Threads.** Kew-1 output is identical on 1, 4 and 8 threads (43, 13, 9 s).
+- **TRF and RepeatMasker layouts.** [docs/method.md](docs/method.md) compares them with TRF's and
+  RepeatMasker's own output.
 - **HORs.** In CHM13 the `--hor-pairs` shifts within alpha-satellite arrays are multiples of the
   known HOR lengths (12 monomers on chrX, 16 on chr17, 34 on chrY).
 - **compare.** On simulated groups 1,380 of 1,400 calls were right. Across CHM13 and six T2T apes,

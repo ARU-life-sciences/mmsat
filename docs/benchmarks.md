@@ -8,26 +8,26 @@ Planted arrays between random flanks (`bench/planted.py`): 336 long arrays (peri
 
 | | Long found | Long period right | Short found | Short period right | False positives (bp per Mb of flank) |
 |---|---|---|---|---|---|
-| mmsat 0.2 | 293 | 291 | 522 | 518 | 44 |
+| mmsat 0.5.0 | 293 | 290 | 522 | 518 | 44 |
 | TRF 4.09 (`2 7 7 80 10 50 2000`) | 167 | 164 | 522 | 511 | 64 |
 | FasTAN 0.8 | 230 | 203 | 464 | 404 | 8.5 |
 | TRASH_2 (735bb6e, defaults) | 109 | 107 | 71 | 69 | 23,532 |
 
-Most of the difference on long arrays is at high divergence: at 25% and 30% mmsat has the right period in 36 and 25 of 48 arrays, FasTAN in 1 and 0, TRF in none. FasTAN 0.8 ends every array one unit short (fixed after its 0.8 release), which costs it coverage but not finds.
+Most of the difference on long arrays is at high divergence: at 25% and 30% mmsat has the right period in 36 and 24 of 48 arrays, FasTAN in 1 and 0, TRF in none. FasTAN 0.8 ends every array one unit short (fixed after its 0.8 release), which costs it coverage but not finds.
 
-TRASH_2 looks for satellites: periods 7 to 1,000 bp, in 1,111 bp windows whose 10-mers recur. Its false-positive bases are its array ends, which stop at window edges, 1.5 kb past the planted array on average for long arrays; it makes no call away from a planted array. On the 126 planted arrays it is designed for (periods 7–1,000, at least 2,222 bp long), it has the right period for 49 (65 with `-m 2000`), against 124 for mmsat, 80 for FasTAN and 65 for TRF. Its first pass never flags 70 of the 75 it misses, mostly at 15% divergence and over, or at a 1 kb period, where a window holds about one copy. It took 5 min on 4 cores for the 12.7 Mb planted set, where mmsat takes 6 s on 2 threads (`bench/trash2/run_trash2.sh`).
+TRASH_2 looks for satellites: periods 7 to 1,000 bp, in 1,111 bp windows whose 10-mers recur. Its false-positive bases are its array ends, which stop at window edges, 1.5 kb past the planted array on average for long arrays; it makes no call away from a planted array. On the 126 planted arrays it is designed for (periods 7–1,000, at least 2,222 bp long), it has the right period for 49 (65 with `-m 2000`), against 124 for mmsat, 80 for FasTAN and 65 for TRF. Its first pass never flags 70 of the 75 it misses, mostly at 15% divergence and over, or at a 1 kb period, where a window holds about one copy. It took 5 min on 4 cores for the 12.7 Mb planted set, where mmsat takes 7 s on 2 threads (`bench/trash2/run_trash2.sh`).
 
 ## Speed and memory
 
-Each comparison ran in one LSF job on one node (AMD EPYC 7713, twice as many slots as threads), with mmsat and FasTAN alternating; times are medians (three runs on Kew-1, two on CHM13 at 2 threads, one at 16), FasTAN's including converting the FASTA with FAtoGDB (1.5 s on Kew-1, about 25 s on CHM13):
+Each comparison ran in one LSF job on one node (AMD EPYC 7713, twice as many slots as threads), with mmsat and FasTAN alternating; times are medians (three runs on Kew-1, two on CHM13), FasTAN's including converting the FASTA with FAtoGDB (1.2 s on Kew-1, 21 s on CHM13):
 
-| Genome | Threads | mmsat 0.2 | FasTAN 0.8 | TRF 4.09 |
+| Genome | Threads | mmsat 0.5.0 | FasTAN 0.8 | TRF 4.09 |
 |---|---|---|---|---|
-| *Arabidopsis thaliana* Kew-1 (133 Mb) | 2 | 23 s, 228 MB | 41 s, 40 MB | not finished in 12 h; 735–835 CPU s in 1 Mb windows |
-| Human CHM13 (3.1 Gb) | 2 | 568 s, 1.17 GB | 881 s, 0.53 GB | not finished in 12 h; 53,015 CPU s in 1 Mb windows |
-| Human CHM13 (3.1 Gb) | 16 | 104 s, 2.33 GB | 179 s, 2.61 GB | |
+| *Arabidopsis thaliana* Kew-1 (133 Mb) | 2 | 23 s, 259 MB | 44 s, 40 MB | not finished in 12 h; 735–835 CPU s in 1 Mb windows |
+| Human CHM13 (3.1 Gb) | 2 | 604 s, 1.13 GB | 1,079 s, 0.53 GB | not finished in 12 h; 53,015 CPU s in 1 Mb windows |
+| Human CHM13 (3.1 Gb) | 16 | 99 s, 2.18 GB | 184 s, 2.61 GB | |
 
-TRF stalls on arrays longer than its `-l` limit (`docs/notes/comparator_bugs.md`); in windows it took about 47 times mmsat's CPU time on CHM13. mmsat reads sequences in pieces and works on 100 Mb batches, so its memory grows with threads rather than genome size. On Kew-1, 1, 4 and 8 threads take 46, 14 and 8 s and peak at 214, 354 and 429 MB, with identical output.
+TRF stalls on arrays longer than its `-l` limit (`docs/notes/comparator_bugs.md`); in windows it took about 44 times mmsat's CPU time on CHM13. mmsat reads sequences in pieces and works on 100 Mb batches, so its memory grows with threads rather than genome size. On Kew-1, 1, 4 and 8 threads take 43, 13 and 9 s and peak at 208, 298 and 389 MB, with identical output.
 
 ## Comparing genomes
 
