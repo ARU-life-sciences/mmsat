@@ -43,6 +43,28 @@
 //! for the data's own labels that weighting changes nothing. The private
 //! test is left out (`NA`) for pairs called `few`.
 //!
+//! **Within sets of homologues** ([`HomTests`], with
+//! [`super::Comparer::homologues`]). Where both groups hold the same
+//! chromosomes (two accessions, two haplotypes), most free relabellings put
+//! both homologues of a chromosome in one group, which the data never does;
+//! under chromosome-specific structure that makes the free test
+//! conservative, and it cannot say whether the groups differ the same way on
+//! every chromosome. Declared sets of homologues restrict the relabellings:
+//! the pair's sequences are dealt out again only within each set, as many to
+//! each group as it has in the set, and a sequence in no set, or in a set
+//! with sequences of one of the two groups only, keeps its group. With one
+//! homologue of each of k chromosomes in each group there are 2^k
+//! relabellings. The null hypothesis is that within each set the sequences
+//! are exchangeable (which homologue is in which group is chance), so a
+//! small p says that the groups differ in the same direction across the
+//! sets. The statistics and p are worked out as above. Every relabelling is
+//! worked out when there are no more than [`CompareParams::permutations`]
+//! (an exact test, whose smallest p is 1/R, or 2/R for F_ST and the mean
+//! when every set has as many sequences in each group and none keeps its
+//! group, the data's labelling and its swap then both being relabellings);
+//! else that many are drawn, each set dealt out on its own (seeded apart
+//! from the free relabellings).
+//!
 //! **Site classes** (after the transition stages of Strachan, Webb & Dover
 //! 1985, EMBO J 4:1701). At each position of the shared consensus with a
 //! symbol (a base or a deletion) in both groups, each group's frequency of
@@ -73,6 +95,9 @@ const EPS: f64 = 1e-9;
 
 /// Salt of the relabellings' draws, apart from the replicates'.
 const SALT: u64 = 0x7065_726d_7574_6573;
+
+/// Salt of the relabellings within sets of homologues.
+const HOM_SALT: u64 = 0x686f_6d6f_6c6f_6773;
 
 /// Site classes of a pair of groups (notes at the top of
 /// `src/compare/perm.rs`).
@@ -133,6 +158,58 @@ pub struct PairTests {
     /// symbols present in each group as bit sets (bit 0–3 a base, 4 a
     /// deletion).
     pub diagnostic: Vec<(u32, u8, u8)>,
+    /// The tests with relabellings only within sets of homologues, when
+    /// homologues were declared ([`super::Comparer::homologues`]).
+    pub homologues: Option<HomTests>,
+}
+
+/// The permutation tests of a pair of groups with relabellings only within
+/// sets of homologues (notes at the top of `src/compare/perm.rs`); NaN where
+/// there was nothing to test. The data's statistics are those of
+/// [`PairTests`].
+#[derive(Clone, Debug)]
+pub struct HomTests {
+    /// Sets of homologues with sequences in both groups: those dealt out
+    /// again.
+    pub sets: usize,
+    /// Sequences of each group that keep it: in no set, or in a set with
+    /// sequences of one of the two groups only.
+    pub fixed: [usize; 2],
+    /// Ways to deal the sets' sequences out, the product over sets of
+    /// C(m, m₁) for a set of m sequences, m₁ of the first group (1 with no
+    /// set; exact up to 2⁵³).
+    pub relabellings: f64,
+    /// Relabellings worked out besides the data's own: all of them
+    /// ([`HomTests::exhaustive`]), or as many as
+    /// [`CompareParams::permutations`] drawn at random; 0 when no test was
+    /// made.
+    pub permutations: usize,
+    /// Whether every relabelling was worked out.
+    pub exhaustive: bool,
+    /// Whether every set has as many sequences in each group and no
+    /// sequence keeps its group, so that swapping the groups is a
+    /// relabelling.
+    pub balanced: bool,
+    /// p of F_ST.
+    pub p_fst: f64,
+    /// p of the mean private share.
+    pub p_private_mean: f64,
+    /// p of each group's private share.
+    pub p_private: [f64; 2],
+}
+
+impl HomTests {
+    /// The smallest p of F_ST or the mean private share that the
+    /// relabellings can give; NaN when no test was made.
+    pub fn min_p(&self) -> f64 {
+        if self.permutations == 0 {
+            f64::NAN
+        } else if self.exhaustive {
+            (if self.balanced { 2.0 } else { 1.0 }) / self.relabellings
+        } else {
+            1.0 / (self.permutations + 1) as f64
+        }
+    }
 }
 
 impl PairTests {
@@ -225,6 +302,119 @@ fn labels(n1: usize, n: usize, perms: usize, mut g: Draws) -> Labels {
         }
     }
     Labels { words, bits, exhaustive }
+}
+
+/// The next combination of `c.len()` of `0..m` in lexicographic order: the
+/// last index that can move up does, and those after it follow on; false
+/// after the last.
+fn next_combination(c: &mut [usize], m: usize) -> bool {
+    let k = c.len();
+    let Some(i) = (0..k).rev().find(|&i| c[i] < m - k + i) else {
+        return false;
+    };
+    c[i] += 1;
+    for j in i + 1..k {
+        c[j] = c[j - 1] + 1;
+    }
+    true
+}
+
+/// The relabellings of `n` sequences (the first `n1` the data's group 1)
+/// within sets: each of `sets` lists local sequence numbers, ascending, and
+/// keeps as many in group 1 as it has below `n1`; a sequence in no set keeps
+/// its group. Every one when there are no more than `perms` (the data's
+/// first, then the last set's ways fastest, each set's in lexicographic
+/// order), else the data's and `perms` drawn from `g`, each set dealt out
+/// on its own.
+fn set_labels(n1: usize, n: usize, sets: &[Vec<usize>], perms: usize, mut g: Draws) -> Labels {
+    let words = n.div_ceil(64).max(1);
+    let k1: Vec<usize> = sets.iter().map(|s| s.iter().filter(|&&i| i < n1).count()).collect();
+    // the sequences that keep group 1
+    let mut fixed = vec![0u64; words];
+    let mut moves = vec![false; n];
+    for &i in sets.iter().flatten() {
+        moves[i] = true;
+    }
+    for i in (0..n1).filter(|&i| !moves[i]) {
+        fixed[i / 64] |= 1 << (i % 64);
+    }
+    let mut bits = Vec::new();
+    // each set's picks: positions in its list dealt to group 1
+    let mut push = |picks: &[Vec<usize>]| {
+        bits.extend_from_slice(&fixed);
+        let at = bits.len() - words;
+        for (s, c) in sets.iter().zip(picks) {
+            for &j in c {
+                bits[at + s[j] / 64] |= 1 << (s[j] % 64);
+            }
+        }
+    };
+    let first: Vec<Vec<usize>> = k1.iter().map(|&k| (0..k).collect()).collect();
+    let mut c = first.clone();
+    push(&c);
+    let total = sets.iter().zip(&k1).try_fold(1u64, |r, (s, &k)| r.checked_mul(choose_exact(s.len(), k)?));
+    let exhaustive = total.is_some_and(|x| x <= perms as u64);
+    if exhaustive {
+        // an odometer: the last set moves on, and a set that has been
+        // through every way starts again as the one before it moves on
+        'all: loop {
+            let mut s = sets.len();
+            loop {
+                if s == 0 {
+                    break 'all;
+                }
+                s -= 1;
+                if next_combination(&mut c[s], sets[s].len()) {
+                    break;
+                }
+                c[s].clone_from(&first[s]);
+            }
+            push(&c);
+        }
+    } else {
+        // per set, the first k of a partial Fisher–Yates shuffle
+        let mut idx: Vec<Vec<usize>> = sets.iter().map(|s| (0..s.len()).collect()).collect();
+        for _ in 0..perms {
+            for (s, &k) in k1.iter().enumerate() {
+                let m = idx[s].len();
+                for i in 0..k {
+                    let j = i + g.below(m - i);
+                    idx[s].swap(i, j);
+                }
+                c[s].clear();
+                c[s].extend_from_slice(&idx[s][..k]);
+            }
+            push(&c);
+        }
+    }
+    Labels { words, bits, exhaustive }
+}
+
+/// The sets of homologues of the pair of present groups `(a, b)` with
+/// sequences in both groups, each as local sequence numbers (group 1's
+/// first, as in [`Labels`]), ascending, from `set`, each family sequence's
+/// set (numbering of `off`); and the sequences of each group that keep it.
+fn pair_sets(set: &[Option<u32>], off: &[usize], a: usize, b: usize) -> (Vec<Vec<usize>>, [usize; 2]) {
+    let (n1, n2) = (off[a + 1] - off[a], off[b + 1] - off[b]);
+    let seq = |i: usize| if i < n1 { off[a] + i } else { off[b] + i - n1 };
+    let mut v: Vec<(u32, usize)> = (0..n1 + n2).filter_map(|i| set[seq(i)].map(|s| (s, i))).collect();
+    v.sort_unstable();
+    let sets: Vec<Vec<usize>> =
+        v.chunk_by(|x, y| x.0 == y.0).filter(|s| s[0].1 < n1 && s[s.len() - 1].1 >= n1).map(|s| s.iter().map(|x| x.1).collect()).collect();
+    let moving1: usize = sets.iter().map(|s| s.iter().filter(|&&i| i < n1).count()).sum();
+    let moving: usize = sets.iter().map(Vec::len).sum();
+    (sets, [n1 - moving1, n2 - (moving - moving1)])
+}
+
+/// p of F_ST, of the mean private share and of each group's share, from
+/// every relabelling's statistics (NaN for those not worked out).
+fn p_values(st: &Stats) -> (f64, f64, [f64; 2]) {
+    let p_fst = if st.fst.is_empty() { f64::NAN } else { p_value(&st.fst) };
+    if st.private.is_empty() {
+        return (p_fst, f64::NAN, [f64::NAN; 2]);
+    }
+    let mean: Vec<f64> = st.private.iter().map(|x| (x[0] + x[1]) / 2.0).collect();
+    (p_fst, p_value(&mean), [0, 1].map(|x| p_value(&st.private.iter().map(|y| y[x]).collect::<Vec<f64>>())))
 }
 
 /// p: the share of `v` (the data's value first) at least the data's, among
@@ -625,8 +815,9 @@ fn pair_labels(w: &FamWork, cp: &CompareParams, fam: &Family, a: usize, b: usize
 
 /// The permutation tests and site classes of every pair of groups in an
 /// analysed family, in the order of its pairs ([`FamWork::nearest`] has
-/// run).
-pub(super) fn family_tests(w: &FamWork, cp: &CompareParams) -> Vec<PairTests> {
+/// run); with `hom`, each input's sequences' sets of homologues
+/// ([`super::Comparer::homologues`]), the tests within them too.
+pub(super) fn family_tests(w: &FamWork, cp: &CompareParams, hom: Option<&[Vec<Option<u32>>]>) -> Vec<PairTests> {
     let l = w.unit();
     let np = w.present.len();
     let fam = Family::new(w);
@@ -655,6 +846,8 @@ pub(super) fn family_tests(w: &FamWork, cp: &CompareParams) -> Vec<PairTests> {
             (list, bounds)
         })
         .collect();
+    // each of the family's sequences' set of homologues (numbering of off)
+    let sets: Option<Vec<Option<u32>>> = hom.filter(|_| w.seq_ids.len() == np).map(|h| w.seq_ids.iter().flatten().map(|&(i, s)| h[i][s]).collect());
     let mut out = Vec::new();
     for a in 0..np {
         for b in a + 1..np {
@@ -675,6 +868,7 @@ pub(super) fn family_tests(w: &FamWork, cp: &CompareParams) -> Vec<PairTests> {
                 p_private: [f64::NAN; 2],
                 classes,
                 diagnostic,
+                homologues: None,
             };
             // nothing to test where the data's statistic is not defined: F_ST
             // without two sequences in each group, private shares of `few`
@@ -686,13 +880,35 @@ pub(super) fn family_tests(w: &FamWork, cp: &CompareParams) -> Vec<PairTests> {
                 t.exhaustive = lab.exhaustive;
                 if !st.fst.is_empty() {
                     debug_assert_eq!(st.fst[0].to_bits(), p.fst.to_bits(), "{} {}", st.fst[0], p.fst);
-                    t.p_fst = p_value(&st.fst);
                 }
-                if !st.private.is_empty() {
-                    let mean: Vec<f64> = st.private.iter().map(|x| (x[0] + x[1]) / 2.0).collect();
-                    t.p_private_mean = p_value(&mean);
-                    t.p_private = [0, 1].map(|x| p_value(&st.private.iter().map(|y| y[x]).collect::<Vec<f64>>()));
+                (t.p_fst, t.p_private_mean, t.p_private) = p_values(&st);
+            }
+            if let Some(set) = &sets {
+                let (s, fixed) = pair_sets(set, off, a, b);
+                let n1 = sequences[0];
+                let mut h = HomTests {
+                    sets: s.len(),
+                    fixed,
+                    relabellings: s.iter().map(|x| choose(x.len(), x.iter().filter(|&&i| i < n1).count())).product(),
+                    permutations: 0,
+                    exhaustive: false,
+                    balanced: fixed == [0, 0] && s.iter().all(|x| 2 * x.iter().filter(|&&i| i < n1).count() == x.len()),
+                    p_fst: f64::NAN,
+                    p_private_mean: f64::NAN,
+                    p_private: [f64::NAN; 2],
+                };
+                if cp.permutations > 0 && (test.0 || test.1) && !s.is_empty() {
+                    let g = Draws::new(cp.seed ^ HOM_SALT, w.family, w.pair_index(a, b));
+                    let lab = set_labels(n1, n1 + sequences[1], &s, cp.permutations, g);
+                    let st = relabelled(w, cp, &fam, (a, b), &lab, &samples, &near, test);
+                    if !st.fst.is_empty() {
+                        debug_assert_eq!(st.fst[0].to_bits(), p.fst.to_bits(), "{} {}", st.fst[0], p.fst);
+                    }
+                    h.permutations = lab.len() - 1;
+                    h.exhaustive = lab.exhaustive;
+                    (h.p_fst, h.p_private_mean, h.p_private) = p_values(&st);
                 }
+                t.homologues = Some(h);
             }
             out.push(t);
         }
@@ -714,21 +930,31 @@ fn symbols(s: u8) -> String {
 /// Header of [`write_tests`].
 pub const TESTS_HEADER: &str = "#family\tgroup1\tgroup2\tsequences1\tsequences2\trelabellings\tpermutations\tmin_p\tfst\tp_fst\tprivate_mean\tp_private_mean\tp_private1\tp_private2\tpositions\tmonomorphic\tshared\tprivate_poly1\tprivate_poly2\tpartly_fixed1\tpartly_fixed2\tprivate_poly_both\tfixed\tdiagnostic";
 
+/// The columns [`write_tests`] adds after [`TESTS_HEADER`]'s when homologues
+/// were declared ([`HomTests`]).
+pub const HOM_TESTS_HEADER: &str = "\thom_sets\thom_fixed1\thom_fixed2\thom_relabellings\thom_permutations\thom_min_p\thom_p_fst\thom_p_private_mean\thom_p_private1\thom_p_private2";
+
+/// A count of relabellings as written: in full below 10¹⁵.
+fn count(x: f64) -> String {
+    if x < 1e15 { format!("{}", x as u64) } else { format!("{x:.3e}") }
+}
+
 /// One row per analysed family and pair of groups that both have it (the
 /// keys and order of [`super::write_pairs`]): permutation tests and site
-/// classes.
+/// classes; with homologues declared, the tests within sets of homologues
+/// after them ([`HOM_TESTS_HEADER`]).
 pub fn write_tests<W: Write>(w: &mut W, c: &super::Comparison) -> io::Result<()> {
-    writeln!(w, "{TESTS_HEADER}")?;
+    writeln!(w, "{TESTS_HEADER}{}", if c.homologues { HOM_TESTS_HEADER } else { "" })?;
     for t in &c.tests {
         let [a, b] = t.groups;
         let k = &t.classes;
-        let relabellings = if t.relabellings < 1e15 { format!("{}", t.relabellings as u64) } else { format!("{:.3e}", t.relabellings) };
+        let relabellings = count(t.relabellings);
         let diagnostic = if t.diagnostic.is_empty() {
             "-".to_string()
         } else {
             t.diagnostic.iter().map(|&(p, x, y)| format!("{}:{}/{}", p + 1, symbols(x), symbols(y))).collect::<Vec<_>>().join(",")
         };
-        writeln!(
+        write!(
             w,
             "X{}\t{}\t{}\t{}\t{}\t{relabellings}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{diagnostic}",
             t.family + 1,
@@ -754,6 +980,26 @@ pub fn write_tests<W: Write>(w: &mut W, c: &super::Comparison) -> io::Result<()>
             k.private_poly_both,
             k.fixed,
         )?;
+        if c.homologues {
+            match &t.homologues {
+                Some(h) => write!(
+                    w,
+                    "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    h.sets,
+                    h.fixed[0],
+                    h.fixed[1],
+                    count(h.relabellings),
+                    h.permutations,
+                    pnum(h.min_p()),
+                    pnum(h.p_fst),
+                    pnum(h.p_private_mean),
+                    pnum(h.p_private[0]),
+                    pnum(h.p_private[1]),
+                )?,
+                None => write!(w, "{}", "\tNA".repeat(10))?,
+            }
+        }
+        writeln!(w)?;
     }
     Ok(())
 }
@@ -958,5 +1204,170 @@ mod tests {
         let (k, _) = site_classes(&f1, &f2, 0.2);
         assert_eq!((k.monomorphic, k.private_poly, k.private_poly_both), (3, [0, 0], 0));
         assert_eq!(symbols(0b10101), "AG-");
+    }
+
+    /// Two groups of `k` sequences, sequence j of each the homologue of the
+    /// other's: chromosome j's type is `chr_pct`% from one founder, each
+    /// sequence 3% from its chromosome's type, with 4 to 12 monomers 2% from
+    /// it. With `effect`, a tenth of the positions differ between the groups
+    /// on every chromosome, each group with its own base there.
+    fn homologue_groups(g: &mut Rng, l: usize, k: usize, chr_pct: u64, effect: bool) -> Vec<Vec<Vec<Vec<u8>>>> {
+        let t0: Vec<u8> = (0..l).map(|_| g.below(4) as u8).collect();
+        let chr: Vec<Vec<u8>> = (0..k).map(|_| t0.iter().map(|&b| g.sym(b, chr_pct)).collect()).collect();
+        let at: Vec<bool> = (0..l).map(|p| effect && p % 10 == 3).collect();
+        let alt0: Vec<u8> = (0..l).map(|_| g.below(4) as u8).collect();
+        let alt = [alt0.clone(), alt0.iter().map(|&b| (b + 1 + g.below(3) as u8) % 4).collect()];
+        (0..2)
+            .map(|h| {
+                (0..k)
+                    .map(|j| {
+                        let founder: Vec<u8> = (0..l).map(|p| if at[p] { alt[h][p] } else { g.sym(chr[j][p], 3) }).collect();
+                        let n = 4 + g.below(9) as usize;
+                        (0..n).map(|_| founder.iter().map(|&b| g.sym(b, 2)).collect()).collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Sequence j of each of two groups of `k` in set j.
+    fn pairs_of(k: usize) -> Vec<Vec<Option<u32>>> {
+        (0..2).map(|_| (0..k).map(|j| Some(j as u32)).collect()).collect()
+    }
+
+    #[test]
+    fn relabellings_within_sets_are_every_way_or_a_seeded_draw() {
+        let as_sets = |lab: &Labels, n: usize| -> Vec<Vec<usize>> { (0..lab.len()).map(|r| (0..n).filter(|&i| lab.get(r, i)).collect()).collect() };
+        // three pairs of homologues (0 with 3, 1 with 4, 2 with 5): 2³ ways,
+        // the data's first and the two groups swapped last, each pair split
+        let sets = vec![vec![0, 3], vec![1, 4], vec![2, 5]];
+        let lab = set_labels(3, 6, &sets, 999, Draws::new(1, 0, 0));
+        let s = as_sets(&lab, 6);
+        assert!(lab.exhaustive);
+        assert_eq!((s.len(), &s[0], &s[7]), (8, &vec![0, 1, 2], &vec![3, 4, 5]));
+        let mut u = s.clone();
+        u.sort();
+        u.dedup();
+        assert_eq!(u.len(), 8);
+        assert!(s.iter().all(|x| sets.iter().all(|p| p.iter().filter(|i| x.contains(i)).count() == 1)), "{s:?}");
+        // one set short of the 8 ways: drawn instead
+        assert!(!set_labels(3, 6, &sets, 7, Draws::new(1, 0, 0)).exhaustive);
+        // 3 keeps group 1 and 6 and 7 group 2 (in no set); a set of two of
+        // group 1 and one of group 2: 2 × 3 ways
+        let sets = vec![vec![0, 4], vec![1, 2, 5]];
+        let s = as_sets(&set_labels(4, 8, &sets, 999, Draws::new(1, 0, 0)), 8);
+        assert_eq!(s.len(), 6);
+        assert!(s.iter().all(|x| x.len() == 4 && x.contains(&3) && !x.contains(&6) && !x.contains(&7)), "{s:?}");
+        assert!(s.iter().all(|x| [1, 2, 5].iter().filter(|i| x.contains(i)).count() == 2), "{s:?}");
+        // one set of every sequence: the free relabellings, worked out or
+        // drawn, in the same order
+        for (n1, n, perms) in [(2, 5, 999), (8, 16, 999), (40, 90, 50)] {
+            let all = vec![(0..n).collect::<Vec<usize>>()];
+            assert_eq!(set_labels(n1, n, &all, perms, Draws::new(1, 3, 2)).bits, labels(n1, n, perms, Draws::new(1, 3, 2)).bits);
+        }
+        // seven pairs, 50 drawn: each pair split, the same from the same seed
+        let sets: Vec<Vec<usize>> = (0..7).map(|j| vec![j, 7 + j]).collect();
+        let lab = set_labels(7, 14, &sets, 50, Draws::new(5, 1, 0));
+        assert!(!lab.exhaustive && lab.len() == 51);
+        assert!(as_sets(&lab, 14).iter().all(|x| sets.iter().all(|p| p.iter().filter(|i| x.contains(i)).count() == 1)));
+        assert_eq!(lab.bits, set_labels(7, 14, &sets, 50, Draws::new(5, 1, 0)).bits);
+        assert_eq!(set_labels(7, 14, &sets, 128, Draws::new(5, 1, 0)).len(), 128);
+        // the sets of a pair of groups: those with sequences of both; family
+        // sequences 0..3 of group 0, 3..5 of group 1, 5..8 of group 2
+        let set = [Some(0), Some(1), None, Some(0), Some(2), Some(1), Some(1), Some(0)];
+        let off = [0, 3, 5, 8];
+        assert_eq!(pair_sets(&set, &off, 0, 1), (vec![vec![0, 3]], [2, 1]));
+        assert_eq!(pair_sets(&set, &off, 0, 2), (vec![vec![0, 5], vec![1, 3, 4]], [1, 0]));
+        assert_eq!(pair_sets(&set, &off, 1, 2), (vec![vec![0, 4]], [1, 2]));
+    }
+
+    /// Four pairs of homologues: the 16 ways to swap them or not, F_ST
+    /// worked out again from the groups dealt out each way, give p by hand;
+    /// a difference shared by every chromosome of a group gives the smallest
+    /// p, 2/16. The free tests are those made without homologues.
+    #[test]
+    fn tests_within_homologues_by_hand() {
+        let mut g = Rng(0x40a1);
+        let (l, k) = (60, 4);
+        let cp = CompareParams { sample: 40, permutations: 999, replicates: 0, ..CompareParams::default() };
+        for effect in [true, false, false] {
+            let groups = homologue_groups(&mut g, l, k, 10, effect);
+            let mut w = work_of(2, l, &groups, &cp);
+            w.nearest(&cp);
+            let free = &family_tests(&w, &cp, None)[0];
+            let t = &family_tests(&w, &cp, Some(&pairs_of(k)))[0];
+            assert!(free.homologues.is_none());
+            let p = |t: &PairTests| format!("{:?}", (t.permutations, t.p_fst, t.p_private_mean, t.p_private));
+            assert_eq!(p(free), p(t));
+            let h = t.homologues.as_ref().unwrap();
+            assert_eq!((h.sets, h.fixed, h.relabellings, h.permutations, h.exhaustive, h.balanced), (4, [0, 0], 16.0, 15, true, true), "{h:?}");
+            assert_eq!(h.min_p(), 2.0 / 16.0);
+            // by hand: sequence j of group h goes to group h, or to the other
+            // when bit j of m is set
+            let data = w.pairs[0].fst;
+            let ge = (0..16usize)
+                .filter(|m| {
+                    let dealt: Vec<Vec<Vec<Vec<u8>>>> = (0..2).map(|h| (0..k).map(|j| groups[h ^ (m >> j & 1)][j].clone()).collect()).collect();
+                    work_of(2, l, &dealt, &cp).pairs[0].fst >= data - EPS
+                })
+                .count();
+            assert_eq!(h.p_fst, ge as f64 / 16.0, "{h:?}");
+            if effect {
+                assert_eq!(h.p_fst, 2.0 / 16.0, "{h:?}");
+            }
+            assert!(h.p_private_mean.is_finite() && h.p_private.iter().all(|x| x.is_finite()), "{h:?}");
+        }
+        // a sequence of group 0 in no set keeps its group: 2³ ways, no swap
+        let groups = homologue_groups(&mut g, l, k, 10, true);
+        let mut w = work_of(2, l, &groups, &cp);
+        w.nearest(&cp);
+        let mut hom = pairs_of(k);
+        hom[0][3] = None;
+        let h = family_tests(&w, &cp, Some(&hom))[0].homologues.clone().unwrap();
+        assert_eq!((h.sets, h.fixed, h.relabellings, h.permutations, h.balanced), (3, [1, 1], 8.0, 7, false), "{h:?}");
+        assert_eq!(h.min_p(), 1.0 / 8.0);
+        // no set with sequences of both groups: nothing to test
+        let h = family_tests(&w, &cp, Some(&vec![vec![Some(0); k], vec![Some(1); k]]))[0].homologues.clone().unwrap();
+        assert_eq!((h.sets, h.fixed, h.relabellings, h.permutations), (0, [4, 4], 1.0, 0), "{h:?}");
+        assert!(h.p_fst.is_nan() && h.min_p().is_nan());
+    }
+
+    /// The null calibration of the tests within homologues: each pair of
+    /// homologues drawn alike from its chromosome's type (chromosomes 10%
+    /// apart) and nothing shared by a group's chromosomes. With six pairs
+    /// there are 64 relabellings and p < 0.05 only at 2/64, which an exact
+    /// test gives 1 time in 32; groups that differ on every chromosome give it
+    /// every time. The free test, conservative here, is printed beside it
+    /// (`cargo test --lib homologues_hold -- --nocapture`).
+    #[test]
+    fn tests_within_homologues_hold_their_level() {
+        let mut g = Rng(0x7e58);
+        let (l, k, reps) = (60, 6, 120);
+        let cp = CompareParams { sample: 30, permutations: 999, replicates: 0, ..CompareParams::default() };
+        let hom = pairs_of(k);
+        for effect in [false, true] {
+            let (mut fst, mut private, mut free, mut tested) = (0, 0, 0, 0);
+            for _ in 0..reps {
+                let groups = homologue_groups(&mut g, l, k, 10, effect);
+                let mut w = work_of(2, l, &groups, &cp);
+                w.nearest(&cp);
+                let t = &family_tests(&w, &cp, Some(&hom))[0];
+                let h = t.homologues.as_ref().unwrap();
+                assert_eq!((h.relabellings, h.min_p()), (64.0, 2.0 / 64.0));
+                fst += usize::from(h.p_fst < 0.05);
+                free += usize::from(t.p_fst < 0.05);
+                if h.p_private_mean.is_finite() {
+                    tested += 1;
+                    private += usize::from(h.p_private_mean < 0.05);
+                }
+            }
+            println!("effect {effect}: p_fst < 0.05 in {fst} of {reps} within homologues, {free} free; p_private_mean < 0.05 in {private} of {tested}");
+            if effect {
+                assert_eq!(fst, reps);
+            } else {
+                // Binomial(120, 1/32) has mean 3.75; 12 or more has probability under 0.001
+                assert!(fst < 12 && private < 12 && free < 12, "{fst} {private} {free}");
+            }
+        }
     }
 }

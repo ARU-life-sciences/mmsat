@@ -28,6 +28,10 @@ and runs of monomers copied between the groups recently (exchange); and per pair
 (--permutations relabellings of the sequences between the two groups: is F_ST, or are the private \
 shares, more than chance gives?) and site classes (monomorphic, shared, private, partly fixed or \
 fixed at each position).\n\n\
+Homologues: with --homologues, a TSV naming sets of homologous sequences (sequence<TAB>set, or \
+input<TAB>sequence<TAB>set; chromosome 1 of each accession or haplotype, say), the permutation tests \
+are made again relabelling sequences only within each set (columns hom_* of compare_tests.tsv): do \
+the groups differ the same way on every chromosome?\n\n\
 Groups: each input is one group, named after its file (or --names); or, with --groups, a TSV maps \
 sequences to groups (sequence<TAB>group, or input<TAB>sequence<TAB>group) and sequences not in it \
 are left out.\n\n\
@@ -161,6 +165,11 @@ pub struct CompareArgs {
     /// for the site classes (above 0, at most 0.2)
     #[arg(long, default_value_t = 0.1, value_parser = site_freq, help_heading = "Comparing")]
     site_freq: f64,
+    /// TSV of sequence<TAB>set, or input<TAB>sequence<TAB>set, naming sets of homologous
+    /// sequences: the permutation tests are made again relabelling sequences only within each set
+    /// (columns hom_* of compare_tests.tsv)
+    #[arg(long, value_name = "TSV", help_heading = "Comparing")]
+    homologues: Option<PathBuf>,
     /// Skip the runs of monomers copied between groups
     #[arg(long, help_heading = "Comparing")]
     no_exchange: bool,
@@ -224,8 +233,8 @@ fn site_freq(s: &str) -> std::result::Result<f64, String> {
     }
 }
 
-/// Groups by (input or "", sequence).
-fn read_groups(path: &Path) -> Result<HashMap<(String, String), String>> {
+/// Groups (or sets of homologues, `what`) by (input or "", sequence).
+fn read_groups(path: &Path, what: &str) -> Result<HashMap<(String, String), String>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut m = HashMap::new();
     for (i, line) in BufReader::new(f).lines().enumerate() {
@@ -237,10 +246,10 @@ fn read_groups(path: &Path) -> Result<HashMap<(String, String), String>> {
         let (input, seq, group) = match f.as_slice() {
             [s, g] => ("", *s, *g),
             [i, s, g] => (*i, *s, *g),
-            _ => bail!("{} line {}: expected sequence<TAB>group or input<TAB>sequence<TAB>group", path.display(), i + 1),
+            _ => bail!("{} line {}: expected sequence<TAB>{what} or input<TAB>sequence<TAB>{what}", path.display(), i + 1),
         };
         if seq.is_empty() || group.is_empty() {
-            bail!("{} line {}: empty sequence or group", path.display(), i + 1);
+            bail!("{} line {}: empty sequence or {what}", path.display(), i + 1);
         }
         if m.insert((input.to_string(), seq.to_string()), group.to_string()).is_some() {
             bail!("{} line {}: {seq} listed twice", path.display(), i + 1);
@@ -253,6 +262,7 @@ fn read_groups(path: &Path) -> Result<HashMap<(String, String), String>> {
 pub fn run(la: &LogArgs, a: &CompareArgs) {
     let mut inputs = a.inputs.clone();
     inputs.extend(a.groups.clone());
+    inputs.extend(a.homologues.clone());
     let nt = threads(a.threads);
     run_logged(la, "compare", nt, &inputs, (a.no_provenance, a.provenance_full), |prov| compare(a, nt, prov));
 }
@@ -277,7 +287,8 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             bail!("two inputs are named {n}; give --names");
         }
     }
-    let groups = a.groups.as_deref().map(read_groups).transpose()?;
+    let groups = a.groups.as_deref().map(|p| read_groups(p, "group")).transpose()?;
+    let homologues = a.homologues.as_deref().map(|p| read_groups(p, "set")).transpose()?;
     if groups.is_none() && a.inputs.len() < 2 {
         bail!("one input: give --groups to split it into groups");
     }
@@ -306,6 +317,10 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         ..CompareParams::default()
     };
     let mut c = Comparer::new(p, cp);
+    if let Some(h) = &homologues {
+        let h = h.clone();
+        c.homologues(move |input, seq| h.get(&(input.to_string(), seq.to_string())).or_else(|| h.get(&(String::new(), seq.to_string()))).cloned());
+    }
     for s in saved.iter().flatten() {
         c.check_saved(s, a.any_version)?;
     }
@@ -409,6 +424,21 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             t.hors_s
         );
     }
+    // with --homologues: the sets with sequences in a group, and the rows tested within them
+    let hom_sum = homologues.as_ref().map(|h| {
+        let mut sets: Vec<&String> = r
+            .inputs
+            .iter()
+            .flat_map(|x| x.seq_names.iter().zip(&x.seq_groups).filter(|g| g.1.is_some()).map(move |(s, _)| (x.name.clone(), s)))
+            .filter_map(|(i, s)| h.get(&(i, s.clone())).or_else(|| h.get(&(String::new(), s.clone()))))
+            .collect();
+        sets.sort_unstable();
+        sets.dedup();
+        let tested = r.tests.iter().filter(|t| t.homologues.as_ref().is_some_and(|x| x.permutations > 0)).count();
+        step!("homologues: {} sets with sequences in a group; {tested} of {} pairs tested within them", sets.len(), r.tests.len());
+        format!("\"homologues\":{{\"sets\":{},\"tested\":{tested}}},", sets.len())
+    });
+    let hom_sum = hom_sum.unwrap_or_default();
     let secs = t0.elapsed().as_secs_f64();
     step!(
         "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s, tests {:.1}s, assign {:.1}s; {secs:.1}s on {nt} threads",
@@ -475,7 +505,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         };
         println!(
             "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}{tr_out}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}{tr_sum}\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}{tr_sum}{hom_sum}\
 \"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}{hor_secs}{tr_stage}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),

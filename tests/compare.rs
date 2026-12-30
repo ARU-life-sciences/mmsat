@@ -741,25 +741,96 @@ fn permutation_tests_do_not_depend_on_threads_and_change_nothing_else() {
     assert!(rows[1..].iter().all(|l| l.split('\t').nth(9) == Some("NA")), "{rows:?}");
 }
 
+/// Chromosomes of two groups, chromosome j of each from one founder: an
+/// array of `COPIES` copies 1% from it between random flanks.
+fn homologue_chromosomes(r: &mut Rng, founders: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    founders
+        .iter()
+        .map(|f| {
+            let founder = r.subst(f, 10);
+            let mut s = r.seq(3000);
+            for _ in 0..COPIES {
+                s.extend(r.mutate(&founder, 10));
+            }
+            s.extend(r.seq(3000));
+            s
+        })
+        .collect()
+}
+
+/// Homologues declared (chromosome j of each group in set `chrj`): the tests
+/// within them are made, 2⁵ relabellings for five pairs, the smallest p
+/// 2/32 for groups apart on every chromosome; every table, and the first 24
+/// columns of the tests table, are as without; the same on any thread
+/// count. A chromosome in no set keeps its group, and so does its
+/// homologue, whose set has no sequence of the other group.
+#[test]
+fn homologue_tests_add_columns_and_change_nothing_else() {
+    let mut r = Rng(0x40_0031);
+    let (a, b) = variants(&mut r);
+    let fa: Vec<Vec<u8>> = (0..5).map(|_| r.subst(&a, 30)).collect();
+    let fb: Vec<Vec<u8>> = (0..5).map(|_| r.subst(&b, 30)).collect();
+    let ga = named("A", homologue_chromosomes(&mut r, &fa));
+    let gb = named("B", homologue_chromosomes(&mut r, &fb));
+    let run = |threads: usize, hom: Option<fn(&str, &str) -> Option<String>>| {
+        let cp = CompareParams { exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut c = Comparer::new(Params::default(), cp);
+            if let Some(h) = hom {
+                c.homologues(h);
+            }
+            c.add_sequences("A", &ga, |_| Some("A".to_string()));
+            c.add_sequences("B", &gb, |_| Some("B".to_string()));
+            c.finish()
+        })
+    };
+    let chr: fn(&str, &str) -> Option<String> = |_, s| Some(s[1..].to_string());
+    let (without, with, with1) = (run(4, None), run(4, Some(chr)), run(1, Some(chr)));
+    assert!(!without.homologues && with.homologues);
+    assert_eq!(tables(&without), tables(&with));
+    assert_eq!(tests_table(&with), tests_table(&with1));
+    let (t0, t1) = (tests_table(&without), tests_table(&with));
+    assert_eq!(t0.lines().next().unwrap(), mmsat::compare::TESTS_HEADER);
+    assert_eq!(t1.lines().next().unwrap(), format!("{}{}", mmsat::compare::TESTS_HEADER, mmsat::compare::HOM_TESTS_HEADER));
+    let cut = |s: &str| s.lines().map(|l| l.split('\t').take(24).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>();
+    assert_eq!(cut(&t0), cut(&t1));
+    assert!(t1.lines().all(|l| l.split('\t').count() == 34), "{t1}");
+    let t = tests_of(&with, "A", "B");
+    let h = t.homologues.as_ref().expect("tests within homologues");
+    assert_eq!((h.sets, h.fixed, h.relabellings, h.permutations, h.exhaustive, h.balanced), (5, [0, 0], 32.0, 31, true, true), "{h:?}");
+    assert!((h.min_p() - 2.0 / 32.0).abs() < 1e-12 && (h.p_fst - 2.0 / 32.0).abs() < 1e-12, "{h:?}");
+    assert!(tests_of(&without, "A", "B").homologues.is_none());
+    // chromosome 5 of A in no set
+    let some: fn(&str, &str) -> Option<String> = |_, s| (s != "Achr5").then(|| s[1..].to_string());
+    let c = run(4, Some(some));
+    let h = tests_of(&c, "A", "B").homologues.clone().unwrap();
+    assert_eq!((h.sets, h.fixed, h.relabellings, h.permutations, h.balanced), (4, [1, 1], 16.0, 15, false), "{h:?}");
+    assert!((h.min_p() - 1.0 / 16.0).abs() < 1e-12 && (h.p_fst - 1.0 / 16.0).abs() < 1e-12, "{h:?}");
+}
+
 /// Type I error and power of the permutation tests over many seeds: groups
 /// drawn from one pool (each chromosome of either type at random, `pool`, or
-/// all of one, `pool1`), apart (`separate`), or a takeover leaving two fifths
-/// of the receiving group's chromosomes of its own type, at 4 or 8
+/// all of one, `pool1`, or each group's chromosome j 1% from one founder of
+/// either type, `homologues`), apart (`separate`), or a takeover leaving two
+/// fifths of the receiving group's chromosomes of its own type, at 4 or 8
 /// chromosomes per group and 1.5% or 3% between chromosomes within a type.
 /// Prints per scenario the replicates with p under 0.05 and 0.01 for F_ST,
-/// the mean private share and the receiving group's share; `LINES=1` also
-/// prints a `p` line per replicate
+/// the mean private share and the receiving group's share, and with p under
+/// 0.05 for F_ST and the mean private share within homologues (chromosome j
+/// of each group in set j); `LINES=1` also prints a `p` line per replicate
 /// (`REPLICATES=200 cargo test --release --test compare -- --ignored permutation_tests_over --nocapture`).
 #[test]
 #[ignore]
 fn permutation_tests_over_replicates() {
     let seeds: u64 = std::env::var("REPLICATES").ok().and_then(|x| x.parse().ok()).unwrap_or(20);
     let lines = std::env::var_os("LINES").is_some();
-    println!("scenario\tn\tdrift\treplicates\tmin_p\tfst_05\tfst_01\tfst_tested\tprivate_05\tprivate_01\tprivate_tested\tprivate2_05\tcalls");
-    for scenario in ["pool", "pool1", "separate", "takeover"] {
+    println!("scenario\tn\tdrift\treplicates\tmin_p\tfst_05\tfst_01\tfst_tested\tprivate_05\tprivate_01\tprivate_tested\tprivate2_05\thom_min_p\thom_fst_05\thom_private_05\thom_tested\tcalls");
+    for scenario in ["pool", "pool1", "homologues", "separate", "takeover"] {
         for n in [4usize, 8] {
             for drift in [15u64, 30] {
                 let (mut f05, mut f01, mut ft, mut p05, mut p01, mut pt, mut q05) = (0, 0, 0, 0, 0, 0, 0);
+                let (mut hf05, mut hp05, mut ht, mut hom_min_p) = (0, 0, 0, f64::NAN);
                 let mut calls: std::collections::BTreeMap<&str, usize> = Default::default();
                 let mut min_p = f64::NAN;
                 for seed in 0..seeds {
@@ -773,6 +844,15 @@ fn permutation_tests_over_replicates() {
                         "pool" => vec![("A", chrs(&mut r, n, &random)), ("B", chrs(&mut r, n, &random))],
                         "pool1" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| true))],
                         "separate" => vec![("A", chrs(&mut r, n, &|_, _| true)), ("B", chrs(&mut r, n, &|_, _| false))],
+                        "homologues" => {
+                            let founders: Vec<Vec<u8>> = (0..n)
+                                .map(|_| {
+                                    let t = if r.next().is_multiple_of(2) { a.clone() } else { b.clone() };
+                                    r.subst(&t, drift)
+                                })
+                                .collect();
+                            vec![("A", homologue_chromosomes(&mut r, &founders)), ("B", homologue_chromosomes(&mut r, &founders))]
+                        }
                         _ => {
                             let nb = n + n / 4;
                             let own = (nb * 2).div_ceil(5);
@@ -780,6 +860,7 @@ fn permutation_tests_over_replicates() {
                         }
                     };
                     let mut c = Comparer::new(Params::default(), CompareParams { exchange: None, ..CompareParams::default() });
+                    c.homologues(|_, s| Some(s[1..].to_string()));
                     for (g, s) in &groups {
                         let name = g.to_string();
                         c.add_sequences(g, &named(g, s.clone()), |_| Some(name.clone()));
@@ -789,6 +870,13 @@ fn permutation_tests_over_replicates() {
                     let t = tests_of(&c, "A", "B");
                     *calls.entry(p.call.as_str()).or_default() += 1;
                     min_p = t.min_p();
+                    let h = t.homologues.as_ref().expect("homologues declared");
+                    hom_min_p = h.min_p();
+                    if h.p_fst.is_finite() {
+                        ht += 1;
+                        hf05 += usize::from(h.p_fst < 0.05);
+                        hp05 += usize::from(h.p_private_mean < 0.05);
+                    }
                     if t.p_fst.is_finite() {
                         ft += 1;
                         f05 += usize::from(t.p_fst < 0.05);
@@ -817,7 +905,7 @@ fn permutation_tests_over_replicates() {
                     }
                 }
                 let calls: Vec<String> = calls.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                println!("{scenario}\t{n}\t{drift}\t{seeds}\t{min_p:.4}\t{f05}\t{f01}\t{ft}\t{p05}\t{p01}\t{pt}\t{q05}\t{}", calls.join(","));
+                println!("{scenario}\t{n}\t{drift}\t{seeds}\t{min_p:.4}\t{f05}\t{f01}\t{ft}\t{p05}\t{p01}\t{pt}\t{q05}\t{hom_min_p:.4}\t{hf05}\t{hp05}\t{ht}\t{}", calls.join(","));
             }
         }
     }

@@ -178,7 +178,7 @@ use std::time::Instant;
 pub mod saved_run;
 pub use saved_run::{Found, InputMeta, SavedRun};
 mod perm;
-pub use perm::{PairTests, SiteClasses, TESTS_HEADER, write_tests};
+pub use perm::{HOM_TESTS_HEADER, HomTests, PairTests, SiteClasses, TESTS_HEADER, write_tests};
 #[path = "compare_assign.rs"]
 mod assign;
 pub use assign::{ASSIGN_HEADER, Assign, Neighbour, SEQUENCES_HEADER, SeqNeighbours, Tree, write_assign, write_sequences, write_trees};
@@ -669,6 +669,10 @@ pub struct Comparison {
     /// pair of groups that both have it, by family, then first group, then
     /// second.
     pub hors: Vec<HorStats>,
+    /// Whether homologues were declared ([`Comparer::homologues`]): each of
+    /// `tests` then has its [`PairTests::homologues`], and `write_tests`
+    /// writes their columns.
+    pub homologues: bool,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -733,7 +737,14 @@ pub struct Comparer {
     /// each input's arrays on sequences in a group, when asked for
     /// ([`crate::compare_traces`])
     spans: Option<Vec<Vec<crate::compare_traces::ArraySpan>>>,
+    /// each sequence's set of homologues, by input and sequence name
+    /// ([`Comparer::homologues`])
+    homologues: Option<HomologueSets>,
 }
+
+/// [`Comparer::homologues`]'s function: a sequence's set of homologues from
+/// its input's name and its own.
+type HomologueSets = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 impl Comparer {
     /// A comparer running the engine with `p` (its analyses and TRF's
@@ -741,7 +752,27 @@ impl Comparer {
     /// comparing with `cp`.
     pub fn new(p: Params, cp: CompareParams) -> Self {
         let p = Params { analyses: Analyses::default(), keep_copies: false, tandem_stats: false, ..p };
-        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new(), spans: None }
+        Self { p, cp, groups: Vec::new(), group_index: HashMap::new(), inputs: Vec::new(), spans: None, homologues: None }
+    }
+
+    /// Declares homologous sequences, for permutation tests that relabel a
+    /// pair's sequences only within sets of homologues ([`HomTests`]; notes
+    /// in `src/compare/perm.rs`): `set(input, sequence)` names a sequence's
+    /// set, from its input's name and its own, or `None` for none. Sequences
+    /// of different groups in one set are homologues (chromosome 1 of each
+    /// accession, say); a set may hold several sequences of a group, and
+    /// sequences of more than two groups, of which each pair of groups
+    /// relabels its own. A sequence in no set, or in a set with sequences of
+    /// one of the pair's groups only, keeps its group. Applies to every
+    /// input, whenever added; without it the comparison is as before.
+    ///
+    /// ```
+    /// # let mut c = mmsat::compare::Comparer::new(mmsat::Params::default(), Default::default());
+    /// // chr1 of input a with chr1 of input b, and so on
+    /// c.homologues(|_input, seq| Some(seq.to_string()));
+    /// ```
+    pub fn homologues(&mut self, set: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
+        self.homologues = Some(Box::new(set));
     }
 
     /// Keeps where every array of the inputs added from now on lies, for
@@ -829,7 +860,25 @@ impl Comparer {
 
     /// Matches the families across inputs and analyses the shared ones.
     pub fn finish(self) -> Comparison {
-        let Comparer { cp, groups, mut inputs, .. } = self;
+        let Comparer { cp, groups, mut inputs, homologues, .. } = self;
+        // each input's sequences' sets of homologues, numbered
+        let hom_sets: Option<Vec<Vec<Option<u32>>>> = homologues.map(|set| {
+            let mut ids: HashMap<String, u32> = HashMap::new();
+            inputs
+                .iter()
+                .map(|x| {
+                    x.info
+                        .seq_names
+                        .iter()
+                        .map(|s| {
+                            let k = set(&x.info.name, s)?;
+                            let n = ids.len() as u32;
+                            Some(*ids.entry(k).or_insert(n))
+                        })
+                        .collect()
+                })
+                .collect()
+        });
         let ng = groups.len();
         let mut t = CompareTimings { find_s: inputs.iter().map(|x| x.info.seconds).sum(), ..CompareTimings::default() };
         let timing = std::env::var_os("MMSAT_TIMING").is_some();
@@ -899,7 +948,7 @@ impl Comparer {
             eprintln!("compare: assign {:.2}s{}", t.assign_s, mem());
         }
         let t6 = Instant::now();
-        let tests: Vec<Vec<PairTests>> = works.par_iter().with_max_len(1).map(|w| perm::family_tests(w, &cp)).collect();
+        let tests: Vec<Vec<PairTests>> = works.par_iter().with_max_len(1).map(|w| perm::family_tests(w, &cp, hom_sets.as_deref())).collect();
         t.tests_s = t6.elapsed().as_secs_f64();
         if timing {
             eprintln!("compare: tests {:.2}s{}", t.tests_s, mem());
@@ -927,6 +976,7 @@ impl Comparer {
             sequences: Vec::new(),
             trees: Vec::new(),
             hors,
+            homologues: hom_sets.is_some(),
             timings: t,
         };
         for mut w in works {
@@ -1995,6 +2045,8 @@ struct FamWork {
     arrays: Vec<CrossArray>,
     /// per present group: its sequences' monomers, as ranges of `set`
     seqs: Vec<Vec<(usize, usize)>>,
+    /// per present group: its sequences' input and number in it, as `seqs`
+    seq_ids: Vec<Vec<(usize, usize)>>,
     /// per present group: counts at each position
     sites: Vec<Sites>,
     /// per present group: its eligible monomers
@@ -2134,6 +2186,7 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         }
     }
     let mut seqs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); present.len()];
+    let mut seq_ids: Vec<Vec<(usize, usize)>> = vec![Vec::new(); present.len()];
     let mut gi = 0;
     for (k, x) in arr.iter().enumerate() {
         while present[gi].0 != x.0 {
@@ -2141,6 +2194,7 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         }
         if seqs[gi].last() != Some(&seq_mono[k]) {
             seqs[gi].push(seq_mono[k]);
+            seq_ids[gi].push((x.1, x.2));
         }
     }
     let arrays: Vec<CrossArray> = arr
@@ -2178,6 +2232,7 @@ fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &ComparePara
         divs,
         arrays,
         seqs,
+        seq_ids,
         sites: Vec::new(),
         eligible,
         gstats: Vec::new(),
@@ -3147,6 +3202,8 @@ mod tests {
             divs: Vec::new(),
             arrays: Vec::new(),
             seqs,
+            // group k as input k, its sequences numbered in order
+            seq_ids: groups.iter().enumerate().map(|(k, ss)| (0..ss.len()).map(|j| (k, j)).collect()).collect(),
             sites: Vec::new(),
             eligible,
             gstats: Vec::new(),

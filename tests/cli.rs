@@ -667,6 +667,36 @@ fn compare_writes_its_tables_and_calls_two_variants_separate() {
     assert!(json2.contains("compare_trees.nwk\"") && json_num(&json2, "trees") == 1, "{json2}");
 }
 
+/// --homologues (chromosome c of each genome in one set): compare_tests.tsv gains the hom_*
+/// columns, 2³ relabellings for three pairs, and the variants apart on every chromosome give the
+/// smallest p, 2/8; its first 24 columns and every other table are as without; the log and the
+/// JSON say how many sets and pairs.
+#[test]
+fn compare_homologues_add_tests_within_sets() {
+    let d = dir();
+    let (pa, pb) = compare_genomes(&d);
+    let hom = d.join("cmp_hom.tsv");
+    std::fs::write(&hom, "cmpA\ta1\tc1\ncmpA\ta2\tc2\ncmpA\ta3\tc3\nb1\tc1\nb2\tc2\nb3\tc3\n").unwrap();
+    let (plain, with) = (d.join("hp0"), d.join("hp1"));
+    let (code, json0, err) = compare_run(&[pa.to_str().unwrap(), pb.to_str().unwrap(), "-o", plain.to_str().unwrap(), "--json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, json1, err) = compare_run(&[pa.to_str().unwrap(), pb.to_str().unwrap(), "-o", with.to_str().unwrap(), "--json", "--homologues", hom.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(compare_tables(&with), compare_tables(&plain));
+    let (t0, t1) = (read_table(&plain, ".compare_tests.tsv"), read_table(&with, ".compare_tests.tsv"));
+    let cut = |s: &str| s.lines().map(|l| l.split('\t').take(24).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>();
+    assert_eq!(cut(&t1), cut(&t0));
+    assert!(!t0.contains("hom_"), "{t0}");
+    let head: Vec<&str> = t1.lines().next().unwrap().split('\t').collect();
+    let row: Vec<&str> = t1.lines().nth(1).unwrap().split('\t').collect();
+    let col = |name: &str| row[head.iter().position(|h| *h == name).unwrap_or_else(|| panic!("{name}: {t1}"))];
+    let got: Vec<&str> = ["hom_sets", "hom_fixed1", "hom_fixed2", "hom_relabellings", "hom_permutations", "hom_min_p", "hom_p_fst"].iter().map(|c| col(c)).collect();
+    assert_eq!(got, ["3", "0", "0", "8", "7", "0.250000", "0.250000"], "{t1}");
+    assert_eq!(head.len(), 34);
+    assert!(err.contains("homologues: 3 sets with sequences in a group; 1 of 1 pairs tested within them"), "{err}");
+    assert!(json1.contains("\"homologues\":{\"sets\":3,\"tested\":1},") && !json0.contains("homologues"), "{json1}");
+}
+
 #[test]
 fn compare_rejects_bad_arguments() {
     let d = dir();
@@ -679,6 +709,7 @@ fn compare_rejects_bad_arguments() {
         (vec![a, b, "-o", o, "--names", "x"], "1 names for 2 inputs"),
         (vec![a, a, "-o", o], "two inputs are named cmpA"),
         (vec![a, b, "-o", o, "--groups", "/nonexistent/g.tsv"], "/nonexistent/g.tsv"),
+        (vec![a, b, "-o", o, "--homologues", "/nonexistent/h.tsv"], "/nonexistent/h.tsv"),
     ] {
         let (code, out, err) = compare_run(&args);
         assert_eq!(code, Some(1), "{args:?}");
