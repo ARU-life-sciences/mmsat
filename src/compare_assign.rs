@@ -654,6 +654,7 @@ mod tests {
             divs: vec![crate::analyses::ArrayDivergence::default(); arrays.len()],
             arrays,
             seqs,
+            seq_ids: Vec::new(),
             sites: Vec::new(),
             eligible,
             gstats: Vec::new(),
