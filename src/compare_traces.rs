@@ -2361,13 +2361,13 @@ mod tests {
             let g = 10_000 + (rnd(&mut x) % 20_000) as usize;
             let mut slots = [(u32::MAX, 0u32); GATE_SEEDS];
             for s in slots.iter_mut() {
-                if rnd(&mut x) % 4 != 0 {
+                if !rnd(&mut x).is_multiple_of(4) {
                     *s = ((g - (rnd(&mut x) % (2 * l as u64)) as usize) as u32, (rnd(&mut x) % l as u64) as u32);
                 }
             }
             // an earlier seed on about this diagonal now and then
             let off = (rnd(&mut x) % l as u64) as usize;
-            if rnd(&mut x) % 2 == 0 {
+            if rnd(&mut x).is_multiple_of(2) {
                 let i = (rnd(&mut x) as usize) % GATE_SEEDS;
                 let d = (g % l + l - off) % l;
                 slots[i] = ((g - (rnd(&mut x) % (l as u64 + l as u64 / 4)) as usize) as u32, ((d + (rnd(&mut x) % 40) as usize) % l) as u32);
@@ -2518,7 +2518,7 @@ mod tests {
             for _ in 0..150 {
                 let f = (rnd(&mut x) as usize) % fams.len();
                 let which = (rnd(&mut x) % 4) as usize;
-                let p = &fams[f].pats[if rnd(&mut x) % 5 == 0 { which } else { which % 2 }];
+                let p = &fams[f].pats[if rnd(&mut x).is_multiple_of(5) { which } else { which % 2 }];
                 let l = p.len();
                 let rot = (rnd(&mut x) as usize) % l;
                 let pm = rnd(&mut x) % 45;
@@ -2526,7 +2526,7 @@ mod tests {
                     // a single copy, or two or three, or part of one
                     0 | 1 => {
                         let n = 1 + (rnd(&mut x) % 3) as usize;
-                        let len = if rnd(&mut x) % 2 == 0 { n * l } else { l / 3 + (rnd(&mut x) as usize) % (l / 2) };
+                        let len = if rnd(&mut x).is_multiple_of(2) { n * l } else { l / 3 + (rnd(&mut x) as usize) % (l / 2) };
                         seq.extend(mutated_copy(&mut x, p, rot, len, pm));
                     }
                     // an array, declared

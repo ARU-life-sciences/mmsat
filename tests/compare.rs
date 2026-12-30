@@ -1379,9 +1379,9 @@ fn traces_read_from_files_are_those_of_the_sequences() {
         let mut ins = Vec::new();
         let mut at = 1_000;
         while at + 5_000 < len {
-            let (u, minus) = ([&m, &s, &long][(r.next() % 3) as usize], r.next() % 2 == 0);
+            let (u, minus) = ([&m, &s, &long][(r.next() % 3) as usize], r.next().is_multiple_of(2));
             let k = (r.next() as usize) % u.len();
-            let part = if r.next() % 2 == 0 { u.len() } else { 150.min(u.len() / 2) + (r.next() as usize) % (u.len() / 2) };
+            let part = if r.next().is_multiple_of(2) { u.len() } else { 150.min(u.len() / 2) + (r.next() as usize) % (u.len() / 2) };
             let pm = r.next() % 150;
             let mut c = r.mutate(&rotation(u, k), pm);
             c.truncate(part);
