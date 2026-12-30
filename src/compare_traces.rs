@@ -170,6 +170,8 @@ const SHORT_LEN: usize = 64;
 /// Seed lengths.
 const K_SHORT: usize = 12;
 const K_LONG: usize = 14;
+// a seed start's k-mer and index share a word in `Search::scan`
+const _: () = assert!(K_SHORT < K_LONG && K_LONG <= 15);
 /// Bases of a k-mer that pick its bucket in an index.
 const PREFIX: usize = 10;
 /// k-mers repeating with this period or less are no seeds.
@@ -429,6 +431,22 @@ impl KIndex {
         (km >> ((2 * self.k).saturating_sub(PRESENT_BITS))) as usize
     }
 
+    /// Asks for the word of [`KIndex::present`] holding k-mer `km`'s bit
+    /// to be brought into the cache (on x86-64; nothing elsewhere).
+    #[inline]
+    fn want(&self, km: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(w) = self.present.get(self.present_bit(km) >> 6) {
+            // SAFETY: a prefetch reads nothing and cannot fault
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(w as *const u64 as *const i8);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = km;
+    }
+
     /// False when no entry has k-mer `km` (true may still have none).
     #[inline]
     fn may_have(&self, km: u32) -> bool {
@@ -555,6 +573,8 @@ struct Scratch {
     prev: Vec<i64>,
     cur: Vec<i64>,
     looks: Vec<Look>,
+    /// the seed starts of a batch kept for looking up, packed ([`Search::scan`])
+    cands: Vec<u64>,
     extensions: u64,
     cells: u64,
     /// per pattern, [`GATE_SEEDS`] earlier seeds (place, diagonal) for
@@ -576,6 +596,11 @@ struct Look {
 
 /// Seed starts looked up at once.
 const LOOK_BATCH: usize = 2048;
+
+/// How many bases ahead of the seed starts being looked up the bits of
+/// [`KIndex::present`] are asked for (their reads miss the cache, and the
+/// next start's place in the batch waits on each).
+const PRESENT_AHEAD: usize = 32;
 
 /// The better of two cells: higher score, then fewer edits.
 #[cfg(test)]
@@ -1179,10 +1204,15 @@ impl Search<'_> {
         let idx = [&self.gi.short, &self.gi.long];
         let stop = (ce + K_LONG - 1).min(seq.len());
         let (mut h, mut valid) = (0u32, 0usize);
+        // the bases PRESENT_AHEAD on (the first few k-mers asked for are
+        // short of bases, which does not matter)
+        let mut ha = 0u32;
         let mut looks = std::mem::take(&mut sc.looks);
+        let mut cands = std::mem::take(&mut sc.cands);
         // each position holds at most one seed start of each index
         if looks.len() < 2 * LOOK_BATCH {
             looks.resize(2 * LOOK_BATCH, Look::default());
+            cands.resize(2 * LOOK_BATCH, 0);
         }
         // per index, the arrays starting at or before its seeds so far
         let a0 = self.arrays.partition_point(|x| (x.0 as usize) < cs);
@@ -1190,12 +1220,23 @@ impl Search<'_> {
         // in batches, so that the index is read for many seeds at once
         // (independent reads overlap) rather than one seed at a time; a
         // k-mer without its bit in `present` has no entries and is dropped
-        // (kept without a branch: the next start writes over it)
+        // (kept without a branch: the next start writes over it), the
+        // others kept as place, index and k-mer in one word (k <= 15)
         let mut from = cs;
         while from < stop {
             let to = (from + LOOK_BATCH).min(stop);
             let mut nl = 0;
             for (i, &b) in seq.iter().enumerate().take(to).skip(from) {
+                // the k-mers ending PRESENT_AHEAD bases on (any other base
+                // read as A: these only bring bits into the cache)
+                if let Some(&c) = seq.get(i + PRESENT_AHEAD) {
+                    ha = (ha << 2) | (c & 3) as u32;
+                    for x in idx {
+                        if !x.is_empty() {
+                            x.want(ha & ((1u32 << (2 * x.k)) - 1));
+                        }
+                    }
+                }
                 if b > 3 {
                     valid = 0;
                     continue;
@@ -1207,13 +1248,15 @@ impl Search<'_> {
                         continue;
                     }
                     let km = h & ((1u32 << (2 * x.k)) - 1);
-                    looks[nl] = Look { g: (i + 1 - x.k) as u32, n: n as u8, km, lo: 0, hi: 0, first: 0 };
+                    cands[nl] = ((i + 1 - x.k) as u64) << 32 | (n as u64) << 31 | km as u64;
                     nl += x.may_have(km) as usize;
                 }
             }
             let looks = &mut looks[..nl];
-            for lk in looks.iter_mut() {
-                (lk.lo, lk.hi) = idx[lk.n as usize].bucket(lk.km);
+            for (lk, &c) in looks.iter_mut().zip(&cands[..nl]) {
+                let (n, km) = ((c >> 31) as u8 & 1, c as u32 & 0x7FFF_FFFF);
+                let (lo, hi) = idx[n as usize].bucket(km);
+                *lk = Look { g: (c >> 32) as u32, n, km, lo, hi, first: 0 };
             }
             for lk in looks.iter_mut() {
                 lk.first = idx[lk.n as usize].entries.get(lk.lo as usize).copied().unwrap_or(0);
@@ -1234,6 +1277,7 @@ impl Search<'_> {
             from = to;
         }
         sc.looks = looks;
+        sc.cands = cands;
         out
     }
 }
