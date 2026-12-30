@@ -461,7 +461,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     let matched = mmsat::compare::matched_orthologues(&orthologues, &r.inputs);
     if a.hor_assign {
         step!(
-            "HOR units by sequence: {} rows of compare_hor_assign.tsv, {} of compare_hor_sequences.tsv; {near_orth} of {tested} sequences tested between two groups have their units nearest an orthologue",
+            "HOR units by sequence: {} rows of compare_hor_assign.tsv, {} of compare_hor_sequences.tsv; of {tested} sequences tested between two groups, {near_orth} have their units' nearest relatives most often on an orthologue",
             r.hor_assign.len(),
             r.hor_sequences.len(),
         );
