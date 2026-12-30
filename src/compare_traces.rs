@@ -837,6 +837,9 @@ unsafe fn xdrop_avx2<const FWD: bool>(seq: &[u8], base: usize, pat: &[u8], start
             let mut carry = negv;
             let mut run = _mm256_set1_epi64x((best.score as i64) << 32);
             let (mut first, mut last) = (usize::MAX, 0usize);
+            // the cells kept, 4 bits a chunk, of up to 16 chunks from column
+            // kb (without a branch per chunk)
+            let (mut km, mut kb) = (0u64, 0usize);
             let mut q = qb;
             for c in 0..nc {
                 let u0 = 4 * c;
@@ -854,27 +857,43 @@ unsafe fn xdrop_avx2<const FWD: bool>(seq: &[u8], base: usize, pat: &[u8], start
                 run = top_lane(r);
                 let out = _mm256_cmpgt_epi64(_mm256_sub_epi64(_mm256_and_si256(r, high), xv), v);
                 _mm256_storeu_si256(cp.add(u0) as *mut __m256i, _mm256_blendv_epi8(v, negv, out));
-                let valid = if u0 + 3 <= w { 0xF } else { (1u32 << (w + 1 - u0)) - 1 };
-                let kept = !(_mm256_movemask_pd(_mm256_castsi256_pd(out)) as u32) & valid;
-                if kept != 0 {
-                    if first == usize::MAX {
-                        first = u0 + kept.trailing_zeros() as usize;
+                km |= ((!_mm256_movemask_pd(_mm256_castsi256_pd(out)) & 0xF) as u64) << (4 * (c & 15));
+                if c & 15 == 15 && c + 1 < nc {
+                    if km != 0 {
+                        if first == usize::MAX {
+                            first = kb + km.trailing_zeros() as usize;
+                        }
+                        last = kb + 63 - km.leading_zeros() as usize;
                     }
-                    last = u0 + 31 - kept.leading_zeros() as usize;
+                    (km, kb) = (0, kb + 64);
                 }
                 q += 4;
                 if q >= l {
                     q -= l;
                 }
             }
+            // lanes past column w (in the last chunk) are left to the cells
+            // one by one below
+            km &= u64::MAX >> (63 - (w - kb));
+            if km != 0 {
+                if first == usize::MAX {
+                    first = kb + km.trailing_zeros() as usize;
+                }
+                last = kb + 63 - km.leading_zeros() as usize;
+            }
             // the row's best: its first cell of the highest score, if above
             // the best before (that cell is in reach, so kept as it is)
             let ts = (_mm256_extract_epi64::<0>(run) >> 32) as i32;
             if ts > best.score {
-                let tv = (ts as i64) << 32;
+                let tv1 = _mm256_set1_epi64x(((ts as i64) << 32) - 1);
                 let mut u = 0;
-                while *cp.add(u) < tv {
-                    u += 1;
+                loop {
+                    let m = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(_mm256_loadu_si256(cp.add(u) as *const __m256i), tv1)));
+                    if m != 0 {
+                        u += m.trailing_zeros() as usize;
+                        break;
+                    }
+                    u += 4;
                 }
                 debug_assert!(u <= w);
                 let v = *cp.add(u);
@@ -2005,7 +2024,9 @@ mod tests {
                     (tailed(p), tailed(&r), r)
                 })
                 .collect();
-            for v in 0..3 {
+            // MMSAT_XVARIANT picks one variant (for perf stat)
+            let only: Option<usize> = std::env::var("MMSAT_XVARIANT").ok().and_then(|x| x.parse().ok());
+            for v in (0..3).filter(|v| only.is_none_or(|o| o == *v)) {
                 let mut sc = Scratch::default();
                 let t = std::time::Instant::now();
                 let mut tot = 0usize;
