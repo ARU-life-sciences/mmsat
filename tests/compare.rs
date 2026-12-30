@@ -1348,3 +1348,87 @@ fn found_runs_keep_the_array_spans() {
     assert!(sa[1].iter().all(|s| s.seq == 0), "arrays of Bchr2 kept");
     assert_eq!(sa, sf);
 }
+
+/// Reading the inputs again from files, where a batch is searched while
+/// the next is read, gives what adding their sequences gives: in batches
+/// of one sequence or of several, on one thread or several, from a thread
+/// outside the pool or inside `install` (where the reading thread is one
+/// of the pool's own, and the only one at one thread).
+#[cfg(feature = "fasta")]
+#[test]
+fn traces_read_from_files_are_those_of_the_sequences() {
+    let mut r = Rng(0x40_0105);
+    let (m, s, long) = (r.seq(UNIT), r.seq(32), r.seq(1_100));
+    // A: arrays of the three
+    let mut a = Vec::new();
+    for (u, n) in [(&m, 40), (&s, 80), (&long, 12)] {
+        let mut x = r.seq(3_000);
+        for _ in 0..n {
+            let c = r.mutate(u, 10);
+            x.extend(c);
+        }
+        x.extend(r.seq(3_000));
+        a.push(x);
+    }
+    // B: random, with copies whole and in part, on both strands, and
+    // stretches of the long unit as an interspersed repeat would leave
+    // them; one sequence of several pieces
+    let mut b = Vec::new();
+    for i in 0..7 {
+        let len = if i == 3 { 2_300_000 } else { 120_000 };
+        let mut ins = Vec::new();
+        let mut at = 1_000;
+        while at + 5_000 < len {
+            let (u, minus) = ([&m, &s, &long][(r.next() % 3) as usize], r.next() % 2 == 0);
+            let k = (r.next() as usize) % u.len();
+            let part = if r.next() % 2 == 0 { u.len() } else { 150.min(u.len() / 2) + (r.next() as usize) % (u.len() / 2) };
+            let pm = r.next() % 150;
+            let mut c = r.mutate(&rotation(u, k), pm);
+            c.truncate(part);
+            ins.push((at, if minus { rc(&c) } else { c }));
+            at += 1_500 + (r.next() as usize) % 40_000;
+        }
+        b.push(plant(&r.seq(len), &ins));
+    }
+    let (ga, gb) = (named("A", a.clone()), named("B", b.clone()));
+    let mut c = Comparer::new(Params::default(), CompareParams::default());
+    c.keep_array_spans();
+    c.add_sequences("A", &ga, |_| Some("A".to_string()));
+    c.add_sequences("B", &gb, |_| Some("B".to_string()));
+    let spans = c.take_array_spans();
+    let c = c.finish();
+    let tp = TraceParams { min_bp: 1_000, ..TraceParams::default() };
+    let mut tr = Tracer::new(&c, spans.clone(), tp.clone());
+    tr.add_sequences(0, &ga).unwrap();
+    tr.add_sequences(1, &gb).unwrap();
+    let want = tr.finish();
+    let traces: usize = want.rows.iter().map(|x| x.traces + x.null_traces).sum();
+    assert!(want.rows.len() >= 3 && traces > 50, "{} rows, {traces} traces", want.rows.len());
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("traces_files");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut paths = Vec::new();
+    for (g, seqs) in [("A", &a), ("B", &b)] {
+        let mut fa = Vec::new();
+        for (i, x) in seqs.iter().enumerate() {
+            fa.extend(format!(">{g}chr{}\n", i + 1).bytes());
+            fa.extend(x);
+            fa.push(b'\n');
+        }
+        let p = dir.join(format!("{g}.fa"));
+        std::fs::write(&p, fa).unwrap();
+        paths.push(p);
+    }
+    let read = |batch_bp: usize| {
+        let mut tr = Tracer::new(&c, spans.clone(), tp.clone());
+        for (i, p) in paths.iter().enumerate() {
+            tr.add_file(i, p, &mmsat::ReadOptions { batch_bp, threads: 1 }).unwrap();
+        }
+        tr.finish()
+    };
+    for (threads, batch_bp) in [(0, 1), (0, 1_000_000_000), (1, 1), (1, 300_000), (3, 1), (3, 300_000)] {
+        let got = if threads == 0 { read(batch_bp) } else { rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| read(batch_bp)) };
+        // (as text: NaN, for no null traces, is not equal to itself)
+        assert_eq!(format!("{:?}", got.rows), format!("{:?}", want.rows), "{threads} threads, batches of {batch_bp} bp");
+        assert_eq!((got.bp, got.extensions, got.cells), (want.bp, want.extensions, want.cells), "{threads} threads, batches of {batch_bp} bp");
+    }
+}
