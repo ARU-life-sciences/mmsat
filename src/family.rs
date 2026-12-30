@@ -654,6 +654,7 @@ fn ceil_pos(x: f64) -> f64 {
 #[inline(always)]
 fn for_in_bins(fams: &[u32], bins: &[u8], blo: u8, span: u8, mut f: impl FnMut(u32)) {
     debug_assert_eq!(fams.len(), bins.len());
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] // advanced by the SSE2 loop only
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
     {

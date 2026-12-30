@@ -49,7 +49,7 @@ Conventions shared by every table:
 Every table mmsat writes to a file starts with one line that says how it was made, the record every mm\* tool (mmft, mmhm, mmst, …) writes ([mm-io](https://crates.io/crates/mm-io)):
 
 ```
-#mm {"tool":"mmsat","version":"0.4.0","git":"a1b2c3d4e5f6","cmd":["find","chm13.fa.gz","-o","chm13","-j","16"],"inputs":[{"path":"chm13.fa.gz","size":935099249,"fp":"xxh3:9f3c…"}]}
+#mm {"tool":"mmsat","version":"0.5.0","git":"a1b2c3d4e5f6","cmd":["find","chm13.fa.gz","-o","chm13","-j","16"],"inputs":[{"path":"chm13.fa.gz","size":935099249,"fp":"xxh3:9f3c…"}]}
 ```
 
 | Key | Meaning |
@@ -369,7 +369,7 @@ One object on one line on stdout, with no provenance line, so any JSON reader ta
 
 ```json
 {
-  "mmsat": "0.4.0",
+  "mmsat": "0.5.0",
   "input": "chr21.fa",
   "outputs": {
     "tandem_bed": "v2.tandem.bed",

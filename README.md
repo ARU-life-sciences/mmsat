@@ -27,6 +27,7 @@ mmsat find genome.fa.gz -o out --mask-min 10000       # out.mask.bed: arrays of 
 mmsat find genome.fa.gz -o out --trf --rm-out         # also TRF's .dat and RepeatMasker's .out layouts
 mmsat compare human.fa.gz chimp.fa.gz gorilla.fa.gz -o apes -j 16   # satellites across genomes
 mmsat compare clover.fa.gz --groups subgenomes.tsv -o clover -j 16  # or across one assembly's subgenomes
+mmsat compare human.mmrun chimp.mmrun -o apes --hors                # from saved runs (find --save-run), no find
 ```
 
 | Command or option | What it does |
@@ -54,7 +55,9 @@ its canonical consensus, so the same satellite reads the same in every genome.
 50 to 5,000 bp in two groups or more, it gives the diversity within each group and the divergence
 between them (d_xy, net divergence, F_ST). Each pair of groups gets a call: `homogenised` (one
 pool), `separate`, `takeover`, `partial` or `few`, with its support: the share of 200 bootstrap
-replicates over the sequences that agree.
+replicates over the sequences that agree. Permutation tests and each monomer's nearest relative come
+with every run. `--hors` compares HOR units, `--trees` writes a tree of each family's sequences, and
+`--traces` looks for a family's copies below `find`'s thresholds in groups without its arrays.
 
 ### Library
 

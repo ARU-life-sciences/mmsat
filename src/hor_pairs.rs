@@ -1405,6 +1405,8 @@ pub(crate) mod tests {
                 let per = |x: f64| x / (n * n) as f64 * 1e9;
                 eprintln!("L {l}: scalar {:.2} ns, popcnt {:.2} ns, avx2 {:.2} ns per pair", per(scalar), per(popcnt), per(avx2));
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            eprintln!("L {l}: scalar {:.2} ns per pair (sum {s})", scalar / (n * n) as f64 * 1e9);
         }
     }
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (Chamaemelum)
 
 The diverged-array detector now keeps only runs of copies that resemble their neighbours more than background sequence does. This changes what `mmsat find` writes: fewer diverged arrays, most of those dropped being whole stretches of AT-rich sequence that the detector called by chance, and some short arrays that those calls had hidden. Satellite rows are unchanged: with `--no-provenance` they are those of 0.4.0 apart from array and family names on *A. thaliana* Kew-1, human CHM13 and three *Viscum album* chromosomes.
 
