@@ -1319,3 +1319,32 @@ fn keeping_array_spans_changes_no_table() {
     };
     assert_eq!(run(false), run(true));
 }
+
+/// A run found first and added after (`find_sequences` or `find_file`, then
+/// `add_found`: how the command line reads its inputs) keeps the arrays'
+/// places as adding the sequences does, only on grouped sequences. They
+/// were lost that way once, so `--traces` saw no arrays at all.
+#[test]
+fn found_runs_keep_the_array_spans() {
+    let mut r = Rng(0x40_0104);
+    let (a, b) = variants(&mut r);
+    let ga = named("A", vec![chromosome(&mut r, &a), chromosome(&mut r, &b)]);
+    let gb = named("B", vec![chromosome(&mut r, &b), chromosome(&mut r, &a)]);
+    // Bchr2 in no group
+    let group = |g: &'static str| move |n: &str| (n != "Bchr2").then(|| g.to_string());
+    let mut added = Comparer::new(Params::default(), CompareParams::default());
+    added.keep_array_spans();
+    added.add_sequences("A", &ga, group("A"));
+    added.add_sequences("B", &gb, group("B"));
+    let mut found = Comparer::new(Params::default(), CompareParams::default());
+    found.keep_array_spans();
+    for (name, seqs) in [("A", &ga), ("B", &gb)] {
+        let f = found.find_sequences(seqs);
+        found.add_found(name, f, group(name));
+    }
+    let (sa, sf) = (added.take_array_spans(), found.take_array_spans());
+    assert_eq!(sa.len(), 2);
+    assert!(sa.iter().all(|s| !s.is_empty()));
+    assert!(sa[1].iter().all(|s| s.seq == 0), "arrays of Bchr2 kept");
+    assert_eq!(sa, sf);
+}

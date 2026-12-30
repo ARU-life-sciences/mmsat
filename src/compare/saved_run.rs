@@ -35,6 +35,7 @@
 
 use super::{Comparer, GroupCount, InFamily, Input, InputInfo, Kept};
 use crate::array::{AlnStats, Array, CopySummary, Detector, MonomerCopy};
+use crate::compare_traces::ArraySpan;
 use crate::engine::{Engine, MAX_SEQ, Params, Report, SeqInfo};
 use crate::hor::Hor;
 use crate::packed::Packed;
@@ -77,6 +78,10 @@ pub struct Found {
     /// arrays kept in full and their bases, in the run's order
     kept: Vec<(Array, Packed)>,
     seconds: f64,
+    /// with [`Comparer::keep_array_spans`], the span of every array of the
+    /// run (`--traces`); empty otherwise, and in a saved run, which keeps
+    /// only some arrays
+    spans: Vec<ArraySpan>,
 }
 
 impl Found {
@@ -168,9 +173,15 @@ fn select(r: &Report, bases: &[Packed], rg: Ranges) -> (Vec<Count>, Vec<usize>) 
 
 impl Found {
     /// What a comparison keeping `rg` keeps of run `r` (`bases` parallel to
-    /// its arrays) that took `seconds`.
-    pub(super) fn new(r: Report, mut bases: Vec<Packed>, rg: Ranges, seconds: f64) -> Self {
+    /// its arrays) that took `seconds`, with every array's span if `spans`.
+    pub(super) fn new(r: Report, mut bases: Vec<Packed>, rg: Ranges, spans: bool, seconds: f64) -> Self {
         let (counts, keep) = select(&r, &bases, rg);
+        let spans = if spans {
+            let at = |a: &Array| ArraySpan { seq: a.seq as u32, start: a.start as u32, end: a.end as u32, family: a.family as u32 };
+            r.arrays.iter().map(at).collect()
+        } else {
+            Vec::new()
+        };
         let mut next = keep.iter().copied().peekable();
         let mut kept = Vec::with_capacity(keep.len());
         for (i, a) in r.arrays.into_iter().enumerate() {
@@ -179,7 +190,7 @@ impl Found {
                 kept.push((a, std::mem::take(&mut bases[i])));
             }
         }
-        Found { seqs: r.seqs, families: r.families.into_iter().map(|f| f.consensus).collect(), counts, kept, seconds }
+        Found { seqs: r.seqs, families: r.families.into_iter().map(|f| f.consensus).collect(), counts, kept, seconds, spans }
     }
 }
 
@@ -361,7 +372,7 @@ impl Comparer {
         let mut e = self.engine();
         e.push(seqs);
         let (r, bases) = e.finish_with_bases();
-        Found::new(r, bases, Ranges::of(self), t0.elapsed().as_secs_f64())
+        Found::new(r, bases, Ranges::of(self), self.spans.is_some(), t0.elapsed().as_secs_f64())
     }
 
     /// Runs the engine on a file (as [`Comparer::add_file`] does), keeping
@@ -375,14 +386,20 @@ impl Comparer {
         let mut e = self.engine();
         crate::input::read_into(path, &mut e, o)?;
         let (r, bases) = e.finish_with_bases();
-        Ok(Found::new(r, bases, Ranges::of(self), t0.elapsed().as_secs_f64()))
+        Ok(Found::new(r, bases, Ranges::of(self), self.spans.is_some(), t0.elapsed().as_secs_f64()))
     }
 
     /// Adds an input's run as input `name`; `group` gives each sequence's
-    /// group by name (`None` leaves it out).
+    /// group by name (`None` leaves it out). With
+    /// [`Comparer::keep_array_spans`] it keeps the spans of the arrays on
+    /// grouped sequences, if the run has them (a run found after that call;
+    /// not a saved run).
     pub fn add_found(&mut self, name: &str, f: Found, group: impl Fn(&str) -> Option<String>) {
-        let Found { seqs, families, counts, kept, seconds } = f;
+        let Found { seqs, families, counts, kept, seconds, spans } = f;
         let seq_groups: Vec<Option<usize>> = seqs.iter().map(|s| group(&s.name).map(|g| self.group_id(g))).collect();
+        if let Some(sp) = self.spans.as_mut() {
+            sp.push(spans.into_iter().filter(|s| seq_groups[s.seq as usize].is_some()).collect());
+        }
         let grouped_bp = seqs.iter().zip(&seq_groups).filter(|x| x.1.is_some()).map(|x| x.0.len).sum();
         let mut fams: Vec<InFamily> = families.into_iter().map(|c| InFamily { consensus: c, groups: Vec::new(), bp: 0 }).collect();
         let mut n_arrays = 0;
@@ -469,7 +486,7 @@ impl Comparer {
     }
 
     /// Makes `e` (an engine with `find`'s settings, which may differ from
-    /// this comparer's only in what [`settings`] leaves out) keep what a
+    /// this comparer's only in what `settings` leaves out) keep what a
     /// saved run needs, for [`Comparer::finish_saving`].
     pub fn keep_for_saving(&self, e: &mut Engine) {
         let (lo, hi) = self.kept_range();
@@ -1238,7 +1255,7 @@ fn decode(data: &[u8], path: &Path) -> io::Result<(SavedRun, Found)> {
     if head.sequences != seqs.len() {
         return Err(invalid(path, format!("damaged saved run: {} sequences, and the header says {}", seqs.len(), head.sequences)));
     }
-    Ok((head, Found { seqs, families, counts, kept, seconds: 0.0 }))
+    Ok((head, Found { seqs, families, counts, kept, seconds: 0.0, spans: Vec::new() }))
 }
 
 /// The largest total of an input's sequence lengths, or of its arrays',

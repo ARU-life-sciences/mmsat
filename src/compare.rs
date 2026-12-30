@@ -241,7 +241,7 @@ pub struct CompareParams {
     /// 0.1, at most 0.2).
     pub site_freq: f64,
     /// A neighbour-joining tree of each analysed family's sequences, from
-    /// d_xy between them ([`assign`]; default false).
+    /// d_xy between them (the `assign` module; default false).
     pub trees: bool,
     /// HOR units compared between groups as monomers are
     /// ([`HorParams`], [`Comparison::hors`]); `None` (the default) skips
@@ -819,17 +819,11 @@ impl Comparer {
     }
 
     /// Keeps what the comparison needs of an input's run ([`Found`], what a
-    /// saved run holds; [`Comparer::add_found`] puts it in groups), and with
-    /// [`Comparer::keep_array_spans`] the span of every array on a grouped
-    /// sequence (a saved run keeps only some arrays, so `--traces` needs the
-    /// sequence files).
+    /// saved run holds, with the arrays' spans under
+    /// [`Comparer::keep_array_spans`]; [`Comparer::add_found`] puts it in
+    /// groups).
     fn take(&mut self, name: &str, r: Report, bases: Vec<Packed>, group: impl Fn(&str) -> Option<String>, secs: f64) {
-        if let Some(sp) = self.spans.as_mut() {
-            let grouped: Vec<bool> = r.seqs.iter().map(|s| group(&s.name).is_some()).collect();
-            let at = |a: &Array| crate::compare_traces::ArraySpan { seq: a.seq as u32, start: a.start as u32, end: a.end as u32, family: a.family as u32 };
-            sp.push(r.arrays.iter().filter(|a| grouped[a.seq]).map(at).collect());
-        }
-        let f = Found::new(r, bases, saved_run::Ranges::of(self), secs);
+        let f = Found::new(r, bases, saved_run::Ranges::of(self), self.spans.is_some(), secs);
         self.add_found(name, f, group);
     }
 
