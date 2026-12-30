@@ -5,7 +5,7 @@ use crate::{Out, json_str, run_logged, threads, with_suffix};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use mmio::log::{LogArgs, step};
-use mmsat::compare::{Call, CompareParams, Comparer, HorParams, InputMeta, SavedRun};
+use mmsat::compare::{Call, CompareParams, Comparer, HorParams, InputMeta, Orthologue, SavedRun};
 use mmsat::compare_traces::{ArraySpan, TraceParams, Tracer, Traces, write_traces};
 use mmsat::{HorPairParams, Params};
 use std::collections::HashMap;
@@ -52,6 +52,10 @@ PREFIX.compare_assign.tsv    one row per analysed family and pair of groups X, Y
 PREFIX.compare_sequences.tsv one row per analysed family, sequence and group: where its monomers' nearest relatives are\n  \
 PREFIX.compare_trees.nwk     with --trees, one line per analysed family: a tree of its sequences (Newick)\n  \
 PREFIX.compare_hors.tsv      (--hors) one row per analysed family with HOR units and pair of groups\n  \
+PREFIX.compare_hor_assign.tsv    (--hor-assign) one row per analysed family and pair of groups X, Y: X's HOR units \
+nearest Y, and nearest an orthologue of their sequence there\n  \
+PREFIX.compare_hor_sequences.tsv (--hor-assign) one row per analysed family, sequence with HOR units and group: \
+where its units' nearest relatives are, and whether on its orthologue\n  \
 PREFIX.compare_traces.tsv    with --traces: one row per family and group with no arrays of it: its \
 traces there (single copies, short arrays) and those of a shuffle of its consensus\n\n\
 Every table starts with a provenance line, `#mm {json}` (tool, version, git commit, command \
@@ -191,6 +195,15 @@ pub struct CompareArgs {
     /// differs at no more than this fraction of its positions
     #[arg(long, default_value_t = 0.03, value_parser = crate::below_one, help_heading = "Comparing")]
     hor_div: f64,
+    /// With --hors: where each sampled HOR unit's nearest relatives are, by group and by sequence
+    /// (PREFIX.compare_hor_assign.tsv, PREFIX.compare_hor_sequences.tsv); with --orthologues, how
+    /// often on an orthologue of its sequence, against nulls
+    #[arg(long, requires = "hors", help_heading = "Comparing")]
+    hor_assign: bool,
+    /// With --hor-assign: TSV of sequence<TAB>label or input<TAB>sequence<TAB>label; sequences
+    /// sharing a label are orthologues (a sequence may be listed with several labels)
+    #[arg(long, value_name = "TSV", requires = "hor_assign", help_heading = "Comparing")]
+    orthologues: Option<PathBuf>,
     /// Look for traces (single copies, short arrays) of each family in the groups with no arrays of
     /// it, and of a shuffle of its consensus (the null); reads every input again, and writes
     /// PREFIX.compare_traces.tsv
@@ -258,11 +271,39 @@ fn read_groups(path: &Path, what: &str) -> Result<HashMap<(String, String), Stri
     Ok(m)
 }
 
+/// `--orthologues`: one entry per line, input "" for any.
+fn read_orthologues(path: &Path) -> Result<Vec<Orthologue>> {
+    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut v: Vec<Orthologue> = Vec::new();
+    for (i, line) in BufReader::new(f).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let (input, seq, label) = match f.as_slice() {
+            [s, l] => (None, *s, *l),
+            [i, s, l] => (Some(i.to_string()), *s, *l),
+            _ => bail!("{} line {}: expected sequence<TAB>label or input<TAB>sequence<TAB>label", path.display(), i + 1),
+        };
+        if seq.is_empty() || label.is_empty() || input.as_ref().is_some_and(|x| x.is_empty()) {
+            bail!("{} line {}: empty field", path.display(), i + 1);
+        }
+        let o = Orthologue { input, seq: seq.to_string(), label: label.to_string() };
+        if v.contains(&o) {
+            bail!("{} line {}: listed twice", path.display(), i + 1);
+        }
+        v.push(o);
+    }
+    Ok(v)
+}
+
 /// `mmsat compare` under mm-io's run log, as `mmsat find`.
 pub fn run(la: &LogArgs, a: &CompareArgs) {
     let mut inputs = a.inputs.clone();
     inputs.extend(a.groups.clone());
     inputs.extend(a.homologues.clone());
+    inputs.extend(a.orthologues.clone());
     let nt = threads(a.threads);
     run_logged(la, "compare", nt, &inputs, (a.no_provenance, a.provenance_full), |prov| compare(a, nt, prov));
 }
@@ -289,6 +330,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     }
     let groups = a.groups.as_deref().map(|p| read_groups(p, "group")).transpose()?;
     let homologues = a.homologues.as_deref().map(|p| read_groups(p, "set")).transpose()?;
+    let orthologues = a.orthologues.as_deref().map(read_orthologues).transpose()?.unwrap_or_default();
     if groups.is_none() && a.inputs.len() < 2 {
         bail!("one input: give --groups to split it into groups");
     }
@@ -308,7 +350,7 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         permutations: a.permutations as usize,
         site_freq: a.site_freq,
         trees: a.trees,
-        hors: a.hors.then(|| HorParams { shared_div: a.hor_div }),
+        hors: a.hors.then(|| HorParams { shared_div: a.hor_div, assign: a.hor_assign, orthologues: orthologues.clone() }),
         exchange: (!a.no_exchange).then(|| HorPairParams {
             max_div: a.exchange_div,
             min_run: a.exchange_min as usize,
@@ -408,6 +450,10 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if a.hors {
         Out::create(&a.out, ".compare_hors.tsv", prov)?.write(|w| mmsat::compare::write_hors(w, &r))?;
     }
+    if a.hor_assign {
+        Out::create(&a.out, ".compare_hor_assign.tsv", prov)?.write(|w| mmsat::compare::write_hor_assign(w, &r))?;
+        Out::create(&a.out, ".compare_hor_sequences.tsv", prov)?.write(|w| mmsat::compare::write_hor_sequences(w, &r))?;
+    }
     let traces = if a.traces { Some(trace_step(a, &r, spans, &opts, prov)?) } else { None };
     let shared = r.families.iter().filter(|f| f.n_groups() >= 2).count();
     let analysed = r.families.iter().filter(|f| f.analysed).count();
@@ -439,6 +485,23 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         format!("\"homologues\":{{\"sets\":{},\"tested\":{tested}}},", sets.len())
     });
     let hom_sum = hom_sum.unwrap_or_default();
+    // with --hor-assign: the sequence-level orthologue test over the rows between two groups
+    let tested: usize = r.hor_assign.iter().filter(|x| x.groups[0] != x.groups[1]).map(|x| x.seqs).sum();
+    let near_orth: usize = r.hor_assign.iter().filter(|x| x.groups[0] != x.groups[1]).map(|x| x.seqs_orth).sum();
+    let matched = mmsat::compare::matched_orthologues(&orthologues, &r.inputs);
+    if a.hor_assign {
+        step!(
+            "HOR units by sequence: {} rows of compare_hor_assign.tsv, {} of compare_hor_sequences.tsv; of {tested} sequences tested between two groups, {near_orth} have their units' nearest relatives most often on an orthologue",
+            r.hor_assign.len(),
+            r.hor_sequences.len(),
+        );
+        if a.orthologues.is_some() {
+            step!("orthologues: {matched} of {} lines name a sequence of the inputs", orthologues.len());
+            if matched < orthologues.len() {
+                mmio::log::warn!("{} lines of --orthologues name no sequence of the inputs", orthologues.len() - matched);
+            }
+        }
+    }
     let secs = t0.elapsed().as_secs_f64();
     step!(
         "{} inputs, {} groups; {} families across inputs, {shared} in two groups or more, {analysed} analysed; {} pairs ({}); {} array pairs with exchange; find {:.1}s, match {:.1}s, project {:.1}s, stats {:.1}s, nearest {:.1}s, exchange {:.1}s, tests {:.1}s, assign {:.1}s; {secs:.1}s on {nt} threads",
@@ -487,6 +550,20 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
         } else {
             (String::new(), String::new(), String::new())
         };
+        // keys for --hor-assign only, after every other
+        let (ha_out, ha_rows) = if a.hor_assign {
+            (
+                format!(",\"hor_assign\":{},\"hor_sequences\":{}", path(".compare_hor_assign.tsv"), path(".compare_hor_sequences.tsv")),
+                format!(
+                    "\"hor_assign\":{},\"hor_sequences\":{},\"hor_orthologues\":{{\"lines\":{},\"matched\":{matched},\"tested\":{tested},\"nearest_orthologue\":{near_orth}}},",
+                    r.hor_assign.len(),
+                    r.hor_sequences.len(),
+                    orthologues.len()
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         // with --traces: the table, a summary and the stage's time
         let (tr_out, tr_sum, tr_stage) = match &traces {
             Some((x, s)) => (
@@ -504,8 +581,8 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
             None => Default::default(),
         };
         println!(
-            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}{tr_out}}},\
-\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}{tr_sum}{hom_sum}\
+            "{{\"mmsat\":{},\"command\":\"compare\",\"inputs\":[{inputs}],\"groups\":[{groups}],\"outputs\":{{\"families\":{},\"members\":{},\"groups\":{},\"pairs\":{},\"arrays\":{},\"exchange\":{},\"tests\":{},\"assign\":{},\"sequences\":{}{trees}{hor_out}{tr_out}{ha_out}}},\
+\"families\":{},\"shared\":{shared},\"analysed\":{analysed},\"pairs\":{},\"calls\":{{{calls}}},\"exchange\":{},\"assign\":{},\"sequences\":{},\"trees\":{},{hor_rows}{tr_sum}{hom_sum}{ha_rows}\
 \"stage_seconds\":{{\"find\":{:.1},\"match\":{:.1},\"project\":{:.1},\"stats\":{:.1},\"nearest\":{:.1},\"exchange\":{:.1},\"tests\":{:.1},\"assign\":{:.1}{hor_secs}{tr_stage}}},\"threads\":{nt},\"seconds\":{secs:.1}}}",
             json_str(env!("CARGO_PKG_VERSION")),
             path(".compare_families.tsv"),

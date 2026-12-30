@@ -45,7 +45,15 @@
 //! monomer pair, AVX2 where the CPU has it), less the stretches skipped as
 //! [`MonomerSet::nearest_run`] does: in an array of HORs, a stretch one
 //! period on is nearly the same, so one summed in full bounds the next.
+//!
+//! **Assignment** ([`HorParams::assign`]). The sequences at each sampled
+//! unit's fewest differences in each group come from the same list of
+//! per-sequence differences the replicates use (with `--replicates 0` it is
+//! made for them), before the replicates count further sequences in full;
+//! the rows are made in `src/compare_hor_assign.rs`. The HOR comparison's
+//! own rows are the same with or without it.
 
+use super::hor_assign::{HorAssign, HorSeqNeighbours, Orthologue, UnitNear, Units, orthologues_of};
 use super::{CALLS, Call, CompareParams, Comparison, EXACT, FamWork, call_of, draw_counts, is_private, median, num};
 use crate::array::Array;
 use crate::hor_pairs::MonomerSet;
@@ -60,13 +68,36 @@ pub struct HorParams {
     /// there differs at no more than this fraction of its positions
     /// (default 0.03).
     pub shared_div: f64,
+    /// Where each sampled unit's nearest relatives are, by group and by
+    /// sequence, and how often on an orthologue of its sequence
+    /// ([`Comparison::hor_assign`], [`Comparison::hor_sequences`]; default
+    /// false). The HOR comparison's own rows are the same either way.
+    pub assign: bool,
+    /// With `assign`: orthology labels of sequences ([`Orthologue`]);
+    /// sequences sharing a label are orthologues. Empty (the default): no
+    /// orthologue columns.
+    pub orthologues: Vec<Orthologue>,
 }
 
 impl Default for HorParams {
     fn default() -> Self {
-        Self { shared_div: 0.03 }
+        Self { shared_div: 0.03, assign: false, orthologues: Vec::new() }
     }
 }
+
+/// A family's rows of the HOR comparison, and with [`HorParams::assign`] of
+/// the assignment.
+#[derive(Default)]
+pub(super) struct HorOut {
+    pub(super) stats: Vec<HorStats>,
+    pub(super) assign: Vec<HorAssign>,
+    pub(super) seqs: Vec<HorSeqNeighbours>,
+}
+
+/// A sampled unit as the fold leaves it: (sample index, present group,
+/// fewest differences to each group, monomers, with [`HorParams::assign`]
+/// the sequences at them and the fewest to an orthologue per group).
+type Found = (usize, usize, Vec<u32>, usize, Option<(Vec<Vec<u32>>, Vec<u32>)>);
 
 /// Two groups in an analysed family with HOR units, compared unit by unit
 /// (notes at the top of `src/compare_hors.rs`). Fields in pairs are for
@@ -303,11 +334,45 @@ impl Layout<'_> {
             seg[i..].sort_unstable();
         }
     }
+
+    /// For [`HorParams::assign`]: the sequences at unit `u`'s fewest
+    /// differences in each group, from its part of
+    /// [`Layout::per_sequence`]'s list (where those at a group's fewest are
+    /// always counted in full), and its fewest differences to a stretch of
+    /// each group on a sequence of `orth` (sorted; `u32::MAX` for none),
+    /// counted in full: a sequence not counted in full in the list has at
+    /// least the differences listed, so it is counted only when that is
+    /// under the fewest so far.
+    fn unit_near(&self, u: &Unit, near: &[(u32, u32, bool)], bounds: &[usize], orth: &[u32]) -> (Vec<Vec<u32>>, Vec<u32>) {
+        let ng = bounds.len() - 1;
+        let mut at = Vec::with_capacity(ng);
+        let mut od = vec![u32::MAX; ng];
+        for g in 0..ng {
+            let seg = &near[bounds[g]..bounds[g + 1]];
+            at.push(seg.iter().take_while(|x| x.0 == seg[0].0).map(|x| x.1).collect());
+            if orth.is_empty() {
+                continue;
+            }
+            let is_orth = |t: u32| orth.binary_search(&t).is_ok();
+            let mut best = seg.iter().filter(|x| x.2 && is_orth(x.1)).map(|x| x.0).min().unwrap_or(u32::MAX);
+            for &(d, t, exact) in seg {
+                if !exact && d < best && is_orth(t) {
+                    if let Some(x) = self.to_seq(u.q, t as usize, u.mu, best) {
+                        best = x;
+                    }
+                }
+            }
+            od[g] = best;
+        }
+        (at, od)
+    }
 }
 
 /// The HOR-level comparison of an analysed family: a row per pair of its
-/// present groups of which one or both have eligible units.
-pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<HorStats> {
+/// present groups of which one or both have eligible units; with
+/// [`HorParams::assign`], the assignment's rows too, `labels` giving each
+/// input's sequences' orthology labels (empty without).
+pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams, labels: &[Vec<Vec<u32>>]) -> HorOut {
     let l = w.unit();
     let set = &w.set;
     let np = w.present.len();
@@ -375,7 +440,7 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
         }
     }
     if units.iter().all(Vec::is_empty) {
-        return Vec::new();
+        return HorOut::default();
     }
     // each array's differences to itself one HOR period on, to skip stretches
     lay.per = w.arrays.iter().map(|x| x.hor_period.max(1)).collect();
@@ -396,6 +461,21 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
         })
         .collect();
     lay.sft = sft.concat();
+    // for the assignment: each sequence's labels and orthologues
+    let ns = lay.seq_arrays.len();
+    let seq_labels: Vec<Vec<u32>> = if hp.assign {
+        lay.seq_arrays
+            .iter()
+            .map(|v| {
+                let x = &w.arrays[v[0]];
+                labels.get(x.input).and_then(|s| s.get(x.seq)).cloned().unwrap_or_default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let orth = if hp.assign { orthologues_of(&seq_labels) } else { Vec::new() };
+    let orth = &orth;
     // evenly spaced over the group's monomers in units, so that an array
     // counts by its monomers whatever its period
     let samples: Vec<(usize, u32, u32)> = units
@@ -407,7 +487,6 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
         })
         .collect();
     let reps = cp.replicates;
-    let ns = lay.seq_arrays.len();
     let counts = draw_counts(cp.seed, w.family, reps, &lay.off);
     // as in FamWork::nearest: per sample (index, group, fewest differences to
     // each group, period); the replicates' tallies at ((r * np + x) * np + y) * 2
@@ -418,7 +497,7 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
         .enumerate()
         .fold(
             || (Vec::new(), vec![0u32; tlen], Vec::new(), Vec::new()),
-            |(mut res, mut tally, mut near, mut bounds): (Vec<_>, Vec<u32>, Vec<Vec<(u32, u32, bool)>>, Vec<Vec<usize>>), (ci, chunk)| {
+            |(mut res, mut tally, mut near, mut bounds): (Vec<Found>, Vec<u32>, Vec<Vec<(u32, u32, bool)>>, Vec<Vec<usize>>), (ci, chunk)| {
                 let us: Vec<Unit> = chunk
                     .iter()
                     .map(|&(k, a, s)| {
@@ -427,9 +506,9 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
                         Unit { q: &lay.ord(a)[s..s + h], group: k, mu: max_unk(h), me: seq_of[a] }
                     })
                     .collect();
-                if reps == 0 {
+                if reps == 0 && !hp.assign {
                     for (j, (u, d)) in us.iter().zip(lay.nearest(&us)).enumerate() {
-                        res.push((ci * CHUNK + j, u.group, d, u.q.len()));
+                        res.push((ci * CHUNK + j, u.group, d, u.q.len(), None));
                     }
                     return (res, tally, near, bounds);
                 }
@@ -439,7 +518,9 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
                 for (j, u) in us.iter().enumerate() {
                     let (near, bounds, k, h) = (&mut near[j], &bounds[j], u.group, u.q.len());
                     let d: Vec<u32> = (0..np).map(|g| near[bounds[g]..bounds[g + 1]].first().map_or(u32::MAX, |x| x.0)).collect();
-                    res.push((ci * CHUNK + j, k, d, h));
+                    // before the replicates, which count some sequences in full
+                    let found = hp.assign.then(|| lay.unit_near(u, near, bounds, &orth[u.me]));
+                    res.push((ci * CHUNK + j, k, d, h, found));
                     let add = cp.private_add.saturating_mul(h as u32);
                     for r in 0..reps {
                         let c = &counts[r * ns..(r + 1) * ns];
@@ -501,8 +582,8 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
                 alt_support: f64::NAN,
             };
             for (side, (x, y)) in [(a, b), (b, a)].into_iter().enumerate() {
-                let mine: Vec<&(usize, usize, Vec<u32>, usize)> = res.iter().filter(|r| r.1 == x).collect();
-                let per = |r: &(usize, usize, Vec<u32>, usize), d: u32| d as f64 / (r.3 * l) as f64;
+                let mine: Vec<&Found> = res.iter().filter(|r| r.1 == x).collect();
+                let per = |r: &Found, d: u32| d as f64 / (r.3 * l) as f64;
                 let within: Vec<f64> = mine.iter().filter(|r| r.2[x] != u32::MAX).map(|r| per(r, r.2[x])).collect();
                 let between: Vec<f64> = mine.iter().filter(|r| r.2[y] != u32::MAX).map(|r| per(r, r.2[y])).collect();
                 let shared = mine.iter().filter(|r| r.2[y] != u32::MAX && r.2[y] as f64 <= hp.shared_div * (r.3 * l) as f64 + 1e-9).count();
@@ -549,7 +630,44 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams) -> Vec<Ho
             out.push(p);
         }
     }
-    out
+    if !hp.assign {
+        return HorOut { stats: out, ..HorOut::default() };
+    }
+    // each sequence's eligible monomers, where stretches start
+    let elig: Vec<usize> = lay
+        .seq_arrays
+        .iter()
+        .map(|v| {
+            v.iter()
+                .map(|&a| {
+                    let pre = lay.pre(a);
+                    pre.windows(2).filter(|x| x[1] - x[0] <= max_unk(1)).count()
+                })
+                .sum()
+        })
+        .collect();
+    let seq_id = lay.seq_arrays.iter().map(|v| (w.arrays[v[0]].input, w.arrays[v[0]].seq)).collect();
+    let near = res
+        .into_iter()
+        .map(|(i, group, d, len, found)| {
+            let (at, orth) = found.expect("found with assign");
+            UnitNear { group, me: seq_of[samples[i].1 as usize] as u32, len, d, at, orth }
+        })
+        .collect();
+    let fam = Units {
+        family: w.family,
+        unit_len: l,
+        groups: w.present.iter().map(|x| x.0).collect(),
+        off: lay.off.clone(),
+        seq_id,
+        elig,
+        seq_units,
+        labels: seq_labels,
+        orth: orth.clone(),
+        units: near,
+    };
+    let (assign, seqs) = super::hor_assign::rows(&fam, cp);
+    HorOut { stats: out, assign, seqs }
 }
 
 /// Header of [`write_hors`].

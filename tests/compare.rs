@@ -6,7 +6,7 @@
 //! support of calls; traces of a family where a group has no arrays of it
 //! (planted copies found and counted, random sequence at the null's rate).
 
-use mmsat::compare::{Call, CompareParams, Comparer, Comparison, HorParams, Multiple};
+use mmsat::compare::{Call, CompareParams, Comparer, Comparison, HorParams, Multiple, Orthologue};
 use mmsat::compare_traces::{TraceParams, TraceRow, Tracer, Traces};
 use mmsat::{Params, Sequence};
 
@@ -1154,9 +1154,113 @@ fn hor_units_tell_the_order_of_shared_monomer_types() {
     // chromosomes 4% apart and copies 1% from them: their units' nearest
     // relatives are about 5% away, at home and in the other group alike
     assert!((0..2).all(|i| h.nn_between[i] < 1.1 * h.nn_within[i] && h.nn_between[i] < 0.06), "{}", hor_table(&c));
-    let wide = run(&CompareParams { hors: Some(HorParams { shared_div: 0.08 }), ..hp.clone() }, &ga, &gb);
+    let wide = run(&CompareParams { hors: Some(HorParams { shared_div: 0.08, ..HorParams::default() }), ..hp.clone() }, &ga, &gb);
     let h = wide.hors.iter().find(|h| h.family == 0).expect("HOR units");
     assert!(h.shared.iter().all(|&s| s > 0.9), "{}", hor_table(&wide));
+}
+
+/// HOR units by sequence (`--hor-assign`): five chromosomes per group, each
+/// with its own HOR, an order of eight monomer types shared by all; B's
+/// chromosome i keeps A's chromosome i's order (each 2% from it), so its HOR
+/// units' nearest relatives in B are on chromosome i, and B's chromosome 2
+/// lacks the last type (a HOR of 7 against A's 8). With the chromosomes
+/// labelled by orthology, every chromosome's units are nearest their
+/// orthologue against about 1 in 5 by chance; with the labels shifted by one,
+/// none are. The assignment adds rows and changes nothing else, with or
+/// without replicates, on any thread count.
+#[test]
+fn hor_units_are_nearest_their_orthologue() {
+    let mut r = Rng(0x40_0032);
+    let m = r.seq(UNIT);
+    let types: Vec<Vec<u8>> = (0..8).map(|_| r.subst(&m, 50)).collect();
+    let orders: [[usize; 8]; 5] = [[0, 1, 2, 3, 4, 5, 6, 7], [0, 2, 4, 6, 1, 3, 5, 7], [7, 6, 5, 4, 3, 2, 1, 0], [0, 3, 6, 1, 4, 7, 2, 5], [2, 5, 0, 7, 4, 1, 6, 3]];
+    let own: Vec<Vec<Vec<u8>>> = orders.iter().map(|o| o.iter().map(|&i| types[i].clone()).collect()).collect();
+    let chrom = |r: &mut Rng, o: &[Vec<u8>]| {
+        let o: Vec<Vec<u8>> = o.iter().map(|t| r.subst(t, 20)).collect();
+        hor_chromosome(r, &o, 25)
+    };
+    let ga = named("A", own.iter().map(|o| chrom(&mut r, o)).collect());
+    let gb = named("B", own.iter().enumerate().map(|(i, o)| chrom(&mut r, if i == 1 { &o[..7] } else { o })).collect());
+    let labels = |shift: usize| -> Vec<Orthologue> {
+        (1..=5)
+            .flat_map(|i| {
+                let j = (i - 1 + shift) % 5 + 1;
+                [
+                    Orthologue { input: Some("A".into()), seq: format!("Achr{i}"), label: i.to_string() },
+                    Orthologue { input: Some("B".into()), seq: format!("Bchr{i}"), label: j.to_string() },
+                ]
+            })
+            .collect()
+    };
+    let hp = |assign: bool, shift: usize| HorParams { assign, orthologues: if assign { labels(shift) } else { Vec::new() }, ..HorParams::default() };
+    let run = |reps: usize, hp: HorParams| {
+        let cp = CompareParams { hors: Some(hp), replicates: reps, exchange: None, ..CompareParams::default() };
+        let mut c = Comparer::new(Params::default(), cp);
+        c.add_sequences("A", &ga, |_| Some("A".to_string()));
+        c.add_sequences("B", &gb, |_| Some("B".to_string()));
+        c.finish()
+    };
+    let text = |c: &Comparison| {
+        type Writer = fn(&mut Vec<u8>, &Comparison) -> std::io::Result<()>;
+        let writers: [Writer; 4] = [mmsat::compare::write_hor_assign, mmsat::compare::write_hor_sequences, mmsat::compare::write_hors, mmsat::compare::write_assign];
+        writers.map(|f| {
+            let mut v = Vec::new();
+            f(&mut v, c).unwrap();
+            String::from_utf8(v).unwrap()
+        })
+    };
+    let c = run(200, hp(true, 0));
+    let fam = c.families.iter().position(|f| f.analysed).expect("an analysed family");
+    let [ha, hs, hors, _] = text(&c);
+    let name = |input: usize, seq: usize| c.inputs[input].seq_names[seq].clone();
+    let (a, b) = (0usize, 1usize);
+    for i in 1..=5 {
+        let row = c.hor_sequences.iter().find(|s| s.family == fam && s.group == a && name(s.input, s.seq) == format!("Achr{i}") && s.nearest_group == b);
+        let s = row.unwrap_or_else(|| panic!("no row for Achr{i}:\n{hs}"));
+        assert!(s.sampled >= 20 && s.found == s.sampled, "{s:?}");
+        assert_eq!(name(s.top[0].input, s.top[0].seq), format!("Bchr{i}"), "{hs}");
+        assert!(s.top[0].share > 0.9 && s.orth_share > 0.9 && s.orth_top == Some(true), "{s:?}");
+        assert_eq!(s.orthologues.iter().map(|&(x, q)| name(x, q)).collect::<Vec<_>>(), [format!("Bchr{i}")]);
+        // the orthologue's nearest stretch is the nearest
+        assert!((s.orth_nn - s.nn).abs() < 1e-9, "{s:?}");
+    }
+    // B's chromosome 2, a HOR of 7, has its units nearest A's 2 as well
+    let s = c.hor_sequences.iter().find(|s| s.family == fam && s.group == b && name(s.input, s.seq) == "Bchr2" && s.nearest_group == a).expect("Bchr2");
+    assert!(name(s.top[0].input, s.top[0].seq) == "Achr2" && s.orth_share > 0.9, "{s:?}");
+    let row = |c: &Comparison, x: usize, y: usize| c.hor_assign.iter().find(|h| h.family == fam && h.groups == [x, y]).cloned().unwrap_or_else(|| panic!("no row {x} {y}"));
+    for (x, y) in [(a, b), (b, a)] {
+        let h = row(&c, x, y);
+        assert!(h.orth_units == h.sampled && h.orth_share > 0.95, "{h:?}\n{ha}");
+        assert!((0.1..0.35).contains(&h.orth_expected) && (0.1..0.35).contains(&h.orth_expected_units), "{h:?}");
+        assert_eq!((h.seqs, h.seqs_orth), (5, 5), "{ha}");
+        // five of five, against one expected: 1 deal in 120
+        assert!((h.seqs_expected - 1.0).abs() < 1e-9 && h.p < 0.05, "{h:?}");
+        // at home no orthologues
+        let home = row(&c, x, x);
+        assert!(home.orth_units == 0 && home.orth_share.is_nan() && home.seqs == 0, "{home:?}");
+        assert!((home.share + h.share - 1.0).abs() < 1e-9, "{home:?} {h:?}");
+    }
+    // labels shifted by one: no unit is nearest its \"orthologue\"
+    let shifted = run(200, hp(true, 1));
+    let h = row(&shifted, a, b);
+    assert!(h.orth_share < 0.05 && h.seqs == 5 && h.seqs_orth == 0 && h.p > 0.5, "{h:?}");
+    // only the assignment's rows change: with labels or not, with replicates or not
+    let off = run(200, hp(false, 0));
+    assert!(off.hor_assign.is_empty() && off.hor_sequences.is_empty());
+    assert_eq!(tables(&off), tables(&c));
+    assert_eq!(text(&off)[2..], text(&c)[2..]);
+    assert_eq!(text(&shifted)[2..], text(&c)[2..]);
+    let bare = run(200, HorParams { assign: true, ..HorParams::default() });
+    assert!(bare.hor_assign.iter().all(|h| h.orth_units == 0 && h.seqs == 0) && bare.hor_sequences.iter().all(|s| s.orth_top.is_none()));
+    let (off0, on0) = (run(0, hp(false, 0)), run(0, hp(true, 0)));
+    assert_eq!(text(&off0)[2..], text(&on0)[2..]);
+    assert_eq!(tables(&off0), tables(&on0));
+    // the nearest sequences do not depend on the replicates
+    assert_eq!(text(&on0)[..2], [ha.clone(), hs.clone()]);
+    assert_ne!(text(&off0)[2], hors);
+    let on = |n: usize| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| text(&run(200, hp(true, 0))));
+    assert_eq!(on(1), text(&c));
+    assert_eq!(on(3), text(&c));
 }
 
 // ---------------------------------------------------------------------

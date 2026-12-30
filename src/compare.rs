@@ -185,6 +185,9 @@ pub use assign::{ASSIGN_HEADER, Assign, Neighbour, SEQUENCES_HEADER, SeqNeighbou
 #[path = "compare_hors.rs"]
 mod hors;
 pub use hors::{HORS_HEADER, HorParams, HorStats, write_hors};
+#[path = "compare_hor_assign.rs"]
+mod hor_assign;
+pub use hor_assign::{HOR_ASSIGN_HEADER, HOR_SEQUENCES_HEADER, HorAssign, HorSeqNeighbours, MIN_SEQ_UNITS, Orthologue, matched_orthologues, write_hor_assign, write_hor_sequences};
 
 /// Settings for [`Comparer`] beyond the engine's ([`Params`]).
 #[derive(Clone, Debug)]
@@ -673,6 +676,15 @@ pub struct Comparison {
     /// `tests` then has its [`PairTests::homologues`], and `write_tests`
     /// writes their columns.
     pub homologues: bool,
+    /// With [`HorParams::assign`]: each analysed family with sampled HOR
+    /// units, group X with sampled units and group Y that has the family, Y
+    /// possibly X: where X's units have their nearest relatives, by family,
+    /// then X, then Y.
+    pub hor_assign: Vec<HorAssign>,
+    /// With [`HorParams::assign`]: each analysed family, sequence with
+    /// sampled HOR units and group with relatives of them, by family, then
+    /// the sequence (in the order of `arrays`), then the group.
+    pub hor_sequences: Vec<HorSeqNeighbours>,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -954,10 +966,15 @@ impl Comparer {
             eprintln!("compare: tests {:.2}s{}", t.tests_s, mem());
         }
         let t6 = Instant::now();
-        let hors: Vec<HorStats> = match &cp.hors {
-            Some(hp) => works.par_iter().with_max_len(1).map(|w| hors::compare(w, &cp, hp)).collect::<Vec<_>>().into_iter().flatten().collect(),
-            None => Vec::new(),
-        };
+        let (mut hors, mut hor_assign, mut hor_sequences) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(hp) = &cp.hors {
+            let labels = if hp.assign { hor_assign::resolve(&hp.orthologues, &inputs.iter().map(|x| &x.info).collect::<Vec<_>>()) } else { Vec::new() };
+            for x in works.par_iter().with_max_len(1).map(|w| hors::compare(w, &cp, hp, &labels)).collect::<Vec<_>>() {
+                hors.extend(x.stats);
+                hor_assign.extend(x.assign);
+                hor_sequences.extend(x.seqs);
+            }
+        }
         t.hors_s = t6.elapsed().as_secs_f64();
         if timing && cp.hors.is_some() {
             eprintln!("compare: HOR units {:.2}s, {} pairs{}", t.hors_s, hors.len(), mem());
@@ -977,6 +994,8 @@ impl Comparer {
             trees: Vec::new(),
             hors,
             homologues: hom_sets.is_some(),
+            hor_assign,
+            hor_sequences,
             timings: t,
         };
         for mut w in works {
