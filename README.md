@@ -137,6 +137,10 @@ runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l`
   support flags only some of them; groups of two sequences cap support near 0.5. It can wrongly
   join a small family at half or a quarter of a larger one's length (`--no-multiples` stops it).
 - A `compare` call says whether two groups' monomers mix, not how long ago they split.
+- `compare` sorts each input's arrays into families on its own, so on families of degenerate
+  copies groups that are separate inputs can differ for that alone (142 calls between two einkorn
+  accessions not `homogenised`, against 27 with both in one input). Put groups to be compared
+  closely in one input with `--groups`.
 
 ## More
 
