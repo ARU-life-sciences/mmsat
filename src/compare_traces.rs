@@ -324,11 +324,22 @@ fn null_of(p: &[u8], t: f64, rng: &mut Rng) -> Vec<u8> {
 // Seed indices
 
 /// A family looked for: its consensus, reverse complement, null and the
-/// null's reverse complement (`pats`, which 0 to 3), and each reversed
-/// (`rev`, for extending leftwards).
+/// null's reverse complement (`pats`, which 0 to 3), each reversed (`rev`,
+/// for extending leftwards) and each read circularly from [`DIAG_SIDE`]
+/// bases before its start to [`DIAG_SIDE`] + [`K_LONG`] after its end
+/// (`ext`, for [`diagonal_ok`]).
 struct Fam {
     pats: [Vec<u8>; 4],
     rev: [Vec<u8>; 4],
+    ext: [Vec<u8>; 4],
+}
+
+/// Pattern `p` read circularly from [`DIAG_SIDE`] bases before its start to
+/// [`DIAG_SIDE`] + [`K_LONG`] bases after its end: `ext[DIAG_SIDE + i]` is
+/// `p[i mod l]`.
+fn extended(p: &[u8]) -> Vec<u8> {
+    let l = p.len();
+    (0..l + 2 * DIAG_SIDE + K_LONG).map(|i| p[(i + l * DIAG_SIDE - DIAG_SIDE) % l]).collect()
 }
 
 /// A pattern of a group's index: the row it counts for, its family (index
@@ -663,8 +674,31 @@ fn xdrop<const FWD: bool>(seq: &[u8], base: usize, pat: &[u8], start: usize, s: 
 
 /// True when the seed's diagonal matches at 2/5 or more of up to
 /// [`DIAG_SIDE`] bases on each side (at most the consensus length less
-/// the seed).
-fn diagonal_ok(seq: &[u8], g: usize, k: usize, p: &[u8], off: usize) -> bool {
+/// the seed); `ext` is the pattern [`extended`].
+#[inline]
+fn diagonal_ok(seq: &[u8], g: usize, k: usize, ext: &[u8], off: usize) -> bool {
+    let l = ext.len() - 2 * DIAG_SIDE - K_LONG;
+    let w = DIAG_SIDE.min(l - k);
+    // bases after the seed, then before it, each against the pattern's
+    let r = &seq[g + k..(g + k + w).min(seq.len())];
+    let pr = &ext[DIAG_SIDE + off + k..DIAG_SIDE + off + k + r.len()];
+    let lw = w.min(g);
+    let pl = &ext[DIAG_SIDE + off - lw..DIAG_SIDE + off];
+    let seen = r.len() + lw;
+    let hit = same_bases(r, pr) + same_bases(&seq[g - lw..g], pl);
+    seen == 0 || 5 * hit >= 2 * seen
+}
+
+/// Places where `a` and `b` (of one length) hold the same code.
+#[inline]
+fn same_bases(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).map(|(x, y)| (x == y) as u32).sum::<u32>() as usize
+}
+
+/// [`diagonal_ok`] as first written, base by base round the pattern: the
+/// reference it is tested against.
+#[cfg(test)]
+fn diagonal_ok_ref(seq: &[u8], g: usize, k: usize, p: &[u8], off: usize) -> bool {
     let l = p.len();
     let w = DIAG_SIDE.min(l - k);
     let (mut seen, mut hit) = (0usize, 0usize);
@@ -759,7 +793,7 @@ impl Search<'_> {
         let f = &self.fams[pr.fam as usize];
         let (p, r) = (&f.pats[pr.which as usize], &f.rev[pr.which as usize]);
         let (l, off) = (p.len(), off as usize);
-        if !diagonal_ok(seq, g, k, p, off) {
+        if !diagonal_ok(seq, g, k, &f.ext[pr.which as usize], off) {
             return;
         }
         if inside.is_none() && l >= GATE_LEN && !gate(g, off, l, &mut sc.anchors[pi * GATE_SEEDS..(pi + 1) * GATE_SEEDS]) {
@@ -1040,7 +1074,8 @@ impl Tracer {
                     v.reverse();
                     v
                 });
-                Fam { pats, rev }
+                let ext = [0, 1, 2, 3].map(|w| extended(&pats[w]));
+                Fam { pats, rev, ext }
             })
             .collect();
         let groups: Vec<GroupIndex> = (0..ng)
@@ -1614,7 +1649,7 @@ mod tests {
         assert_eq!(g + k + re.text, 500 + 426);
         assert_eq!(le.cons + k + re.cons, 427);
         assert_eq!(le.edits + re.edits, 2);
-        assert!(diagonal_ok(&seq, g, k, &p, off));
+        assert!(diagonal_ok(&seq, g, k, &extended(&p), off));
     }
 
     /// The packed extension gives the cell-by-cell one's ends, edits, scores
@@ -1656,5 +1691,40 @@ mod tests {
             let b = xdrop::<false>(&seq, base, &r, start, s, &mut sc);
             assert_eq!((b, sc.cells - c0), xdrop_ref::<false>(&seq, base, &r, start, s), "case {case} backwards");
         }
+    }
+
+    /// The diagonal check on the extended pattern gives the base-by-base
+    /// one's answer: patterns of 13 to 300 bp (with an N now and then),
+    /// seeds anywhere in the text, at its ends too, on copies 0 to 70%
+    /// mutated and on random text.
+    #[test]
+    fn diagonal_check_matches_base_by_base() {
+        let mut x = 0xd1a6u64;
+        let (mut yes, mut no) = (0, 0);
+        for case in 0..20_000 {
+            let l = 13 + (rnd(&mut x) % 288) as usize;
+            let mut p = random_codes(&mut x, l);
+            if case % 7 == 0 {
+                p[(rnd(&mut x) as usize) % l] = 4;
+            }
+            let k = seed_k(l);
+            let pm = rnd(&mut x) % 71;
+            let rot = (rnd(&mut x) % l as u64) as usize;
+            let n0 = (rnd(&mut x) % 40) as usize;
+            let mut seq = random_codes(&mut x, n0);
+            for i in 0..(rnd(&mut x) % 3 * l as u64) as usize + k {
+                seq.push(if rnd(&mut x) % 100 < pm { (rnd(&mut x) % 5) as u8 } else { p[(rot + i) % l] });
+            }
+            let n1 = (rnd(&mut x) % 40) as usize;
+            seq.extend(random_codes(&mut x, n1));
+            let g = (rnd(&mut x) as usize) % (seq.len() - k + 1);
+            // the seed's own place in the copies half the time
+            let off = if case % 2 == 0 && g >= n0 { (rot + g - n0) % l } else { (rnd(&mut x) as usize) % l };
+            let e = extended(&p);
+            let want = diagonal_ok_ref(&seq, g, k, &p, off);
+            assert_eq!(diagonal_ok(&seq, g, k, &e, off), want, "case {case}");
+            if want { yes += 1 } else { no += 1 }
+        }
+        assert!(yes > 2_000 && no > 2_000, "{yes} {no}");
     }
 }
