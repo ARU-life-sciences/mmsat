@@ -48,7 +48,8 @@ pub const TOP: usize = 3;
 pub const MAX_TREE: usize = 1000;
 
 /// Each analysed family and pair (X, Y) of its groups, Y possibly X: where
-/// X's sampled monomers have their nearest relative ([module notes](self)).
+/// X's sampled monomers have their nearest relative (notes at the top of
+/// `src/compare_assign.rs`).
 #[derive(Clone, Debug)]
 pub struct Assign {
     /// Index into [`Comparison::families`].
@@ -120,13 +121,14 @@ pub struct SeqNeighbours {
     pub nn: f64,
     /// Sequences of `nearest_group` holding those nearest relatives.
     pub sequences: usize,
-    /// The first [`TOP`] of them: largest share first, then lowest `nn`,
+    /// The first `TOP` (3) of them: largest share first, then lowest `nn`,
     /// then in table order.
     pub top: Vec<Neighbour>,
 }
 
-/// A family's neighbour-joining tree of its sequences ([module
-/// notes](self)). Nodes are numbered leaves first, then joins in order.
+/// A family's neighbour-joining tree of its sequences (notes at the top of
+/// `src/compare_assign.rs`). Nodes are numbered leaves first, then joins in
+/// order.
 #[derive(Clone, Debug)]
 pub struct Tree {
     /// Index into [`Comparison::families`].

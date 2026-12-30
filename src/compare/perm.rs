@@ -74,7 +74,8 @@ const EPS: f64 = 1e-9;
 /// Salt of the relabellings' draws, apart from the replicates'.
 const SALT: u64 = 0x7065_726d_7574_6573;
 
-/// Site classes of a pair of groups ([module notes](self)).
+/// Site classes of a pair of groups (notes at the top of
+/// `src/compare/perm.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SiteClasses {
     /// Positions with a symbol in both groups.
@@ -96,7 +97,8 @@ pub struct SiteClasses {
 }
 
 /// Permutation tests and site classes of a pair of groups in an analysed
-/// family ([module notes](self)); NaN where there was nothing to test.
+/// family (notes at the top of `src/compare/perm.rs`); NaN where there was
+/// nothing to test.
 #[derive(Clone, Debug)]
 pub struct PairTests {
     /// Index into [`super::Comparison::families`].

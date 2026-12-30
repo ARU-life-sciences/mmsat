@@ -69,8 +69,8 @@ impl Default for HorParams {
 }
 
 /// Two groups in an analysed family with HOR units, compared unit by unit
-/// ([module notes](self)). Fields in pairs are for `groups[0]` and
-/// `groups[1]`; NaN where there was nothing to measure.
+/// (notes at the top of `src/compare_hors.rs`). Fields in pairs are for
+/// `groups[0]` and `groups[1]`; NaN where there was nothing to measure.
 #[derive(Clone, Debug)]
 pub struct HorStats {
     /// Index into [`Comparison::families`].
