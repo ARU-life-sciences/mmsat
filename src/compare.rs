@@ -163,7 +163,8 @@
 //! with the draws too, so a replicate that draws one sequence of a group
 //! only (half of the replicates for a group of two sequences, 1 in 9 for
 //! three, 1 in 64 for four) calls `few`. Draws are seeded
-//! ([`CompareParams::seed`] and the family's index) and the same on any
+//! ([`CompareParams::seed`] and the family's consensus, so a family is drawn
+//! alike whatever its number among the others) and the same on any
 //! thread count. Without replicates each group's nearest relative is found
 //! in one pass over the group, as before.
 //!
@@ -244,8 +245,9 @@ pub struct CompareParams {
     /// draws every group's sequences again, with replacement, and calls the
     /// pair again ([module notes](self); default 200, 0 turns it off).
     pub replicates: usize,
-    /// Seed of the replicates' draws (default 1); with the family's index
-    /// it fixes each family's draws, whatever the threads.
+    /// Seed of the replicates' draws (default 1); with the family's
+    /// consensus it fixes each family's draws, whatever the threads and the
+    /// other families.
     pub seed: u64,
     /// Relabellings of each pair's sequences between its two groups for the
     /// permutation tests ([`PairTests`]; default 999, 0 turns them off):
@@ -2655,6 +2657,11 @@ fn is_private(own: u32, oth: u32, ratio: f64, add: u32) -> bool {
 }
 
 impl FamWork {
+    /// The family's key for its draws ([`family_key`]).
+    fn key(&self) -> u64 {
+        family_key(&self.cons)
+    }
+
     fn unit(&self) -> usize {
         self.cons.len()
     }
@@ -2782,7 +2789,7 @@ impl FamWork {
         }
         let ns = elig.len();
         let reps = cp.replicates;
-        let counts = draw_counts(cp.seed, self.family, reps, &off);
+        let counts = draw_counts(cp.seed, self.key(), reps, &off);
         // per sample: (its index, own group, fewest differences to each group
         // (its own leaving out its sequence), eligible monomers on its
         // sequence); and the replicates' tallies: for replicate r, group x
@@ -3059,10 +3066,11 @@ const EXACT: usize = 8;
 struct Draws(u64);
 
 impl Draws {
-    /// Replicate `r` of family `fam` under `seed`: its own stream, whatever
-    /// the order replicates and families are drawn in.
-    fn new(seed: u64, fam: usize, r: usize) -> Self {
-        let a = Draws(seed).next() ^ fam as u64;
+    /// Replicate `r` of the family of key `key` ([`family_key`]) under
+    /// `seed`: its own stream, whatever the order replicates and families
+    /// are drawn in.
+    fn new(seed: u64, key: u64, r: usize) -> Self {
+        let a = Draws(seed).next() ^ key;
         Draws(Draws(a).next() ^ r as u64)
     }
 
@@ -3081,14 +3089,23 @@ impl Draws {
     }
 }
 
-/// The replicates' draws of family `fam`: at `r * n + t`, how many times
-/// replicate r drew sequence t (of n, group h's being `off[h]..off[h + 1]`);
-/// each group draws as many sequences as it has, with replacement.
-fn draw_counts(seed: u64, fam: usize, reps: usize, off: &[usize]) -> Vec<u32> {
+/// A family's key for its draws ([`Draws::new`]): FNV-1a of its consensus,
+/// so that a family is drawn alike whatever its number, which follows the
+/// families of every input (another genome, or the same genomes split into
+/// inputs another way, renumbers them).
+pub(crate) fn family_key(cons: &[u8]) -> u64 {
+    cons.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The replicates' draws of the family of key `key` ([`family_key`]): at
+/// `r * n + t`, how many times replicate r drew sequence t (of n, group h's
+/// being `off[h]..off[h + 1]`); each group draws as many sequences as it
+/// has, with replacement.
+fn draw_counts(seed: u64, key: u64, reps: usize, off: &[usize]) -> Vec<u32> {
     let n = off.last().copied().unwrap_or(0);
     let mut c = vec![0u32; reps * n];
     for (r, row) in c.chunks_exact_mut(n.max(1)).enumerate().take(reps) {
-        let mut g = Draws::new(seed, fam, r);
+        let mut g = Draws::new(seed, key, r);
         for w in off.windows(2) {
             let k = w[1] - w[0];
             for _ in 0..k {
@@ -3538,7 +3555,7 @@ mod tests {
         for ss in &groups {
             off.push(off.last().unwrap() + ss.len());
         }
-        let counts = draw_counts(cp.seed, w.family, cp.replicates, &off);
+        let counts = draw_counts(cp.seed, w.key(), cp.replicates, &off);
         let ns = off[np];
         // each group draws as many sequences as it has
         for row in counts.chunks(ns) {
@@ -3589,8 +3606,8 @@ mod tests {
         // not all one way: calls that replicates split, and other calls than few
         assert!(partly >= 2 && alts >= 1, "{:#?}", w.pairs);
         // the same draws on any thread count; another family, other draws
-        assert_eq!(counts, draw_counts(cp.seed, 3, cp.replicates, &off));
-        assert_ne!(counts, draw_counts(cp.seed, 4, cp.replicates, &off));
+        assert_eq!(counts, draw_counts(cp.seed, family_key(&vec![b'A'; l]), cp.replicates, &off));
+        assert_ne!(counts, draw_counts(cp.seed, family_key(&vec![b'C'; l]), cp.replicates, &off));
         // without replicates, no support
         let cp0 = CompareParams { replicates: 0, ..cp.clone() };
         let mut w0 = work_of(3, l, &groups, &cp0);

@@ -487,7 +487,7 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams, labels: &
         })
         .collect();
     let reps = cp.replicates;
-    let counts = draw_counts(cp.seed, w.family, reps, &lay.off);
+    let counts = draw_counts(cp.seed, w.key(), reps, &lay.off);
     // as in FamWork::nearest: per sample (index, group, fewest differences to
     // each group, period); the replicates' tallies at ((r * np + x) * np + y) * 2
     let tlen = reps * np * np * 2;
@@ -656,6 +656,7 @@ pub(super) fn compare(w: &FamWork, cp: &CompareParams, hp: &HorParams, labels: &
         .collect();
     let fam = Units {
         family: w.family,
+        key: w.key(),
         unit_len: l,
         groups: w.present.iter().map(|x| x.0).collect(),
         off: lay.off.clone(),

@@ -53,8 +53,9 @@
 //! exact expectation, and `p` the share of
 //! [`CompareParams::permutations`] such deals (plus one, the deal
 //! observed, over their number plus one) giving at least `seqs_orth`.
-//! Deals are seeded by [`CompareParams::seed`], the family and the pair of
-//! groups, so the same on any thread count. A top sequence without a label
+//! Deals are seeded by [`CompareParams::seed`], the family's consensus and
+//! the pair of groups, so the same on any thread count and whatever the
+//! family's number. A top sequence without a label
 //! never matches under any deal.
 
 use super::assign::TOP;
@@ -214,6 +215,8 @@ pub(super) struct UnitNear {
 /// numbered across the present groups, in the order of the family's arrays.
 pub(super) struct Units {
     pub(super) family: usize,
+    /// the family's key for its deals (its consensus's hash)
+    pub(super) key: u64,
     /// the shared consensus's length
     pub(super) unit_len: usize,
     /// the present groups (indices into [`Comparison::groups`])
@@ -520,7 +523,7 @@ pub(super) fn rows(u: &Units, cp: &CompareParams) -> (Vec<HorAssign>, Vec<HorSeq
                 }
             }
             let tested: Vec<(usize, u32)> = tops.iter().filter(|z| group_of[z.0] == k && z.1 == y && z.2 >= MIN_SEQ_UNITS).map(|z| (z.0, z.3)).collect();
-            let g = Draws::new(cp.seed ^ SALT, u.family, k * np + y);
+            let g = Draws::new(cp.seed ^ SALT, u.key, k * np + y);
             let (seqs_orth, seqs_expected, p) = label_test(u, k == y, u.off[y]..u.off[y + 1], &tested, cp.permutations, g);
             let of = |x: f64, n: usize| if n > 0 { x / n as f64 } else { f64::NAN };
             pairs.push(HorAssign {
@@ -682,6 +685,7 @@ mod tests {
         let ns = labels.len();
         Units {
             family: 0,
+            key: 0,
             unit_len: 10,
             groups: (0..off.len() - 1).collect(),
             off,

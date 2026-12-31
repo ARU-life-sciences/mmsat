@@ -88,8 +88,8 @@ pub struct TraceParams {
     /// A trace whose middle lies within this fraction of its sequence's
     /// length of either end is terminal (default 0.05).
     pub terminal: f64,
-    /// Seed of the shuffles (default 1); with the family's index it fixes
-    /// each family's null.
+    /// Seed of the shuffles (default 1); with the family's consensus it
+    /// fixes each family's null, whatever the family's number.
     pub seed: u64,
 }
 
@@ -236,8 +236,9 @@ impl Scores {
 struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64, family: usize) -> Self {
-        Rng(seed ^ (family as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    /// The stream of the family of key `key` (its consensus's hash) under `seed`.
+    fn new(seed: u64, key: u64) -> Self {
+        Rng(seed ^ key.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1490,7 +1491,7 @@ impl Tracer {
             .with_max_len(1)
             .map(|&fi| {
                 let p = c.families[fi].consensus.clone();
-                let null = null_of(&p, tp.min_identity, &mut Rng::new(tp.seed, fi));
+                let null = null_of(&p, tp.min_identity, &mut Rng::new(tp.seed, crate::compare::family_key(&p)));
                 Fam::new(p, null)
             })
             .collect();
@@ -2135,7 +2136,7 @@ mod tests {
         for l in [20usize, 32, 50, 171] {
             for fam in 0..10 {
                 let p = random_codes(&mut x, l);
-                let n = null_of(&p, 0.7, &mut Rng::new(1, fam));
+                let n = null_of(&p, 0.7, &mut Rng::new(1, fam as u64));
                 let k = max_cost(l, l, 0.7).unwrap();
                 assert!(circular_distance(&n, &p, k).is_none() && circular_distance(&n, &revcomp(&p), k).is_none(), "{l} {fam}");
             }
@@ -2514,7 +2515,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &l)| {
                     let p = random_codes(&mut x, l);
-                    let null = null_of(&p, tp.min_identity, &mut Rng::new(round, i));
+                    let null = null_of(&p, tp.min_identity, &mut Rng::new(round, i as u64));
                     Fam::new(p, null)
                 })
                 .collect();
