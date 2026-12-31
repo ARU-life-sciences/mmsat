@@ -832,12 +832,13 @@ impl Comparer {
     }
 
     /// Consensus lengths of arrays kept in full, with their copies and
-    /// bases: within reach of the analysed range by the array's own length
-    /// (an array joins a family within 1.3 times its length, and families
-    /// match within `max_len_diff`), whatever its family in its input's run.
+    /// bases, by the array's own length, whatever its family in its input's
+    /// run: within reach of the analysed range, and of families from
+    /// [`MIN_SORTED_UNIT`] up (an array joins a family within 1.3 times its
+    /// length, and families match within `max_len_diff`).
     fn kept_range(&self) -> (usize, usize) {
         let f = (1.0 + self.cp.max_len_diff) * 1.3;
-        ((self.cp.min_unit as f64 / f).floor() as usize, (self.cp.max_unit as f64 * f).ceil() as usize)
+        ((self.cp.min_unit.min(MIN_SORTED_UNIT) as f64 / f).floor() as usize, (self.cp.max_unit as f64 * f).ceil() as usize)
     }
 
     fn engine(&self) -> Engine {
@@ -1229,6 +1230,13 @@ fn mem() -> String {
 
 // ---------------------------------------------------------------------
 // Matching families across inputs
+
+/// Shortest family consensus whose arrays all inputs sort together, if
+/// [`CompareParams::min_unit`] is longer (bp): the shortest `--traces` looks
+/// for by default, so that which families a group lacks, and so where traces
+/// are looked for, follows the arrays and not how the genomes were split
+/// into inputs. Shorter families are kept as each input's run has them.
+const MIN_SORTED_UNIT: usize = 20;
 
 /// Families sharing a block are matched on all threads; whether a k-mer's
 /// posting list is too long to follow is decided as the block starts.

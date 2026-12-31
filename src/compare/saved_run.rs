@@ -1434,6 +1434,6 @@ mod tests {
         narrow.check_saved(&h, false).unwrap();
         let wide = Comparer::new(Params::default(), CompareParams { max_unit: 8000, ..CompareParams::default() });
         let e = wide.check_saved(&h, false).unwrap_err().to_string();
-        assert!(e.contains("units of 33 to 7475 bp") && e.contains("needs 33 to 11960 bp"), "{e}");
+        assert!(e.contains("units of 13 to 7475 bp") && e.contains("needs 13 to 11960 bp"), "{e}");
     }
 }
