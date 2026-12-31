@@ -123,8 +123,8 @@ runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l`
 - **HORs.** In CHM13 the `--hor-pairs` shifts within alpha-satellite arrays are multiples of the
   known HOR lengths (12 monomers on chrX, 16 on chr17, 34 on chrY).
 - **compare.** On simulated groups 1,380 of 1,400 calls were right. Across CHM13 and six T2T apes,
-  human alpha-satellite monomers are nearer their relatives in chimpanzee (0.083 differences per
-  position) than in gorilla (0.095), the orangutans (0.137–0.140) and siamang (0.179).
+  human alpha-satellite monomers are nearer their relatives in chimpanzee (0.082 differences per
+  position) than in gorilla (0.094), the orangutans (0.137–0.138) and siamang (0.178).
 
 [docs/benchmarks.md](docs/benchmarks.md) has the method, results and scripts (`bench/`).
 
@@ -139,10 +139,6 @@ runs alternated mmsat and FasTAN on one node; TRF stalls on arrays over its `-l`
   support flags only some of them; groups of two sequences cap support near 0.5. It can wrongly
   join a small family at half or a quarter of a larger one's length (`--no-multiples` stops it).
 - A `compare` call says whether two groups' monomers mix, not how long ago they split.
-- `compare` sorts each input's arrays into families on its own, so on families of degenerate
-  copies groups that are separate inputs can differ for that alone (142 calls between two einkorn
-  accessions not `homogenised`, against 27 with both in one input). Put groups to be compared
-  closely in one input with `--groups`.
 
 ## More
 
