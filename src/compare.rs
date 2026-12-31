@@ -21,8 +21,9 @@
 //! not on which input holds it: sorted input by input, the arrays of a
 //! family of degenerate copies were split between families around each
 //! input's own founders, and groups that were separate inputs differed for
-//! that alone. Each input's parts of these families, and the families of its
-//! run outside reach (kept as its run has them), are then
+//! that alone. These families (each with its parts in every input, placed
+//! as one), and the families of each input's run with no kept arrays (as its
+//! run has them), are then
 //! matched by the rule of `--templates` ([`crate::templates`]): the exact
 //! circular edit distance over every rotation and both strands, identity
 //! 1 − distance / longer length at least [`CompareParams::min_identity`]
@@ -724,6 +725,9 @@ struct Input {
     by_fam: Vec<Vec<u32>>,
     /// each family's family in the input's run (most of its bases)
     run_family: Vec<usize>,
+    /// each family's family of all inputs' kept arrays ([`Comparer::rejoin`];
+    /// `u32::MAX` for a family of the run without kept arrays)
+    joint: Vec<u32>,
 }
 
 struct InFamily {
@@ -1164,6 +1168,7 @@ impl Input {
             }
         }
         let mut run_family: Vec<usize> = most_run.iter().map(|x| x.1).collect();
+        let mut joint: Vec<u32> = parts.iter().map(|&j| j as u32).collect();
         let mut map = vec![u32::MAX; run.len()];
         for (f, old) in run.into_iter().enumerate() {
             if kept_counts[f].is_empty() {
@@ -1172,6 +1177,7 @@ impl Input {
                     out.push(old);
                     by_fam.push(Vec::new());
                     run_family.push(f);
+                    joint.push(u32::MAX);
                 }
                 continue;
             }
@@ -1191,7 +1197,7 @@ impl Input {
         for f in out.iter_mut() {
             f.groups.sort_unstable_by_key(|x| x.0);
         }
-        (self.fams, self.by_fam, self.run_family) = (out, by_fam, run_family);
+        (self.fams, self.by_fam, self.run_family, self.joint) = (out, by_fam, run_family, joint);
         map
     }
 
@@ -2048,35 +2054,69 @@ fn place(cons: &[&[u8]], cp: &CompareParams, block: usize, max_post: usize) -> (
 }
 
 /// Cross-input families: input families with arrays in a group, matched
-/// greedily, largest first; numbered by bases in groups.
+/// greedily, largest first; numbered by bases in groups. The parts of one
+/// family of all inputs' kept arrays ([`Comparer::rejoin`]) are placed
+/// together, as the one family they are, so that inputs split as groups of
+/// one input are matched as that input is.
 fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossFamily> {
-    // (input, family of its run)
+    // (input, family of the input)
     type Key = (usize, usize);
-    let mut order: Vec<Key> = inputs
-        .iter()
-        .enumerate()
-        .flat_map(|(ii, inp)| inp.fams.iter().enumerate().filter(|x| x.1.bp > 0).map(move |(fi, _)| (ii, fi)))
-        .collect();
+    // what is placed: a family of all inputs' kept arrays with its parts in
+    // every input, or an input's family without kept arrays alone
+    let mut units: Vec<Vec<Key>> = Vec::new();
+    let mut unit_of: HashMap<u32, usize> = HashMap::new();
+    for (ii, inp) in inputs.iter().enumerate() {
+        for (fi, f) in inp.fams.iter().enumerate() {
+            if f.bp == 0 {
+                continue;
+            }
+            let j = inp.joint[fi];
+            if j == u32::MAX {
+                units.push(vec![(ii, fi)]);
+                continue;
+            }
+            let u = *unit_of.entry(j).or_insert_with(|| {
+                units.push(Vec::new());
+                units.len() - 1
+            });
+            units[u].push((ii, fi));
+        }
+    }
     let fam = |x: &Key| &inputs[x.0].fams[x.1];
-    order.sort_by(|a, b| fam(b).bp.cmp(&fam(a).bp).then(a.cmp(b)));
-    let (long, short): (Vec<Key>, Vec<Key>) = order.into_iter().partition(|x| fam(x).consensus.len() >= cp.min_unit);
+    // largest first, ties: the shared families in their order, then the others by input and family
+    let tie = |u: &[Key]| match inputs[u[0].0].joint[u[0].1] {
+        u32::MAX => (1, u[0].0, u[0].1),
+        j => (0, j as usize, 0),
+    };
+    let bp: Vec<usize> = units.iter().map(|u| u.iter().map(|x| fam(x).bp).sum()).collect();
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|&a, &b| bp[b].cmp(&bp[a]).then(tie(&units[a]).cmp(&tie(&units[b]))));
+    let (long, short): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|&u| fam(&units[u][0]).consensus.len() >= cp.min_unit);
 
     let mut cross: Vec<CrossFamily> = Vec::new();
-    let new_family = |cons: &[u8], m: Member| CrossFamily { consensus: cons.to_vec(), members: vec![m], groups: vec![GroupCount::default(); ng], analysed: false };
+    let member = |x: &Key, strand: bool, identity: f64| Member {
+        input: x.0,
+        family: x.1,
+        run_family: inputs[x.0].run_family[x.1],
+        strand,
+        identity,
+        cons_len: fam(x).consensus.len(),
+        multiple: Multiple::ONE,
+    };
+    let new_family = |cons: &[u8], members: Vec<Member>| CrossFamily { consensus: cons.to_vec(), members, groups: vec![GroupCount::default(); ng], analysed: false };
 
     // by identity, in blocks
-    let cons: Vec<&[u8]> = long.iter().map(|x| fam(x).consensus.as_slice()).collect();
+    let cons: Vec<&[u8]> = long.iter().map(|&u| fam(&units[u][0]).consensus.as_slice()).collect();
     let (placed, st) = place(&cons, cp, BLOCK, MAX_POST);
     let mut rep_family: Vec<usize> = Vec::new();
-    for (x, p) in long.iter().zip(placed) {
-        let cons_len = fam(x).consensus.len();
+    for (&u, p) in long.iter().zip(placed) {
         match p {
             Some((r, identity, strand)) => {
-                cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand, identity, cons_len, multiple: Multiple::ONE });
+                cross[rep_family[r]].members.extend(units[u].iter().map(|x| member(x, strand, identity)));
             }
             None => {
                 rep_family.push(cross.len());
-                cross.push(new_family(&fam(x).consensus, Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand: true, identity: 1.0, cons_len, multiple: Multiple::ONE }));
+                cross.push(new_family(&fam(&units[u][0]).consensus, units[u].iter().map(|x| member(x, true, 1.0)).collect()));
             }
         }
     }
@@ -2099,14 +2139,14 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
     }
     // short units: identical canonical consensus
     let mut by_unit: HashMap<&[u8], usize> = HashMap::new();
-    for x in &short {
-        let cons = &fam(x).consensus;
-        let m = Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand: true, identity: 1.0, cons_len: cons.len(), multiple: Multiple::ONE };
+    for &u in &short {
+        let cons = &fam(&units[u][0]).consensus;
+        let ms = units[u].iter().map(|x| member(x, true, 1.0));
         match by_unit.get(cons.as_slice()) {
-            Some(&ci) => cross[ci].members.push(m),
+            Some(&ci) => cross[ci].members.extend(ms),
             None => {
                 by_unit.insert(cons, cross.len());
-                cross.push(new_family(cons, m));
+                cross.push(new_family(cons, ms.collect()));
             }
         }
     }
@@ -3967,9 +4007,11 @@ mod tests {
             let rejoin_s = c.rejoin();
             if !recut {
                 // its part of the monomer's family, once the arrays are
-                // sorted together, cut to half of it
+                // sorted together, cut to half of it, and matched alone
                 let inp = c.inputs.last_mut().expect("C");
-                let f = &mut inp.fams[inp.kept[0].a.family];
+                let fi = inp.kept[0].a.family;
+                inp.joint[fi] = u32::MAX;
+                let f = &mut inp.fams[fi];
                 f.consensus.truncate(f.consensus.len() / 2);
                 for x in f.groups.iter_mut() {
                     x.1.copies *= 2;
@@ -4049,7 +4091,8 @@ mod tests {
                     .collect();
                 let info = InputInfo { name: p.to_string(), seq_names: vec![], seq_groups: vec![], bp: 0, grouped_bp: 0, arrays: 0, families: fams.len(), seconds: 0.0 };
                 let run_family = (0..fams.len()).collect();
-                Input { info, fams, kept: vec![], by_fam: vec![], run_family }
+                let joint = vec![u32::MAX; fams.len()];
+                Input { info, fams, kept: vec![], by_fam: vec![], run_family, joint }
             })
             .collect();
         let t = Instant::now();

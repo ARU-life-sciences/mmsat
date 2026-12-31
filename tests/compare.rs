@@ -295,7 +295,7 @@ fn separate_inputs_sort_their_arrays_as_one_input() {
     let mut r = Rng(0x40_0004);
     let m = r.seq(UNIT);
     let pool: Vec<Vec<u8>> = (0..6).map(|_| r.subst(&m, 200)).collect();
-    let mut chrom = |r: &mut Rng| -> Vec<u8> {
+    let chrom = |r: &mut Rng| -> Vec<u8> {
         let mut s = r.seq(3000);
         for _ in 0..2 {
             let v = &pool[(r.next() % pool.len() as u64) as usize];

@@ -443,7 +443,8 @@ impl Comparer {
             seconds,
         };
         let run_family = (0..fams.len()).collect();
-        self.inputs.push(Input { info, fams, kept: ks, by_fam, run_family });
+        let joint = vec![u32::MAX; fams.len()];
+        self.inputs.push(Input { info, fams, kept: ks, by_fam, run_family, joint });
     }
 
     /// The header of a saved run from this comparer's settings.
