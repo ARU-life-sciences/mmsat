@@ -7,8 +7,9 @@
 //! names and lengths; every family's consensus; arrays, copies and bases per
 //! family and sequence; and, in full (every field, the copies and the
 //! bases), each array whose own consensus is in the range whose bases the
-//! engine keeps and whose family's consensus is within reach of the analysed
-//! lengths. [`Comparer::add_found`] puts the sequences in groups and keeps
+//! engine keeps (within reach of the analysed lengths by the array's own
+//! length alone, so that what is kept does not depend on how `find` sorted
+//! the input's arrays into families). [`Comparer::add_found`] puts the sequences in groups and keeps
 //! what the comparison needs: a run from a sequence file and one loaded from
 //! a saved run go through it alike.
 //!
@@ -49,8 +50,10 @@ use std::time::Instant;
 /// name, and a CR LF that a copy in text mode would change.
 pub const MAGIC: [u8; 8] = *b"\x89mmsat\r\n";
 
-/// The format this mmsat writes, and the only one it reads.
-pub const FORMAT: u32 = 1;
+/// The format this mmsat writes, and the only one it reads. Version 1
+/// (mmsat 0.5) kept the arrays of families within reach, fewer than
+/// version 2 keeps.
+pub const FORMAT: u32 = 2;
 
 /// The critical sections, in their order.
 const ORDER: [[u8; 4]; 6] = [*b"HEAD", *b"SEQS", *b"FAMS", *b"CNTS", *b"ARRS", *b"END "];
@@ -118,27 +121,24 @@ struct Count {
 }
 
 /// Consensus lengths of the arrays a comparison keeps in full: the array's
-/// own within `own` (the engine keeps its copies and bases) and its
-/// family's within `family` (within reach of the analysed lengths).
+/// own within `own` (the engine keeps its copies and bases), whatever its
+/// family in the input's own run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ranges {
     own: (usize, usize),
-    family: (usize, usize),
 }
 
 impl Ranges {
     pub(super) fn of(c: &Comparer) -> Self {
-        let m = 1.0 + c.cp.max_len_diff;
-        let family = ((c.cp.min_unit as f64 / m).floor() as usize, (c.cp.max_unit as f64 * m).ceil() as usize);
-        Ranges { own: c.kept_range(), family }
+        Ranges { own: c.kept_range() }
     }
 
-    fn keeps(&self, family_len: usize, own_len: usize) -> bool {
-        (self.family.0..=self.family.1).contains(&family_len) && (self.own.0..=self.own.1).contains(&own_len)
+    fn keeps(&self, own_len: usize) -> bool {
+        (self.own.0..=self.own.1).contains(&own_len)
     }
 
     fn covers(&self, o: &Ranges) -> bool {
-        self.own.0 <= o.own.0 && o.own.1 <= self.own.1 && self.family.0 <= o.family.0 && o.family.1 <= self.family.1
+        self.own.0 <= o.own.0 && o.own.1 <= self.own.1
     }
 }
 
@@ -163,7 +163,7 @@ fn select(r: &Report, bases: &[Packed], rg: Ranges) -> (Vec<Count>, Vec<usize>) 
     let kept = (0..r.arrays.len())
         .filter(|&i| {
             let a = &r.arrays[i];
-            rg.keeps(r.families[a.family].consensus.len(), a.consensus.len())
+            rg.keeps(a.consensus.len())
                 && !a.copies.is_empty()
                 && bases.get(i).is_some_and(|b| b.len() == a.len())
         })
@@ -420,13 +420,13 @@ impl Comparer {
         for f in fams.iter_mut() {
             f.groups.sort_unstable_by_key(|x| x.0);
         }
-        // the arrays of the input families within reach of the analysed range
+        // the arrays within reach of the analysed range
         let rg = Ranges::of(self);
         let mut ks = Vec::new();
         let mut by_fam = vec![Vec::new(); fams.len()];
         for (a, b) in kept {
             let Some(g) = seq_groups[a.seq] else { continue };
-            if !rg.keeps(fams[a.family].consensus.len(), a.consensus.len()) {
+            if !rg.keeps(a.consensus.len()) {
                 continue;
             }
             by_fam[a.family].push(ks.len() as u32);
@@ -461,7 +461,6 @@ impl Comparer {
             ("input.bp".into(), seqs.iter().map(|s| s.len as u64).sum::<u64>().to_string()),
             ("find.seconds".into(), format!("{seconds:.3}")),
             ("kept.own".into(), format!("{} {}", rg.own.0, rg.own.1)),
-            ("kept.family".into(), format!("{} {}", rg.family.0, rg.family.1)),
             ("kept.min_unit".into(), self.cp.min_unit.to_string()),
             ("kept.max_unit".into(), self.cp.max_unit.to_string()),
             ("kept.match_len_diff".into(), self.cp.max_len_diff.to_string()),
@@ -537,8 +536,8 @@ impl Comparer {
         if !s.ranges.covers(&need) {
             let (u0, u1, m) = s.kept_by;
             return bad(format!(
-                "saved run keeps the arrays of families of {} to {} bp (made with --min-unit {u0} --max-unit {u1} --match-len-diff {m}), and this comparison needs {} to {} bp: save the runs with this comparison's settings (mmsat compare --save-runs)",
-                s.ranges.family.0, s.ranges.family.1, need.family.0, need.family.1
+                "saved run keeps the arrays of units of {} to {} bp (made with --min-unit {u0} --max-unit {u1} --match-len-diff {m}), and this comparison needs {} to {} bp: save the runs with this comparison's settings (mmsat compare --save-runs)",
+                s.ranges.own.0, s.ranges.own.1, need.own.0, need.own.1
             ));
         }
         Ok(())
@@ -1110,7 +1109,7 @@ fn parse_head(text: &[u8], path: &Path) -> Res<SavedRun> {
         bp: n("input.bp")?,
         find_seconds: f("find.seconds")?,
         settings: kv.iter().filter_map(|(k, v)| k.strip_prefix("setting.").map(|k| (k.to_string(), v.clone()))).collect(),
-        ranges: Ranges { own: pair("kept.own")?, family: pair("kept.family")? },
+        ranges: Ranges { own: pair("kept.own")? },
         kept_by: (n("kept.min_unit")? as usize, n("kept.max_unit")? as usize, f("kept.match_len_diff")?),
     })
 }
@@ -1408,8 +1407,8 @@ mod tests {
         d.push(0);
         assert!(decode(&d, p).unwrap_err().to_string().contains("after section END"));
         let mut d = b.clone();
-        d[8] = 2;
-        assert!(decode(&d, p).unwrap_err().to_string().contains("format version 2"));
+        d[8] = 3;
+        assert!(decode(&d, p).unwrap_err().to_string().contains("format version 3"));
         let d: Vec<u8> = b.iter().enumerate().filter(|x| x.0 != 6).map(|x| *x.1).collect();
         assert!(decode(&d, p).unwrap_err().to_string().contains("magic number is wrong"));
     }
@@ -1434,6 +1433,6 @@ mod tests {
         narrow.check_saved(&h, false).unwrap();
         let wide = Comparer::new(Params::default(), CompareParams { max_unit: 8000, ..CompareParams::default() });
         let e = wide.check_saved(&h, false).unwrap_err().to_string();
-        assert!(e.contains("families of 43 to 5750 bp") && e.contains("needs 43 to 9200 bp"), "{e}");
+        assert!(e.contains("units of 33 to 7475 bp") && e.contains("needs 33 to 11960 bp"), "{e}");
     }
 }

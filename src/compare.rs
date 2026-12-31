@@ -12,8 +12,8 @@
 //! [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#mmsat-compare)).
 //!
 //! **Families across inputs** ([`CrossFamily`]). The arrays every input
-//! keeps (those of families within reach of the analysed lengths, on
-//! sequences in a group) are first sorted into families together, by
+//! keeps (those whose own consensus is within reach of the analysed
+//! lengths, on sequences in a group) are first sorted into families together, by
 //! `find`'s rule ([`crate::family`]), as if all inputs were one, their
 //! sequences in input order: largest array first, each joins the family
 //! whose consensus it matches best (at `find`'s family identity, 0.7) or
@@ -825,9 +825,10 @@ impl Comparer {
         &self.groups
     }
 
-    /// Consensus lengths of arrays whose bases are kept: those of any
-    /// family within reach of the analysed range (a family's arrays lie
-    /// within 1.3 times its consensus's length).
+    /// Consensus lengths of arrays kept in full, with their copies and
+    /// bases: within reach of the analysed range by the array's own length
+    /// (an array joins a family within 1.3 times its length, and families
+    /// match within `max_len_diff`), whatever its family in its input's run.
     fn kept_range(&self) -> (usize, usize) {
         let f = (1.0 + self.cp.max_len_diff) * 1.3;
         ((self.cp.min_unit as f64 / f).floor() as usize, (self.cp.max_unit as f64 * f).ceil() as usize)
