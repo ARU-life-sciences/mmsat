@@ -426,8 +426,8 @@ fn compare(a: &CompareArgs, nt: usize, prov: &mmio::Provenance) -> Result<()> {
     if c.groups().len() < 2 {
         bail!("{} group(s) with sequences: nothing to compare", c.groups().len());
     }
-    let spans = c.take_array_spans();
-    let r = c.finish();
+    let mut r = c.finish();
+    let spans = std::mem::take(&mut r.array_spans);
     type Writer = fn(&mut std::io::BufWriter<std::fs::File>, &mmsat::compare::Comparison) -> std::io::Result<()>;
     let files: [(&str, Writer); 9] = [
         (".compare_families.tsv", mmsat::compare::write_families),

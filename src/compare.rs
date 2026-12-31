@@ -11,7 +11,18 @@
 //! tables (columns in
 //! [docs/output.md](https://github.com/ARU-life-sciences/mmsat/blob/main/docs/output.md#mmsat-compare)).
 //!
-//! **Families across inputs** ([`CrossFamily`]). Each input's families are
+//! **Families across inputs** ([`CrossFamily`]). The arrays every input
+//! keeps (those of families within reach of the analysed lengths, on
+//! sequences in a group) are first sorted into families together, by
+//! `find`'s rule ([`crate::family`]), as if all inputs were one, their
+//! sequences in input order: largest array first, each joins the family
+//! whose consensus it matches best (at `find`'s family identity, 0.7) or
+//! founds one. An array's family then depends on the arrays of all inputs,
+//! not on which input holds it: sorted input by input, the arrays of a
+//! family of degenerate copies were split between families around each
+//! input's own founders, and groups that were separate inputs differed for
+//! that alone. Each input's parts of these families, and the families of its
+//! run outside reach (kept as its run has them), are then
 //! matched by the rule of `--templates` ([`crate::templates`]): the exact
 //! circular edit distance over every rotation and both strands, identity
 //! 1 − distance / longer length at least [`CompareParams::min_identity`]
@@ -299,8 +310,14 @@ impl GroupCount {
 pub struct Member {
     /// Index into [`Comparison::inputs`].
     pub input: usize,
-    /// The family's index in that input's run (its `F` number − 1).
+    /// The input's part of the family: its index among the input's families
+    /// as the comparison sorts them (the arrays of all inputs sorted into
+    /// families together, [module notes](self)).
     pub family: usize,
+    /// The family of the input's own run that most of the part's bases are
+    /// in (its `F` number − 1, as `mmsat find` with the same settings
+    /// numbers it).
+    pub run_family: usize,
     /// True when its consensus matches the cross family's on the same
     /// strand.
     pub strand: bool,
@@ -685,6 +702,11 @@ pub struct Comparison {
     /// sampled HOR units and group with relatives of them, by family, then
     /// the sequence (in the order of `arrays`), then the group.
     pub hor_sequences: Vec<HorSeqNeighbours>,
+    /// With [`Comparer::keep_array_spans`]: every array of each input on
+    /// sequences in a group, its family the input's family in the
+    /// comparison ([`Member::family`]), for the trace search
+    /// ([`crate::compare_traces::Tracer::new`]); empty otherwise.
+    pub array_spans: Vec<Vec<crate::compare_traces::ArraySpan>>,
     /// Stage times.
     pub timings: CompareTimings,
 }
@@ -692,12 +714,16 @@ pub struct Comparison {
 /// What [`Comparer`] keeps of an input.
 struct Input {
     info: InputInfo,
-    /// per family of the input's run
+    /// per family of the input: its parts of the families of all inputs'
+    /// kept arrays ([`Comparer::rejoin`]), then its run's families without
+    /// kept arrays (before, its run's families)
     fams: Vec<InFamily>,
     /// arrays of families it may analyse, on sequences in a group
     kept: Vec<Kept>,
     /// indices into `kept` by input family
     by_fam: Vec<Vec<u32>>,
+    /// each family's family in the input's run (most of its bases)
+    run_family: Vec<usize>,
 }
 
 struct InFamily {
@@ -788,16 +814,10 @@ impl Comparer {
     }
 
     /// Keeps where every array of the inputs added from now on lies, for
-    /// [`Comparer::take_array_spans`] ([`crate::compare_traces`]); the
-    /// comparison is the same.
+    /// the trace search ([`crate::compare_traces`]), in
+    /// [`Comparison::array_spans`]; the comparison is the same.
     pub fn keep_array_spans(&mut self) {
         self.spans.get_or_insert_with(Vec::new);
-    }
-
-    /// The arrays kept since [`Comparer::keep_array_spans`], one list per
-    /// input (on sequences in a group), and stops keeping them.
-    pub fn take_array_spans(&mut self) -> Vec<Vec<crate::compare_traces::ArraySpan>> {
-        self.spans.take().unwrap_or_default()
     }
 
     /// The groups seen so far.
@@ -870,9 +890,51 @@ impl Comparer {
         self.add_found(name, f, group);
     }
 
-    /// Matches the families across inputs and analyses the shared ones.
-    pub fn finish(self) -> Comparison {
-        let Comparer { cp, groups, mut inputs, homologues, .. } = self;
+    /// Sorts the arrays of all inputs into families together, matches the
+    /// families across inputs and analyses the shared ones.
+    pub fn finish(mut self) -> Comparison {
+        let rejoin_s = self.rejoin();
+        self.analyse(rejoin_s)
+    }
+
+    /// Sorts the arrays the inputs keep into families together, by `find`'s
+    /// rule ([`crate::family::cluster_all`]), as if all inputs were one, their
+    /// sequences in input order ([module notes](self)). Each input's families
+    /// with kept arrays become its parts of these families: their consensus
+    /// and its arrays in them, counted per group; arrays of such a family
+    /// that it does not keep are counted with the part holding most of the
+    /// family's kept bases. Its families without kept arrays (outside reach
+    /// of the analysed lengths) stay as its run has them. Array spans follow
+    /// their arrays. Returns the seconds taken.
+    fn rejoin(&mut self) -> f64 {
+        let t0 = Instant::now();
+        let mut light: Vec<Array> = Vec::new();
+        let mut first = Vec::with_capacity(self.inputs.len() + 1);
+        let mut base = 0;
+        for inp in &self.inputs {
+            first.push(light.len());
+            light.extend(inp.kept.iter().map(|kp| light_copy(&kp.a, base)));
+            base += inp.info.seq_names.len();
+        }
+        first.push(light.len());
+        let fams = crate::family::cluster_all(&mut light, self.p.family_identity);
+        for (ii, inp) in self.inputs.iter_mut().enumerate() {
+            let map = inp.rejoin(&light[first[ii]..first[ii + 1]], &fams);
+            if let Some(sp) = self.spans.as_mut().and_then(|s| s.get_mut(ii)) {
+                inp.remap_spans(sp, &map);
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        if std::env::var_os("MMSAT_TIMING").is_some() {
+            eprintln!("compare: {} kept arrays of all inputs into {} families in {secs:.2}s{}", light.len(), fams.len(), mem());
+        }
+        secs
+    }
+
+    /// The comparison of the inputs as they stand, after
+    /// [`Comparer::rejoin`] (which took `rejoin_s` seconds).
+    fn analyse(self, rejoin_s: f64) -> Comparison {
+        let Comparer { cp, groups, mut inputs, homologues, spans, .. } = self;
         // each input's sequences' sets of homologues, numbered
         let hom_sets: Option<Vec<Vec<Option<u32>>>> = homologues.map(|set| {
             let mut ids: HashMap<String, u32> = HashMap::new();
@@ -896,7 +958,7 @@ impl Comparer {
         let timing = std::env::var_os("MMSAT_TIMING").is_some();
         let t0 = Instant::now();
         let mut families = match_families(&inputs, &cp, ng);
-        t.match_s = t0.elapsed().as_secs_f64();
+        t.match_s = rejoin_s + t0.elapsed().as_secs_f64();
         if timing {
             eprintln!("compare: {} families across inputs in {:.2}s{}", families.len(), t.match_s, mem());
         }
@@ -996,6 +1058,7 @@ impl Comparer {
             homologues: hom_sets.is_some(),
             hor_assign,
             hor_sequences,
+            array_spans: spans.unwrap_or_default(),
             timings: t,
         };
         for mut w in works {
@@ -1017,6 +1080,134 @@ impl Comparer {
             assign::collect(&mut out, &mut w.assign);
         }
         out
+    }
+}
+
+/// A copy of array `a` with what [`crate::family::cluster_all`] reads (not
+/// its copies), on sequence `base + a.seq`.
+fn light_copy(a: &Array, base: usize) -> Array {
+    Array {
+        seq: base + a.seq,
+        start: a.start,
+        end: a.end,
+        consensus: a.consensus.clone(),
+        consensus_family: Vec::new(),
+        hor_unit: None,
+        period_est: a.period_est,
+        copies: Vec::new(),
+        summary: None,
+        score: a.score,
+        family: usize::MAX,
+        strand: true,
+        hor: None,
+        gc: a.gc,
+        detector: a.detector,
+        stats: None,
+    }
+}
+
+/// Adds `c` to group `g`'s counts in `v`.
+fn add_count(v: &mut Vec<(usize, GroupCount)>, g: usize, c: &GroupCount) {
+    match v.iter_mut().find(|x| x.0 == g) {
+        Some(x) => x.1.add(c),
+        None => v.push((g, *c)),
+    }
+}
+
+impl Input {
+    /// The input's families after [`Comparer::rejoin`]: `light` is its kept
+    /// arrays, in order, now in families `fams` of all inputs' arrays.
+    /// Returns each family of its run's new index (`u32::MAX` for one with
+    /// no arrays in a group).
+    fn rejoin(&mut self, light: &[Array], fams: &[crate::family::Family]) -> Vec<u32> {
+        let mut parts: Vec<usize> = light.iter().map(|a| a.family).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        let part_of = |j: usize| parts.binary_search(&j).expect("a family of the input's arrays");
+        let run = std::mem::take(&mut self.fams);
+        let mut out: Vec<InFamily> = parts.iter().map(|&j| InFamily { consensus: fams[j].consensus.clone(), groups: Vec::new(), bp: 0 }).collect();
+        let mut by_fam: Vec<Vec<u32>> = vec![Vec::new(); parts.len()];
+        // bases by run family and part, and each run family's kept counts
+        let mut bp_of: Vec<(usize, usize, usize)> = Vec::with_capacity(light.len());
+        let mut kept_counts: Vec<Vec<(usize, GroupCount)>> = vec![Vec::new(); run.len()];
+        for (k, (kp, la)) in self.kept.iter_mut().zip(light).enumerate() {
+            let p = part_of(la.family);
+            let c = GroupCount { arrays: 1, copies: kp.a.n_copies(), bp: kp.a.len() };
+            add_count(&mut out[p].groups, kp.group, &c);
+            out[p].bp += c.bp;
+            add_count(&mut kept_counts[kp.a.family], kp.group, &c);
+            bp_of.push((kp.a.family, p, c.bp));
+            kp.a.family = p;
+            kp.a.strand = la.strand;
+            kp.a.consensus_family = la.consensus_family.clone();
+            by_fam[p].push(k as u32);
+        }
+        // each part's run family and each run family's part: the most
+        // bases, ties to the lower index
+        bp_of.sort_unstable_by_key(|x| (x.0, x.1));
+        let mut most_run = vec![(0usize, 0usize); parts.len()];
+        let mut most_part = vec![(0usize, 0usize); run.len()];
+        let mut i = 0;
+        while i < bp_of.len() {
+            let (f, p) = (bp_of[i].0, bp_of[i].1);
+            let mut bp = 0;
+            while i < bp_of.len() && (bp_of[i].0, bp_of[i].1) == (f, p) {
+                bp += bp_of[i].2;
+                i += 1;
+            }
+            if bp > most_run[p].0 {
+                most_run[p] = (bp, f);
+            }
+            if bp > most_part[f].0 {
+                most_part[f] = (bp, p);
+            }
+        }
+        let mut run_family: Vec<usize> = most_run.iter().map(|x| x.1).collect();
+        let mut map = vec![u32::MAX; run.len()];
+        for (f, old) in run.into_iter().enumerate() {
+            if kept_counts[f].is_empty() {
+                if !old.groups.is_empty() {
+                    map[f] = out.len() as u32;
+                    out.push(old);
+                    by_fam.push(Vec::new());
+                    run_family.push(f);
+                }
+                continue;
+            }
+            let p = most_part[f].1;
+            map[f] = p as u32;
+            // its arrays not kept (a run whose kept arrays were changed may
+            // count fewer than they hold)
+            for (g, c) in &old.groups {
+                let k = kept_counts[f].iter().find(|x| x.0 == *g).map_or(GroupCount::default(), |x| x.1);
+                let rest = GroupCount { arrays: c.arrays.saturating_sub(k.arrays), copies: c.copies.saturating_sub(k.copies), bp: c.bp.saturating_sub(k.bp) };
+                if rest.arrays > 0 {
+                    add_count(&mut out[p].groups, *g, &rest);
+                    out[p].bp += rest.bp;
+                }
+            }
+        }
+        for f in out.iter_mut() {
+            f.groups.sort_unstable_by_key(|x| x.0);
+        }
+        (self.fams, self.by_fam, self.run_family) = (out, by_fam, run_family);
+        map
+    }
+
+    /// Spans `sp` of the input's arrays with their families after
+    /// [`Input::rejoin`]: a kept array's own, any other its run family's new
+    /// index (`map`).
+    fn remap_spans(&self, sp: &mut [crate::compare_traces::ArraySpan], map: &[u32]) {
+        let mut at: Vec<(u32, u32, u32, u32)> = self.kept.iter().map(|kp| (kp.a.seq as u32, kp.a.start as u32, kp.a.end as u32, kp.a.family as u32)).collect();
+        at.sort_unstable();
+        for s in sp.iter_mut() {
+            let key = (s.seq, s.start, s.end);
+            let i = at.partition_point(|x| (x.0, x.1, x.2) < key);
+            s.family = match at.get(i) {
+                Some(x) if (x.0, x.1, x.2) == key => x.3,
+                _ => map.get(s.family as usize).copied().unwrap_or(u32::MAX),
+            };
+        }
     }
 }
 
@@ -1880,11 +2071,11 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
         let cons_len = fam(x).consensus.len();
         match p {
             Some((r, identity, strand)) => {
-                cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, strand, identity, cons_len, multiple: Multiple::ONE });
+                cross[rep_family[r]].members.push(Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand, identity, cons_len, multiple: Multiple::ONE });
             }
             None => {
                 rep_family.push(cross.len());
-                cross.push(new_family(&fam(x).consensus, Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len, multiple: Multiple::ONE }));
+                cross.push(new_family(&fam(x).consensus, Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand: true, identity: 1.0, cons_len, multiple: Multiple::ONE }));
             }
         }
     }
@@ -1909,7 +2100,7 @@ fn match_families(inputs: &[Input], cp: &CompareParams, ng: usize) -> Vec<CrossF
     let mut by_unit: HashMap<&[u8], usize> = HashMap::new();
     for x in &short {
         let cons = &fam(x).consensus;
-        let m = Member { input: x.0, family: x.1, strand: true, identity: 1.0, cons_len: cons.len(), multiple: Multiple::ONE };
+        let m = Member { input: x.0, family: x.1, run_family: inputs[x.0].run_family[x.1], strand: true, identity: 1.0, cons_len: cons.len(), multiple: Multiple::ONE };
         match by_unit.get(cons.as_slice()) {
             Some(&ci) => cross[ci].members.push(m),
             None => {
@@ -2008,7 +2199,7 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
                     } else {
                         fold_fit(c, hc, &fp, sc).unwrap_or_else(|| nearest(sc))
                     };
-                    Member { input: m.input, family: m.family, strand: f.strand, identity: f.identity(), cons_len: m.cons_len, multiple: f.multiple }
+                    Member { input: m.input, family: m.family, run_family: m.run_family, strand: f.strand, identity: f.identity(), cons_len: m.cons_len, multiple: f.multiple }
                 })
                 .collect()
         })
@@ -2032,9 +2223,11 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
         let (h, _) = host_of[j].expect("joined");
         slots[j] = None;
         let host = slots[h].as_mut().expect("a family that has not joined another");
+        let l = host.consensus.len();
         for m in &ms {
-            for (g, n) in &inputs[m.input].fams[m.family].groups {
-                host.groups[*g].add(&GroupCount { arrays: n.arrays, copies: m.multiple.copies(n.copies), bp: n.bp });
+            let inp = &inputs[m.input];
+            for (g, n) in &inp.fams[m.family].groups {
+                host.groups[*g].add(&GroupCount { arrays: n.arrays, copies: monomer_copies(inp, m.family, *g, n, l, m.multiple), bp: n.bp });
             }
         }
         host.members.extend(ms);
@@ -2042,6 +2235,37 @@ fn match_multiples(inputs: &[Input], cp: &CompareParams, fams: Vec<CrossFamily>)
     let mut keep: Vec<(usize, CrossFamily)> = slots.into_iter().enumerate().filter_map(|(i, f)| f.map(|f| (i, f))).collect();
     keep.sort_by(|a, b| b.1.total().bp.cmp(&a.1.total().bp).then(a.0.cmp(&b.0)));
     (keep.into_iter().map(|x| x.1).collect(), n_joined)
+}
+
+/// An array's unit against its family's shared consensus of `l` bp: its
+/// member's multiple `m`, except that the arrays of a member at k times the
+/// consensus are each read at the multiple nearest their own consensus
+/// (`own` bp). Arrays of 7 and 8 monomers share a family when their lengths
+/// are within `find`'s ratio of 1.3, and each is read at its own.
+fn array_multiple(own: usize, l: usize, m: Multiple) -> Multiple {
+    match m {
+        Multiple::Times(k) if k > 1 => Multiple::Times(((own as f64 / l as f64).round() as u32).max(2)),
+        _ => m,
+    }
+}
+
+/// The copies of input family `f` of `inp` in group `g` (`n` its counts),
+/// in monomers of a consensus of `l` bp when the family is at multiple `m`
+/// of it: at k times, each kept array at its own multiple
+/// ([`array_multiple`]) and the others at k; else as `m` has them.
+fn monomer_copies(inp: &Input, f: usize, g: usize, n: &GroupCount, l: usize, m: Multiple) -> usize {
+    if !matches!(m, Multiple::Times(k) if k > 1) {
+        return m.copies(n.copies);
+    }
+    let (mut raw, mut out) = (0, 0);
+    for &k in &inp.by_fam[f] {
+        let kp = &inp.kept[k as usize];
+        if kp.group == g {
+            raw += kp.a.n_copies();
+            out += array_multiple(kp.a.consensus.len(), l, m).copies(kp.a.n_copies());
+        }
+    }
+    out + m.copies(n.copies.saturating_sub(raw))
 }
 
 // ---------------------------------------------------------------------
@@ -2156,13 +2380,14 @@ fn join_copies(a: &Array, k: usize, first: usize) -> Array {
 /// Aligns every copy of a family's arrays to its shared consensus.
 fn project_family(fi: usize, f: &CrossFamily, inputs: &[Input], cp: &CompareParams) -> FamWork {
     // (group, input, seq, start, kept index, strand on the shared
-    // consensus, its family's multiple)
+    // consensus, its unit against the shared consensus)
     let mut arr: Vec<(usize, usize, usize, usize, usize, bool, Multiple)> = Vec::new();
     for m in &f.members {
         let inp = &inputs[m.input];
         for &k in &inp.by_fam[m.family] {
             let kp = &inp.kept[k as usize];
-            arr.push((kp.group, m.input, kp.a.seq, kp.a.start, k as usize, kp.a.strand == m.strand, m.multiple));
+            let mult = array_multiple(kp.a.consensus.len(), f.consensus.len(), m.multiple);
+            arr.push((kp.group, m.input, kp.a.seq, kp.a.start, k as usize, kp.a.strand == m.strand, mult));
         }
     }
     arr.sort_unstable();
@@ -2881,11 +3106,13 @@ pub fn write_families<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
 /// Header of [`write_members`].
 pub const MEMBERS_HEADER: &str = "#family\tinput\tinput_family\tstrand\tidentity\tcons_len\tmultiple";
 
-/// One row per input family: the family across inputs it joined, its own
-/// number in that input's run (`F…`, as `mmsat find` with the same
-/// settings numbers it), its strand and identity to the founder, its
-/// consensus length, and its unit against the founder's consensus (`1`,
-/// `k` or `1/k`; [`Multiple`]).
+/// One row per input family (an input's part of a family of all inputs'
+/// arrays, or a family of its run outside reach of the analysed lengths):
+/// the family across inputs it joined, the family of that input's run that
+/// most of its bases are in (`F…`, as `mmsat find` with the same settings
+/// numbers it), its strand and identity to the founder, its consensus
+/// length, and its unit against the founder's consensus (`1`, `k` or `1/k`;
+/// [`Multiple`]).
 pub fn write_members<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
     writeln!(w, "{MEMBERS_HEADER}")?;
     for (i, f) in c.families.iter().enumerate() {
@@ -2895,7 +3122,7 @@ pub fn write_members<W: Write>(w: &mut W, c: &Comparison) -> io::Result<()> {
                 "X{}\t{}\tF{}\t{}\t{:.4}\t{}\t{}",
                 i + 1,
                 c.inputs[m.input].name,
-                m.family + 1,
+                m.run_family + 1,
                 if m.strand { '+' } else { '-' },
                 m.identity,
                 m.cons_len,
@@ -3723,10 +3950,8 @@ mod tests {
             // a third input, in group B: one array, which `find` called at
             // the monomer, recut as at half of it
             c.add_sequences("C", &[Sequence::from_ascii("C0", &chrom(g, 80))], |_| Some("B".to_string()));
-            let inp = c.inputs.last_mut().expect("C");
-            assert_eq!(inp.kept.len(), 1);
-            let a = &mut inp.kept[0].a;
             if recut {
+                let a = &mut c.inputs.last_mut().expect("C").kept[0].a;
                 a.consensus.truncate(a.consensus.len() / 2);
                 a.copies = a
                     .copies
@@ -3737,12 +3962,19 @@ mod tests {
                     })
                     .collect();
             }
-            let f = &mut inp.fams[a.family];
-            f.consensus.truncate(f.consensus.len() / 2);
-            for x in f.groups.iter_mut() {
-                x.1.copies *= 2;
+            assert_eq!(c.inputs.last().expect("C").kept.len(), 1);
+            let rejoin_s = c.rejoin();
+            if !recut {
+                // its part of the monomer's family, once the arrays are
+                // sorted together, cut to half of it
+                let inp = c.inputs.last_mut().expect("C");
+                let f = &mut inp.fams[inp.kept[0].a.family];
+                f.consensus.truncate(f.consensus.len() / 2);
+                for x in f.groups.iter_mut() {
+                    x.1.copies *= 2;
+                }
             }
-            c.finish()
+            c.analyse(rejoin_s)
         };
         let cp = CompareParams { exchange: None, ..CompareParams::default() };
         let r = run(&mut Rng(0x4a1f), cp.clone(), true);
@@ -3815,7 +4047,8 @@ mod tests {
                     })
                     .collect();
                 let info = InputInfo { name: p.to_string(), seq_names: vec![], seq_groups: vec![], bp: 0, grouped_bp: 0, arrays: 0, families: fams.len(), seconds: 0.0 };
-                Input { info, fams, kept: vec![], by_fam: vec![] }
+                let run_family = (0..fams.len()).collect();
+                Input { info, fams, kept: vec![], by_fam: vec![], run_family }
             })
             .collect();
         let t = Instant::now();

@@ -442,7 +442,8 @@ impl Comparer {
             families: fams.len(),
             seconds,
         };
-        self.inputs.push(Input { info, fams, kept: ks, by_fam });
+        let run_family = (0..fams.len()).collect();
+        self.inputs.push(Input { info, fams, kept: ks, by_fam, run_family });
     }
 
     /// The header of a saved run from this comparer's settings.

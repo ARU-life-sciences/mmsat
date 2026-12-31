@@ -284,6 +284,59 @@ fn one_input_split_into_groups_reads_as_two_inputs() {
     assert!(some.arrays.iter().all(|x| some.inputs[0].seq_names[x.seq] != "Bchr4"));
 }
 
+/// The arrays of all inputs are sorted into families together, as if they
+/// were one input: two groups as two inputs give the tables of one input
+/// split into the same groups with `--groups` (apart from the inputs'
+/// names and count), here on arrays of six variants 20% from a common
+/// unit, about 0.65 alike, near the family identity (0.7), which `find`
+/// sorts into families around whichever arrays come first.
+#[test]
+fn separate_inputs_sort_their_arrays_as_one_input() {
+    let mut r = Rng(0x40_0004);
+    let m = r.seq(UNIT);
+    let pool: Vec<Vec<u8>> = (0..6).map(|_| r.subst(&m, 200)).collect();
+    let mut chrom = |r: &mut Rng| -> Vec<u8> {
+        let mut s = r.seq(3000);
+        for _ in 0..2 {
+            let v = &pool[(r.next() % pool.len() as u64) as usize];
+            let n = 20 + (r.next() % 40) as usize;
+            let founder = r.subst(v, 30);
+            for _ in 0..n {
+                let c = r.mutate(&founder, 10);
+                s.extend(c);
+            }
+            s.extend(r.seq(3000));
+        }
+        s
+    };
+    let ga = named("A", (0..5).map(|_| chrom(&mut r)).collect());
+    let gb = named("B", (0..5).map(|_| chrom(&mut r)).collect());
+    let two = compare(&[("A", ga.clone()), ("B", gb.clone())]);
+    let mut c = Comparer::new(Params::default(), CompareParams { exchange: Some(mmsat::HorPairParams { min_run: 5, ..Default::default() }), ..CompareParams::default() });
+    let all: Vec<Sequence> = ga.into_iter().chain(gb).collect();
+    c.add_sequences("genome", &all, |name| Some(name[..1].to_string()));
+    let one = c.finish();
+    let an: Vec<String> = two.families.iter().filter(|f| f.analysed).map(|f| format!("{} bp {:?}", f.consensus.len(), f.groups.iter().map(|g| g.arrays).collect::<Vec<_>>())).collect();
+    assert!(an.len() >= 2, "{an:?}");
+    // every table but the members', without the inputs' names and count
+    let drop = |t: &[u8], col: usize| -> String {
+        String::from_utf8_lossy(t).lines().map(|l| l.split('\t').enumerate().filter(|x| x.0 != col).map(|x| x.1).collect::<Vec<_>>().join("\t") + "\n").collect()
+    };
+    let (t1, t2) = (tables(&one), tables(&two));
+    assert_eq!(drop(&t1[0], 6), drop(&t2[0], 6), "families");
+    for (i, name) in [(2, "groups"), (3, "pairs"), (5, "exchange")] {
+        assert_eq!(String::from_utf8_lossy(&t1[i]), String::from_utf8_lossy(&t2[i]), "{name}");
+    }
+    assert_eq!(drop(&t1[4], 3), drop(&t2[4], 3), "arrays");
+    assert_eq!(tests_table(&one), tests_table(&two));
+    // the members' run families: each part's input family of most bases
+    for f in &two.families {
+        for m in &f.members {
+            assert!(m.run_family < two.inputs[m.input].families, "{m:?}");
+        }
+    }
+}
+
 #[test]
 fn results_do_not_depend_on_threads() {
     let mut r = Rng(0x40_0003);
@@ -579,10 +632,12 @@ fn member_multiples(c: &Comparison, fi: usize) -> Vec<(String, usize, Multiple)>
 /// Arrays that `find` calls at a higher-order repeat unit of 2, 7, 8 or 12
 /// monomers join the monomer's family, each input family at its own
 /// multiple, and their copies are analysed as monomers of the shared
-/// consensus. The 7- and 8-monomer families are within 15% of each other
-/// and match as one family first; the 7-monomer one is still projected as
-/// 7 monomers a copy, not 8. Unrelated satellites of twice and half the
-/// monomer's length stay apart.
+/// consensus. The 7- and 8-monomer arrays (A's and B's) are within 1.3
+/// times of each other's length, so the arrays of both inputs sorted
+/// together share one family, founded by the larger 8-monomer arrays, and
+/// A's part of it is at 8; its arrays are still projected as 7 monomers a
+/// copy, not 8. Unrelated satellites of twice and half the monomer's length
+/// stay apart.
 #[test]
 fn hor_arrays_join_their_monomer_family_at_their_multiple() {
     let mut r = Rng(0x40_0021);
@@ -622,7 +677,7 @@ fn hor_arrays_join_their_monomer_family_at_their_multiple() {
     let c = run(&cp, &[("A", &ga), ("B", &gb)]);
     let x = &c.families[0];
     assert!((165..=177).contains(&x.consensus.len()) && x.analysed, "the monomer's family first: {}", x.consensus.len());
-    let want: Vec<(String, usize, Multiple)> = [("A", 1, 1), ("A", 2, 2), ("A", 7, 7), ("A", 12, 12), ("B", 1, 1), ("B", 2, 2), ("B", 8, 8)]
+    let want: Vec<(String, usize, Multiple)> = [("A", 1, 1), ("A", 2, 2), ("A", 8, 8), ("A", 12, 12), ("B", 1, 1), ("B", 2, 2), ("B", 8, 8)]
         .into_iter()
         .map(|(i, l, k)| (i.to_string(), l, Multiple::Times(k)))
         .collect();
@@ -634,12 +689,14 @@ fn hor_arrays_join_their_monomer_family_at_their_multiple() {
         assert!(ks.contains(&Multiple::Times(k)), "{ks:?}");
     }
     monomers_fit_lengths(&c, 0);
-    // without multiples: the 7- and 8-monomer families are one family
-    // (within 15% of each other), the others apart from the monomer's
+    // without multiples: the 7- and 8-monomer arrays are one family, the
+    // others apart from the monomer's
     let one = run(&CompareParams { multiples: false, ..cp.clone() }, &[("A", &ga), ("B", &gb)]);
     assert_eq!(member_multiples(&one, 0), [("A".to_string(), 1, Multiple::ONE), ("B".to_string(), 1, Multiple::ONE)]);
-    let f78 = one.families.iter().position(|f| f.members.iter().any(|m| m.cons_len.abs_diff(7 * UNIT) < 30)).expect("the 7-monomer family");
-    assert_eq!(member_multiples(&one, f78).iter().map(|x| x.1).collect::<Vec<_>>(), [7, 8]);
+    let f78 = one.families.iter().position(|f| f.members.iter().any(|m| m.cons_len.abs_diff(8 * UNIT) < 30)).expect("the 8-monomer family");
+    assert_eq!(member_multiples(&one, f78).iter().map(|x| (x.0.as_str(), x.1)).collect::<Vec<_>>(), [("A", 8), ("B", 8)]);
+    let ks: Vec<Multiple> = one.arrays.iter().filter(|a| a.family == f78).map(|a| a.multiple).collect();
+    assert!(ks.iter().all(|&k| k == Multiple::ONE), "{ks:?}");
     // the copies of the joined families count as monomers
     let joined: usize = one.families.iter().filter(|f| f.members.iter().all(|m| m.cons_len > 300 && m.cons_len < 2500)).map(|f| f.total().copies).sum();
     assert!(x.total().copies > one.families[0].total().copies + 2 * joined, "{} {}", x.total().copies, one.families[0].total().copies);
@@ -1304,8 +1361,8 @@ fn traced(groups: &[(&str, Vec<Sequence>)], again: &[Vec<Sequence>], tp: TracePa
         let g = name.to_string();
         c.add_sequences(name, seqs, |_| Some(g.clone()));
     }
-    let spans = c.take_array_spans();
-    let r = c.finish();
+    let mut r = c.finish();
+    let spans = std::mem::take(&mut r.array_spans);
     let mut t = Tracer::new(&r, spans, tp);
     for (i, seqs) in again.iter().enumerate() {
         t.add_sequences(i, seqs).unwrap();
@@ -1322,7 +1379,8 @@ fn trace_row<'a>(c: &Comparison, t: &'a Traces, fam: usize, group: &str) -> &'a 
 /// arrays of a 171 bp and a 32 bp satellite planted in a group with no
 /// arrays of them are all found, with their copies counted, and nothing
 /// from the shuffled consensuses; copies inside a related family's arrays
-/// (a 211 bp unit, too long to match) are found there, once per array, and
+/// (a 231 bp unit, more than 1.3 times as long, so in a family of its own)
+/// are found there, once per array, and
 /// say so.
 #[test]
 fn traces_count_planted_copies_and_short_arrays() {
@@ -1342,8 +1400,8 @@ fn traces_count_planted_copies_and_short_arrays() {
         a2.extend(c);
     }
     a2.extend(r.seq(4000));
-    // C: an array of a related unit, the 171 bp one and 40 bases more
-    let m2: Vec<u8> = m.iter().copied().chain(r.seq(40)).collect();
+    // C: an array of a related unit, the 171 bp one and 60 bases more
+    let m2: Vec<u8> = m.iter().copied().chain(r.seq(60)).collect();
     let mut c1 = r.seq(4000);
     for _ in 0..20 {
         let c = r.subst(&m2, 10);
@@ -1392,9 +1450,9 @@ fn traces_count_planted_copies_and_short_arrays() {
     let x = trace_row(&c, &t, fs, "B");
     assert_eq!((x.traces, x.copies, x.longest, x.sequences, x.in_arrays), (6, 7, 2, 2, 0), "{x:#?}");
     assert_eq!(x.null_traces, 0, "{x:#?}");
-    // in C, inside the two arrays of the 211 bp family: a trace in each (an
+    // in C, inside the two arrays of the 231 bp family: a trace in each (an
     // array is passed over once it has one)
-    let f2 = fam_in(&c, 205, 215, 2);
+    let f2 = fam_in(&c, 225, 237, 2);
     let x = trace_row(&c, &t, fm, "C");
     assert_eq!((x.traces, x.in_arrays, x.sequences, x.longest, x.copies), (2, 2, 2, 1, 2), "{x:#?}");
     assert_eq!(x.array_family, Some(f2), "{x:#?}");
@@ -1469,8 +1527,8 @@ fn traces_in_random_sequence_come_at_the_null_rate() {
     c.keep_array_spans();
     c.add_sequences("A", &ga, |_| Some("A".to_string()));
     c.add_sequences("B", &gb, |_| Some("B".to_string()));
-    let spans = c.take_array_spans();
-    let c = c.finish();
+    let mut c = c.finish();
+    let spans = std::mem::take(&mut c.array_spans);
     // at the default identity, and at a low one where chance gives many
     for (t, fewest) in [(0.7, 0), (0.55, 10)] {
         let mut tr = Tracer::new(&c, spans.clone(), TraceParams { min_bp: 500, min_identity: t, ..TraceParams::default() });
@@ -1504,10 +1562,11 @@ fn keeping_array_spans_changes_no_table() {
         }
         c.add_sequences("A", &ga, |_| Some("A".to_string()));
         c.add_sequences("B", &gb, |_| Some("B".to_string()));
-        let spans = c.take_array_spans();
+        let mut r = c.finish();
+        let spans = std::mem::take(&mut r.array_spans);
         assert_eq!(spans.len(), if keep { 2 } else { 0 });
         assert!(!keep || spans.iter().all(|s| !s.is_empty()));
-        tables(&c.finish())
+        tables(&r)
     };
     assert_eq!(run(false), run(true));
 }
@@ -1534,7 +1593,7 @@ fn found_runs_keep_the_array_spans() {
         let f = found.find_sequences(seqs);
         found.add_found(name, f, group(name));
     }
-    let (sa, sf) = (added.take_array_spans(), found.take_array_spans());
+    let (sa, sf) = (added.finish().array_spans, found.finish().array_spans);
     assert_eq!(sa.len(), 2);
     assert!(sa.iter().all(|s| !s.is_empty()));
     assert!(sa[1].iter().all(|s| s.seq == 0), "arrays of Bchr2 kept");
@@ -1587,8 +1646,8 @@ fn traces_read_from_files_are_those_of_the_sequences() {
     c.keep_array_spans();
     c.add_sequences("A", &ga, |_| Some("A".to_string()));
     c.add_sequences("B", &gb, |_| Some("B".to_string()));
-    let spans = c.take_array_spans();
-    let c = c.finish();
+    let mut c = c.finish();
+    let spans = std::mem::take(&mut c.array_spans);
     let tp = TraceParams { min_bp: 1_000, ..TraceParams::default() };
     let mut tr = Tracer::new(&c, spans.clone(), tp.clone());
     tr.add_sequences(0, &ga).unwrap();

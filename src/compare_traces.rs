@@ -59,7 +59,10 @@ pub struct ArraySpan {
     pub start: u32,
     /// End (exclusive).
     pub end: u32,
-    /// Family in the input's own run (its `F` number − 1).
+    /// The array's family: in its input's own run (its `F` number − 1) as
+    /// kept, then, in [`crate::compare::Comparison::array_spans`], the
+    /// input's family in the comparison ([`crate::compare::Member::family`];
+    /// `u32::MAX` for none).
     pub family: u32,
 }
 
@@ -1415,8 +1418,8 @@ struct RowAcc {
 /// c.keep_array_spans();
 /// c.add_sequences("a", &a, |_| Some("a".to_string()));
 /// c.add_sequences("b", &b, |_| Some("b".to_string()));
-/// let spans = c.take_array_spans();
-/// let r = c.finish();
+/// let mut r = c.finish();
+/// let spans = std::mem::take(&mut r.array_spans);
 /// let mut t = Tracer::new(&r, spans, TraceParams { min_bp: 1_000, ..TraceParams::default() });
 /// t.add_sequences(0, &a)?;
 /// t.add_sequences(1, &b)?;
@@ -1443,7 +1446,7 @@ pub struct Tracer {
 impl Tracer {
     /// A tracer for the families of `c` that some group has arrays of and
     /// another has none of, within `tp`'s lengths and sizes; `spans` holds
-    /// each input's arrays ([`crate::compare::Comparer::take_array_spans`];
+    /// each input's arrays ([`crate::compare::Comparison::array_spans`];
     /// an input left out has none).
     pub fn new(c: &Comparison, spans: Vec<Vec<ArraySpan>>, tp: TraceParams) -> Self {
         let ng = c.groups.len();
@@ -1497,11 +1500,14 @@ impl Tracer {
             .collect();
         let mut spans = spans;
         spans.resize(c.inputs.len(), Vec::new());
-        let mut fam_of: Vec<Vec<u32>> = c.inputs.iter().map(|x| vec![u32::MAX; x.families]).collect();
+        let mut fam_of: Vec<Vec<u32>> = vec![Vec::new(); c.inputs.len()];
         for (fi, f) in c.families.iter().enumerate() {
             for m in &f.members {
-                if let Some(x) = fam_of.get_mut(m.input).and_then(|v| v.get_mut(m.family)) {
-                    *x = fi as u32;
+                if let Some(v) = fam_of.get_mut(m.input) {
+                    if v.len() <= m.family {
+                        v.resize(m.family + 1, u32::MAX);
+                    }
+                    v[m.family] = fi as u32;
                 }
             }
         }
