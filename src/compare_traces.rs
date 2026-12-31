@@ -59,7 +59,10 @@ pub struct ArraySpan {
     pub start: u32,
     /// End (exclusive).
     pub end: u32,
-    /// Family in the input's own run (its `F` number − 1).
+    /// The array's family: in its input's own run (its `F` number − 1) as
+    /// kept, then, in [`crate::compare::Comparison::array_spans`], the
+    /// input's family in the comparison ([`crate::compare::Member::family`];
+    /// `u32::MAX` for none).
     pub family: u32,
 }
 
@@ -85,8 +88,8 @@ pub struct TraceParams {
     /// A trace whose middle lies within this fraction of its sequence's
     /// length of either end is terminal (default 0.05).
     pub terminal: f64,
-    /// Seed of the shuffles (default 1); with the family's index it fixes
-    /// each family's null.
+    /// Seed of the shuffles (default 1); with the family's consensus it
+    /// fixes each family's null, whatever the family's number.
     pub seed: u64,
 }
 
@@ -233,8 +236,9 @@ impl Scores {
 struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64, family: usize) -> Self {
-        Rng(seed ^ (family as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    /// The stream of the family of key `key` (its consensus's hash) under `seed`.
+    fn new(seed: u64, key: u64) -> Self {
+        Rng(seed ^ key.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1415,8 +1419,8 @@ struct RowAcc {
 /// c.keep_array_spans();
 /// c.add_sequences("a", &a, |_| Some("a".to_string()));
 /// c.add_sequences("b", &b, |_| Some("b".to_string()));
-/// let spans = c.take_array_spans();
-/// let r = c.finish();
+/// let mut r = c.finish();
+/// let spans = std::mem::take(&mut r.array_spans);
 /// let mut t = Tracer::new(&r, spans, TraceParams { min_bp: 1_000, ..TraceParams::default() });
 /// t.add_sequences(0, &a)?;
 /// t.add_sequences(1, &b)?;
@@ -1443,7 +1447,7 @@ pub struct Tracer {
 impl Tracer {
     /// A tracer for the families of `c` that some group has arrays of and
     /// another has none of, within `tp`'s lengths and sizes; `spans` holds
-    /// each input's arrays ([`crate::compare::Comparer::take_array_spans`];
+    /// each input's arrays ([`crate::compare::Comparison::array_spans`];
     /// an input left out has none).
     pub fn new(c: &Comparison, spans: Vec<Vec<ArraySpan>>, tp: TraceParams) -> Self {
         let ng = c.groups.len();
@@ -1487,7 +1491,7 @@ impl Tracer {
             .with_max_len(1)
             .map(|&fi| {
                 let p = c.families[fi].consensus.clone();
-                let null = null_of(&p, tp.min_identity, &mut Rng::new(tp.seed, fi));
+                let null = null_of(&p, tp.min_identity, &mut Rng::new(tp.seed, crate::compare::family_key(&p)));
                 Fam::new(p, null)
             })
             .collect();
@@ -1497,11 +1501,14 @@ impl Tracer {
             .collect();
         let mut spans = spans;
         spans.resize(c.inputs.len(), Vec::new());
-        let mut fam_of: Vec<Vec<u32>> = c.inputs.iter().map(|x| vec![u32::MAX; x.families]).collect();
+        let mut fam_of: Vec<Vec<u32>> = vec![Vec::new(); c.inputs.len()];
         for (fi, f) in c.families.iter().enumerate() {
             for m in &f.members {
-                if let Some(x) = fam_of.get_mut(m.input).and_then(|v| v.get_mut(m.family)) {
-                    *x = fi as u32;
+                if let Some(v) = fam_of.get_mut(m.input) {
+                    if v.len() <= m.family {
+                        v.resize(m.family + 1, u32::MAX);
+                    }
+                    v[m.family] = fi as u32;
                 }
             }
         }
@@ -2129,7 +2136,7 @@ mod tests {
         for l in [20usize, 32, 50, 171] {
             for fam in 0..10 {
                 let p = random_codes(&mut x, l);
-                let n = null_of(&p, 0.7, &mut Rng::new(1, fam));
+                let n = null_of(&p, 0.7, &mut Rng::new(1, fam as u64));
                 let k = max_cost(l, l, 0.7).unwrap();
                 assert!(circular_distance(&n, &p, k).is_none() && circular_distance(&n, &revcomp(&p), k).is_none(), "{l} {fam}");
             }
@@ -2508,7 +2515,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &l)| {
                     let p = random_codes(&mut x, l);
-                    let null = null_of(&p, tp.min_identity, &mut Rng::new(round, i));
+                    let null = null_of(&p, tp.min_identity, &mut Rng::new(round, i as u64));
                     Fam::new(p, null)
                 })
                 .collect();

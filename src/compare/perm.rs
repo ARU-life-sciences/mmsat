@@ -28,7 +28,8 @@
 //! whose smallest p is 1/C, or 2/C for groups of equal size, where a
 //! relabelling and its swap give the same F_ST and mean. Otherwise that many
 //! are drawn at random (seeded by [`CompareParams::seed`] and the family's
-//! index, so the same on any thread count) and p = (1 + those at least the
+//! consensus, so the same on any thread count and whatever the family's
+//! number) and p = (1 + those at least the
 //! data's) / (1 + those drawn) (Phipson & Smyth 2010, Stat Appl Genet Mol
 //! Biol 9:39).
 //!
@@ -810,7 +811,7 @@ fn relabelled(
 fn pair_labels(w: &FamWork, cp: &CompareParams, fam: &Family, a: usize, b: usize) -> Labels {
     let off = &fam.off;
     let (n1, n2) = (off[a + 1] - off[a], off[b + 1] - off[b]);
-    labels(n1, n1 + n2, cp.permutations, Draws::new(cp.seed ^ SALT, w.family, w.pair_index(a, b)))
+    labels(n1, n1 + n2, cp.permutations, Draws::new(cp.seed ^ SALT, w.key(), w.pair_index(a, b)))
 }
 
 /// The permutation tests and site classes of every pair of groups in an
@@ -898,7 +899,7 @@ pub(super) fn family_tests(w: &FamWork, cp: &CompareParams, hom: Option<&[Vec<Op
                     p_private: [f64::NAN; 2],
                 };
                 if cp.permutations > 0 && (test.0 || test.1) && !s.is_empty() {
-                    let g = Draws::new(cp.seed ^ HOM_SALT, w.family, w.pair_index(a, b));
+                    let g = Draws::new(cp.seed ^ HOM_SALT, w.key(), w.pair_index(a, b));
                     let lab = set_labels(n1, n1 + sequences[1], &s, cp.permutations, g);
                     let st = relabelled(w, cp, &fam, (a, b), &lab, &samples, &near, test);
                     if !st.fst.is_empty() {
